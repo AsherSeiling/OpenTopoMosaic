@@ -1,0 +1,63 @@
+# histopo
+
+Rust pipeline: USGS Historical Topographic Map Collection (HTMC) GeoTIFFs -> seamless,
+multi-scale (bands), multi-epoch COG mosaics + a QGIS project. First AOI: Putnam County, TN.
+
+## Architecture (cargo workspace, `crates/*`)
+| crate | role |
+|---|---|
+| core | shared contract: `Config` (TOML), model (`Sheet`, `Plan`, `ClippedSheet`), `Layout` (paths), `Gdal` runner + PROJ preflight, reports/quarantine, overrides, geom (zoom res, cutlines) |
+| catalog | bulk HTMC CSV -> SQLite + R*Tree; schema check on every sync; TNM Access API fallback |
+| select | AOI (TIGER county) + epoch/band selection -> `Plan`, coverage.json |
+| fetch | tokio+reqwest parallel resumable downloads, size-checked against Content-Length |
+| clip | one gdalwarp per sheet: neatline cutline (map datum, densified) -> EPSG:3857 ZSTD+alpha at band zoom res |
+| qa | collar residue, footprint offset, CRS mismatch, seams, coverage -> qa.json, quarantine |
+| mosaic | gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
+| publish | footprints.gpkg + QGIS .qgs (groups per epoch, scale-based band visibility, OSM) |
+| cli | `histopo` binary; stage orchestration, RUN_SUMMARY.md, exit codes |
+
+Stages: `plan -> fetch -> clip -> qa -> mosaic -> publish`. Data flows via files in the work dir
+(plan.json, clipped/<band>/<id>.json sidecars, reports/*.json) — crates don't call each other.
+
+## Commands
+```bash
+source ~/.cargo/env
+cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release
+./target/release/histopo catalog sync --config configs/putnam.toml
+./target/release/histopo plan --config configs/putnam.toml
+./target/release/histopo run --config configs/putnam.toml [--resume] [--stage clip]
+./target/release/histopo qa --config configs/putnam.toml
+./target/release/histopo publish --config configs/putnam.toml --target qgis
+./scripts/make_fixtures.sh      # regenerate synthetic GeoTIFF fixtures
+```
+Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard failure.
+
+## Where things live
+- Data: `work_dir` (default `~/histopo-work`), NEVER in the repo.
+  - `catalog/htmc.sqlite` (shared), `<aoi>/plan.json`, `<aoi>/clipped/`, `<aoi>/histopo_*.tif`
+  - Reports: `<aoi>/reports/<stage>.json`, `coverage.json`, `qa.json`, `quarantine.json`,
+    `quarantine/*.png` thumbnails, `RUN_SUMMARY.md`
+  - Manual fixes: `<aoi>/overrides.toml` (blacklist, qa_accept, force_edition, shift)
+  - QGIS project: `<aoi>/histopo_<aoi>.qgs`
+- Specs per crate: `docs/specs/<crate>.md`. Config: `configs/putnam.toml`.
+- Test fixtures (<1 MB, synthetic or trimmed real): `tests/fixtures/`.
+
+## Conventions
+- Shell out to GDAL CLI via `histopo_core::Gdal` (sets PROJ_DATA incl. NADCON5 grids,
+  PROJ_ONLY_BEST_DEFAULT=YES). Never call gdal tools without that env. Parallelize with rayon.
+- Preflight (`Gdal::detect`) refuses to run unless NAD27->NAD83 uses the NADCON5 grid.
+- Read each file's CRS; never assume. Catalog datum NAD27/NAD/Unstated == NAD27 (verified on
+  samples); mismatch with the file CRS => quarantine.
+- Catalog `product_filesize` is the GeoPDF size, NOT the GeoTIFF: size-check downloads against
+  Content-Length.
+- Epochs use `date_on_map`, never imprint year (imprint only breaks ties).
+- Resolution: band zoom level = finest Web-Mercator zoom not finer than the measured native
+  pixel size (`clip.upsample_tolerance`, default 0).
+- Stages are idempotent: outputs carry an input hash; `--resume` skips matching outputs.
+- Tests never hit the network (network tests are `#[ignore]`). Tests needing GDAL may assume it.
+- Commit after each crate passes `cargo test -p` + clippy `-D warnings`.
+
+## Machine notes
+GDAL is MacPorts (`/opt/local`), PROJ grids from Homebrew (`/opt/homebrew/share/proj`);
+`Gdal::detect` combines them. QGIS 4.2 is at /Applications/QGIS-final-4_2_3.app.

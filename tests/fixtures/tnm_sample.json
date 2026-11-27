@@ -1,0 +1,116 @@
+{
+ "total": 16,
+ "items": [
+  {
+   "title": "USGS 1:100000-scale Quadrangle for Cookeville, TN 1943",
+   "moreInfo": "USGS Historical Quadrangle in GeoPDF.",
+   "sourceId": "5a8a4a5fe4b00f54eb3feb8d",
+   "sourceName": "ScienceBase",
+   "sourceOriginId": null,
+   "sourceOriginName": "gda",
+   "metaUrl": "https://www.sciencebase.gov/catalog/item/5a8a4a5fe4b00f54eb3feb8d",
+   "vendorMetaUrl": "https://thor-f5.er.usgs.gov/ngtoc/metadata/waf/maps/historicaltopo/pdf/TN/100000/TN_Cookeville_149610_1943_100000_geo.xml",
+   "publicationDate": "1943-01-01",
+   "lastUpdated": "2025-09-18T21:29:09.569-06:00",
+   "dateCreated": "2018-02-18T20:54:07.883-07:00",
+   "sizeInBytes": 10651043,
+   "extent": "30 x 30 minute",
+   "format": "GeoPDF, GeoTIFF",
+   "downloadURL": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149610_1943_100000_geo.pdf",
+   "downloadURLRaster": null,
+   "previewGraphicURL": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149610_1943_100000_tn.jpg",
+   "downloadLazURL": null,
+   "urls": {
+    "GeoPDF": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149610_1943_100000_geo.pdf",
+    "GeoTIFF": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/GeoTIFF/TN/TN_Cookeville_149610_1943_100000_geo.tif"
+   },
+   "datasets": [],
+   "boundingBox": {
+    "minX": -85.75,
+    "maxX": -85.25,
+    "minY": 35.75,
+    "maxY": 36.25
+   },
+   "bestFitIndex": 0.0,
+   "body": "USGS Historical Quadrangle in GeoPDF.",
+   "processingUrl": "processingUrl",
+   "modificationInfo": "2025-09-18"
+  },
+  {
+   "title": "USGS 1:100000-scale Quadrangle for Cookeville, TN 1944",
+   "moreInfo": "USGS Historical Quadrangle in GeoPDF.",
+   "sourceId": "5a8a4a5fe4b00f54eb3feb8a",
+   "sourceName": "ScienceBase",
+   "sourceOriginId": null,
+   "sourceOriginName": "gda",
+   "metaUrl": "https://www.sciencebase.gov/catalog/item/5a8a4a5fe4b00f54eb3feb8a",
+   "vendorMetaUrl": "https://thor-f5.er.usgs.gov/ngtoc/metadata/waf/maps/historicaltopo/pdf/TN/100000/TN_Cookeville_149603_1944_100000_geo.xml",
+   "publicationDate": "1944-01-01",
+   "lastUpdated": "2025-09-18T21:29:09.390-06:00",
+   "dateCreated": "2018-02-18T20:54:07.780-07:00",
+   "sizeInBytes": 10587376,
+   "extent": "30 x 30 minute",
+   "format": "GeoPDF, GeoTIFF",
+   "downloadURL": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149603_1944_100000_geo.pdf",
+   "downloadURLRaster": null,
+   "previewGraphicURL": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149603_1944_100000_tn.jpg",
+   "downloadLazURL": null,
+   "urls": {
+    "GeoPDF": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149603_1944_100000_geo.pdf",
+    "GeoTIFF": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/GeoTIFF/TN/TN_Cookeville_149603_1944_100000_geo.tif"
+   },
+   "datasets": [],
+   "boundingBox": {
+    "minX": -85.75,
+    "maxX": -85.25,
+    "minY": 35.75,
+    "maxY": 36.25
+   },
+   "bestFitIndex": 0.0,
+   "body": "USGS Historical Quadrangle in GeoPDF.",
+   "processingUrl": "processingUrl",
+   "modificationInfo": "2025-09-18"
+  },
+  {
+   "title": "USGS 1:100000-scale Quadrangle for Cookeville, TN 1982",
+   "moreInfo": "USGS Historical Quadrangle in GeoPDF.",
+   "sourceId": "5a8a4a5fe4b00f54eb3feb90",
+   "sourceName": "ScienceBase",
+   "sourceOriginId": null,
+   "sourceOriginName": "gda",
+   "metaUrl": "https://www.sciencebase.gov/catalog/item/5a8a4a5fe4b00f54eb3feb90",
+   "vendorMetaUrl": "https://thor-f5.er.usgs.gov/ngtoc/metadata/waf/maps/historicaltopo/pdf/TN/100000/TN_Cookeville_149611_1982_100000_geo.xml",
+   "publicationDate": "1982-01-01",
+   "lastUpdated": "2025-09-18T21:29:09.751-06:00",
+   "dateCreated": "2018-02-18T20:54:07.997-07:00",
+   "sizeInBytes": 40690086,
+   "extent": "30 x 60 minute",
+   "format": "GeoPDF, GeoTIFF",
+   "downloadURL": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149611_1982_100000_geo.pdf",
+   "downloadURLRaster": null,
+   "previewGraphicURL": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149611_1982_100000_tn.jpg",
+   "downloadLazURL": null,
+   "urls": {
+    "GeoPDF": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/PDF/TN/100000/TN_Cookeville_149611_1982_100000_geo.pdf",
+    "GeoTIFF": "https://prd-tnm.s3.amazonaws.com/StagedProducts/Maps/HistoricalTopo/GeoTIFF/TN/TN_Cookeville_149611_1982_100000_geo.tif"
+   },
+   "datasets": [],
+   "boundingBox": {
+    "minX": -86.0,
+    "maxX": -85.0,
+    "minY": 36.0,
+    "maxY": 36.5
+   },
+   "bestFitIndex": 0.0,
+   "body": "USGS Historical Quadrangle in GeoPDF.",
+   "processingUrl": "processingUrl",
+   "modificationInfo": "2025-09-18"
+  }
+ ],
+ "errors": [],
+ "messages": [
+  "Retrieved 16 item(s) Retrieved (1 through 3)"
+ ],
+ "sciencebaseQuery": "https://www.sciencebase.gov/catalog/items?filter=tagslq%3Dtags.scheme%3A%22The+National+Map+Collection+Thesaurus%22+AND+%28tags.name%3A+%22Historical+Topographic+Maps%22%29&filter=spatialQuery%3D%7B%22wkt%22%3A%22POLYGON%28%28-85.75+36.13%2C-85.70+36.13%2C-85.70+36.20%2C-85.75+36.20%2C-85.75+36.13%29%29%22%2C%22relation%22%3A%22intersects%22%7D&max=3&offset=0&fields=id%2Ctitle%2Csummary%2Cbody%2Ctags%2CwebLinks%2Cdates%2Cspatial%2Cidentifiers&format=json&sort=title&order=asc",
+ "filteredOut": 0
+}

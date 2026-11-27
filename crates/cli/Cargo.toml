@@ -1,0 +1,29 @@
+[package]
+name = "histopo-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "histopo"
+path = "src/main.rs"
+
+[dependencies]
+histopo-core.workspace = true
+histopo-catalog.workspace = true
+histopo-select.workspace = true
+histopo-fetch.workspace = true
+histopo-clip.workspace = true
+histopo-mosaic.workspace = true
+histopo-qa.workspace = true
+histopo-publish.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

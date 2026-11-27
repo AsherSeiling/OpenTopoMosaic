@@ -1,0 +1,18 @@
+//! Shared contract for all histopo crates: config, data model, path layout,
+//! GDAL runner + PROJ preflight, reports, overrides, hashing, geometry helpers.
+
+pub mod config;
+pub mod gdal;
+pub mod geom;
+pub mod hash;
+pub mod model;
+pub mod overrides;
+pub mod paths;
+pub mod report;
+
+pub use config::{BandConfig, Config, DecadePolicy, EpochConfig, EpochRule};
+pub use gdal::Gdal;
+pub use model::{Bounds, ClippedSheet, Datum, Plan, PlannedLayer, Sheet};
+pub use overrides::Overrides;
+pub use paths::Layout;
+pub use report::{Quarantine, QuarantineEntry};

@@ -1,0 +1,272 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// Root for all data; "~" is expanded. Never inside the repo.
+    pub work_dir: String,
+    pub aoi: AoiConfig,
+    #[serde(default)]
+    pub catalog: CatalogConfig,
+    /// Ordered coarse -> fine. Draw order follows this order.
+    pub bands: Vec<BandConfig>,
+    pub epochs: Vec<EpochConfig>,
+    #[serde(default)]
+    pub decade_policy: DecadePolicy,
+    #[serde(default)]
+    pub fetch: FetchConfig,
+    #[serde(default)]
+    pub clip: ClipConfig,
+    #[serde(default)]
+    pub mosaic: MosaicConfig,
+    #[serde(default)]
+    pub qa: QaConfig,
+    #[serde(default)]
+    pub publish: PublishConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AoiConfig {
+    /// Short name used in file names, e.g. "putnam".
+    pub name: String,
+    /// Census county GEOID (state+county FIPS), e.g. "47141".
+    pub geoid: String,
+    #[serde(default = "default_tigerweb")]
+    pub tigerweb_url: String,
+}
+
+fn default_tigerweb() -> String {
+    "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/State_County/MapServer/1/query"
+        .into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogConfig {
+    pub bulk_url: String,
+    pub tnm_api_url: String,
+    /// Re-sync the bulk CSV when the local copy is older than this.
+    pub max_age_days: u32,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            bulk_url: "https://thor-f5.er.usgs.gov/ngtoc/metadata/misc/topomaps_all.zip".into(),
+            tnm_api_url: "https://tnmaccess.nationalmap.gov/api/v1/products".into(),
+            max_age_days: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BandConfig {
+    /// "250k", "100k", "62k", "24k"
+    pub name: String,
+    /// Catalog `map_scale` values that belong to this band.
+    pub scales: Vec<u32>,
+    /// Layer visible only when the map scale denominator is below this value
+    /// (zoom-out cutoff). None = always visible.
+    #[serde(default)]
+    pub visible_below: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpochConfig {
+    pub name: String,
+    pub rule: EpochRule,
+    /// Start year of the decade, required when rule = "decade".
+    #[serde(default)]
+    pub decade: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EpochRule {
+    Latest,
+    Earliest,
+    Decade,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecadePolicy {
+    /// Publish a decade layer only when it covers 100% of the band's available area.
+    #[default]
+    Strict,
+    /// Publish whatever is available.
+    Partial,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FetchConfig {
+    pub concurrency: usize,
+    pub keep_downloads: bool,
+    pub retries: u32,
+    pub timeout_secs: u64,
+}
+impl Default for FetchConfig {
+    fn default() -> Self {
+        Self { concurrency: 12, keep_downloads: false, retries: 4, timeout_secs: 600 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipConfig {
+    /// Parallel gdalwarp processes.
+    pub jobs: usize,
+    /// -wo NUM_THREADS per gdalwarp.
+    pub threads_per_job: usize,
+    pub resampling: String,
+    /// Vertices per neatline edge.
+    pub densify: usize,
+    /// Allowed upsampling past native resolution when choosing the web zoom level
+    /// (0.0 = never upsample; 0.10 = allow target pixel up to 10% finer than native).
+    pub upsample_tolerance: f64,
+}
+impl Default for ClipConfig {
+    fn default() -> Self {
+        Self {
+            jobs: 4,
+            threads_per_job: 2,
+            resampling: "cubic".into(),
+            densify: 100,
+            upsample_tolerance: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MosaicConfig {
+    pub jpeg_quality: u8,
+}
+impl Default for MosaicConfig {
+    fn default() -> Self {
+        Self { jpeg_quality: 85 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaConfig {
+    /// RGB >= this on all channels counts as near-white.
+    pub white_threshold: u8,
+    /// Fail if a near-white strip wider than this many px remains at a sheet edge.
+    pub collar_max_px: u32,
+    /// Fail if the valid-data footprint differs from the expected cell by more px.
+    pub offset_max_px: f64,
+    /// Fail if gaps or overlaps between neighbouring sheets exceed this many px.
+    pub seam_max_px: u32,
+}
+impl Default for QaConfig {
+    fn default() -> Self {
+        Self { white_threshold: 235, collar_max_px: 1, offset_max_px: 2.0, seam_max_px: 1 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishConfig {
+    pub osm_xyz_url: String,
+}
+impl Default for PublishConfig {
+    fn default() -> Self {
+        Self { osm_xyz_url: "https://tile.openstreetmap.org/{z}/{x}/{y}.png".into() }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.bands.is_empty() {
+            bail!("config: at least one band required");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for b in &self.bands {
+            for s in &b.scales {
+                if !seen.insert(*s) {
+                    bail!("config: scale {s} appears in more than one band");
+                }
+            }
+        }
+        for e in &self.epochs {
+            if e.rule == EpochRule::Decade && e.decade.is_none() {
+                bail!("config: epoch {} has rule=decade but no `decade` year", e.name);
+            }
+        }
+        if !(1..=100).contains(&self.mosaic.jpeg_quality) {
+            bail!("config: jpeg_quality must be 1..=100");
+        }
+        Ok(())
+    }
+
+    pub fn work_dir(&self) -> PathBuf {
+        expand_tilde(&self.work_dir)
+    }
+
+    pub fn band_for_scale(&self, scale: u32) -> Option<&BandConfig> {
+        self.bands.iter().find(|b| b.scales.contains(&scale))
+    }
+
+    pub fn band(&self, name: &str) -> Option<&BandConfig> {
+        self.bands.iter().find(|b| b.name == name)
+    }
+}
+
+pub fn expand_tilde(p: &str) -> PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub const SAMPLE: &str = r#"
+work_dir = "~/histopo-work"
+[aoi]
+name = "putnam"
+geoid = "47141"
+[[bands]]
+name = "250k"
+scales = [250000]
+[[bands]]
+name = "24k"
+scales = [24000]
+visible_below = 75000
+[[epochs]]
+name = "latest"
+rule = "latest"
+[[epochs]]
+name = "1950s"
+rule = "decade"
+decade = 1950
+"#;
+
+    #[test]
+    fn parses_and_defaults() {
+        let c: Config = toml::from_str(SAMPLE).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.fetch.concurrency, 12);
+        assert_eq!(c.decade_policy, DecadePolicy::Strict);
+        assert_eq!(c.band_for_scale(24000).unwrap().name, "24k");
+        assert!(c.band_for_scale(62500).is_none());
+        assert!(c.work_dir().is_absolute());
+    }
+
+    #[test]
+    fn rejects_duplicate_scale() {
+        let bad = SAMPLE.replace("scales = [24000]", "scales = [250000]");
+        let c: Config = toml::from_str(&bad).unwrap();
+        assert!(c.validate().is_err());
+    }
+}

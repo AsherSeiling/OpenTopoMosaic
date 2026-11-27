@@ -1,0 +1,19 @@
+[package]
+name = "histopo-select"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+histopo-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+geo.workspace = true
+geojson.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

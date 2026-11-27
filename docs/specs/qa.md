@@ -1,0 +1,104 @@
+# Spec: histopo-qa
+
+Checks on clipped sheets and seams; quarantine failures and continue. Runs after clip, before
+mosaic. Writes `reports/qa.json`, thumbnails to `reports/quarantine/`, updates Quarantine.
+
+## Public API
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SheetQa {
+    pub scan_id: u64, pub band: String, pub map_name: String,
+    pub collar_px: [u32; 4],        // residue width per edge [north, east, south, west]
+    pub neatline_found: [bool; 4],
+    pub offset_px: f64,             // max |valid bbox edge - expected bbox edge| / res
+    pub valid_fraction: f64,        // valid px / expected footprint px
+    pub crs_ok: bool,
+    pub passed: bool,
+    pub accepted_override: bool,    // failed but listed in overrides.qa_accept
+    pub failures: Vec<String>,      // e.g. "collar W 4px", "offset 7.2px", "valid 0.91"
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeamQa {
+    pub epoch: String, pub band: String, pub a: u64, pub b: u64,
+    pub edge: String,               // "EW" (a west of b) | "NS" (a south of b)
+    pub max_gap_px: u32, pub max_overlap_px: u32, pub samples: usize, pub passed: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QaReport {
+    pub sheets: Vec<SheetQa>,
+    pub seams: Vec<SeamQa>,
+    pub coverage: Vec<LayerCov>,    // copied from plan layers
+    pub sheets_checked: usize, pub sheets_failed: usize, pub sheets_quarantined: usize,
+    pub seams_checked: usize, pub seams_failed: usize,
+    pub seconds: f64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerCov { pub epoch: String, pub band: String, pub coverage: f64, pub aoi_coverage: f64, pub publish: bool }
+
+/// Pure analysis of one sheet's RGBA pixels (band-sequential, width*height per band).
+pub fn analyze_pixels(rgba: &[u8], width: usize, height: usize, white: u8) -> PixelStats;
+#[derive(Debug, Clone, PartialEq)]
+pub struct PixelStats { pub collar_px: [u32; 4], pub neatline_found: [bool; 4],
+                        pub valid_bbox: Option<[usize; 4]> /* col0,row0,col1,row1 inclusive */,
+                        pub valid_count: usize }
+
+pub fn check_sheet(gdal: &Gdal, cfg: &Config, layout: &Layout, sheet: &Sheet, clipped: &ClippedSheet) -> Result<SheetQa>;
+pub fn check_seams(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> Result<Vec<SeamQa>>;
+/// Everything: sheet checks (rayon) for every plan sheet with a sidecar and not quarantined by
+/// another stage, seams, coverage copy; Quarantine clear_stage("qa") + add failures (unless
+/// accepted); thumbnails; writes reports/qa.json.
+pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Overrides) -> Result<QaReport>;
+```
+
+## Reading pixels
+`gdal_translate -q -of ENVI -ot Byte <clipped.tif> <scratch>/<id>.bin` → raw band-sequential
+bytes (4 bands: R,G,B,alpha), width/height from the sidecar. Delete the scratch files after.
+Sheets at z15 are ~3000x3600 (~43 MB raw) — fine; process at most `cfg.clip.jobs` at once.
+
+## analyze_pixels — collar residue (per edge)
+For edge W: for every row with any valid pixel (alpha>0), walk from the first valid pixel
+inward depths d = 0..D (D = 8). Per depth compute over rows: frac_white[d] (all RGB >= white)
+and frac_dark[d] (all RGB < 110). Neatline depth k = first d with frac_dark[d] >= 0.5.
+- neatline found at k: residue = k if frac_white[0..k] are all >= 0.6, else count of leading
+  depths with frac_white >= 0.6.
+- not found: residue = count of leading depths with frac_white >= 0.9 (a solid white strip);
+  neatline_found=false.
+Same for E (walk leftwards from last valid), N (columns, downward from first valid), S.
+Fail if any residue > cfg.qa.collar_max_px.
+
+## Footprint offset / valid fraction
+Expected footprint: transform the densified neatline ring (core::geom::densified_ring, n=25)
+from the map datum's geographic CRS to EPSG:3857 with `gdaltransform -s_srs EPSG:4267|4269
+-t_srs EPSG:3857 -output_xy` (stdin, one "x y" per line) → bbox. Valid bbox from PixelStats →
+georeferenced via sidecar extent/res. offset_px = max abs edge difference / res. Expected px =
+bbox area / res². valid_fraction = valid_count / expected px. Fail if offset_px >
+cfg.qa.offset_max_px or valid_fraction < 0.98. crs_ok = sidecar.file_datum == sheet.catalog_datum().
+
+## Seams
+For each published plan layer, for each pair (a, b) of its sheets whose cells share an edge
+exactly (a.east == b.west within 1e-7 and lat ranges overlap → "EW"; a.north == b.south and lon
+ranges overlap → "NS"), skip pairs where either is quarantined or lacks a sidecar:
+- Boundary position in 3857: transform the shared edge's endpoints (map datum → 3857).
+- Window: 4 px either side of the boundary along the full shared length minus 3 px at each end.
+  Extract the alpha band of a and b on that same window: `gdal_translate -q -of ENVI -b 4
+  -projwin ulx uly lrx lry <clipped> out.bin` (both sheets are on the same -tap grid so windows
+  align; partially-outside windows are filled with 0 — that's expected).
+- Per scanline across the boundary: gap = count of positions where a==0 && b==0 strictly
+  between a's last valid and b's first valid; overlap = positions where a>0 && b>0.
+  max over scanlines. passed = both <= cfg.qa.seam_max_px.
+Seam failures are reported, NOT quarantined.
+
+## Quarantine & thumbnails
+Failed sheet (not in qa_accept) → Quarantine.add(id, "qa", <first failing check: "collar" |
+"offset" | "valid" | "crs">, failures joined). Thumbnail: `gdal_translate -q -of PNG -outsize
+512 0 -b 1 -b 2 -b 3 <clipped> reports/quarantine/<id>.png`.
+
+## Tests
+- analyze_pixels on hand-built arrays: clean (neatline at depth 0) → [0,0,0,0]; 3 px white
+  strip before a dark line on W → collar W = 3; all-white interior map with neatline at 0 → 0.
+- Integration with fixtures: clip them first by calling gdalwarp directly through core::Gdal
+  (same command as the clip spec, zoom 11 res) inside the test — do not depend on the clip
+  crate. sheet_a_nad27 + sheet_b_nad27 → both pass, seam a|b "EW" passes (gap 0, overlap ≤1).
+  sheet_a_shifted (georef +300 m in x, i.e. ~4 px at z11) → collar on W > 1 → fails "collar",
+  run_qa quarantines it, thumbnail exists, qa.json written. With qa_accept → accepted_override,
+  not quarantined.
