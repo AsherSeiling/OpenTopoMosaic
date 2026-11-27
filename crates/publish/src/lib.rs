@@ -300,7 +300,9 @@ pub fn render_qgs(cfg: &Config, layout: &Layout, layers: &[PublishedLayer], aoi_
         let _ = write!(out, "<layer id=\"{}\"/>", esc(id));
     }
     out.push_str("</layerorder>\n");
-    out.push_str("<properties><Paths><Absolute type=\"bool\">true</Absolute></Paths></properties>\n");
+    // QGIS ignores <projectCrs> (project CRS stays invalid, canvas scale becomes nonsense and all
+    // scale-dependent layers hide) unless SpatialRefSys/ProjectionsEnabled is set.
+    out.push_str("<properties><SpatialRefSys><ProjectionsEnabled type=\"int\">1</ProjectionsEnabled></SpatialRefSys><Paths><Absolute type=\"bool\">true</Absolute></Paths></properties>\n");
     out.push_str("</qgis>\n");
     out
 }
@@ -524,6 +526,7 @@ mod tests {
             }
         }
         assert!(authid_in_project_crs);
+        assert!(xml.contains("<SpatialRefSys><ProjectionsEnabled type=\"int\">1</ProjectionsEnabled></SpatialRefSys>"));
         assert_eq!(groups, vec![("latest".to_string(), "Qt::Checked".to_string()), ("earliest".to_string(), "Qt::Unchecked".to_string())]);
         let in_latest: Vec<&str> = tree_layers.iter().filter(|t| t.1.as_deref() == Some("latest")).map(|t| t.0.as_str()).collect();
         assert_eq!(in_latest, vec!["latest 24k", "latest 62k", "latest 100k", "latest 250k"]);

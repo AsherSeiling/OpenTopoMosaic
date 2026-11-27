@@ -55,7 +55,7 @@ rule = "decade"
 decade = 1980
 
 [fetch]
-concurrency = 12
+concurrency = 16
 keep_downloads = false
 retries = 4
 timeout_secs = 600
@@ -63,7 +63,7 @@ timeout_secs = 600
 [clip]
 jobs = 4
 threads_per_job = 2
-resampling = "cubic"
+resampling = "average"   # ~2x downsample: average = antialiased, 4x faster than cubic (benchmarked)
 densify = 100
 upsample_tolerance = 0.0   # never upsample past native resolution
 

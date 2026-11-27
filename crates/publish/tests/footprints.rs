@@ -118,7 +118,8 @@ fn qgis_loads_project() {
     gdal.run("gdalwarp", &["-t_srs", "EPSG:3857", fixture, layout.cog_path("latest", "24k").to_str().unwrap()]).unwrap();
     run_publish(&gdal, &cfg, &layout, &plan()).unwrap();
     let script = format!(
-        "import sys\nfrom qgis.core import QgsApplication, QgsProject\napp = QgsApplication([], False)\napp.initQgis()\np = QgsProject.instance()\nassert p.read(r'{}')\nls = p.mapLayers().values()\nbad = [l.name() for l in ls if not l.isValid() and l.name() != 'OpenStreetMap']  # wms provider is not loadable in the headless bundled python\nprint('layers', len(ls), 'bad', bad)\nsys.exit(1 if bad or not ls else 0)\n",
+        "import sys\nfrom qgis.core import QgsApplication, QgsProject\nQgsApplication.setPluginPath(r'{}')\napp = QgsApplication([], False)\napp.initQgis()\np = QgsProject.instance()\nassert p.read(r'{}')\nassert p.crs().authid() == 'EPSG:3857', 'project CRS not loaded: %r' % p.crs().authid()\nls = p.mapLayers().values()\nbad = [l.name() for l in ls if not l.isValid()]\nprint('layers', len(ls), 'bad', bad)\nsys.exit(1 if bad or not ls else 0)\n",
+        app.join("Contents/PlugIns/qgis").display(),
         layout.qgs_path().display()
     );
     let out = std::process::Command::new(py).arg("-c").arg(script).env("QT_QPA_PLATFORM", "offscreen")
@@ -132,7 +133,6 @@ fn qgis_loads_project() {
                 app.join("Contents/Resources/python3.12/site-packages").display()
             ),
         )
-        .env("QGIS_PREFIX_PATH", app.join("Contents/MacOS"))
         .env("PROJ_DATA", app.join("Contents/Resources/qgis/proj"))
         .env("PROJ_LIB", app.join("Contents/Resources/qgis/proj"))
         .env("GDAL_DATA", app.join("Contents/Resources/qgis/gdal")).output().unwrap();
