@@ -83,7 +83,30 @@ pub fn render(cfg: &Config, layout: &Layout, run: &Value, wall: f64) -> String {
             f(&fetch["seconds"])
         );
     } else {
-        let _ = writeln!(s, "- download: nothing downloaded in the last fetch (all reused/skipped)");
+        let _ = writeln!(s, "- download: nothing downloaded in this run (outputs reused)");
+    }
+    // Totals from the per-sheet sidecars (survive --resume runs that did no new work).
+    let mut side: Vec<(f64, f64, f64)> = Vec::new(); // (raw MB, clipped MB, clip seconds)
+    for b in &cfg.bands {
+        if let Ok(rd) = std::fs::read_dir(layout.clipped_dir(&b.name)) {
+            for e in rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")) {
+                if let Ok(v) = std::fs::read(e.path()).map(|b| serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null)) {
+                    let out_mb = std::fs::metadata(e.path().with_extension("tif")).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
+                    side.push((f(&v["raw_bytes"]) / 1e6, out_mb, f(&v["seconds"])));
+                }
+            }
+        }
+    }
+    if !side.is_empty() {
+        let n = side.len() as f64;
+        let _ = writeln!(
+            s,
+            "- all clipped quads on disk ({}): raw {:.1} MB/quad, clipped {:.1} MB/quad, gdalwarp {:.1} s/quad (when last clipped)",
+            side.len(),
+            side.iter().map(|x| x.0).sum::<f64>() / n,
+            side.iter().map(|x| x.1).sum::<f64>() / n,
+            side.iter().map(|x| x.2).sum::<f64>() / n
+        );
     }
     if !clipped.is_empty() {
         let n = clipped.len() as f64;
