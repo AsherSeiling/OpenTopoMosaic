@@ -66,6 +66,7 @@ fn clip(gdal: &Gdal, layout: &Layout, sh: &Sheet, fixture: &str) -> ClippedSheet
         height: h,
         seconds: 0.0,
         raw_bytes: 0,
+        pruned: false,
     };
     write_json(&layout.clipped_meta("24k", sh.scan_id), &c).unwrap();
     c

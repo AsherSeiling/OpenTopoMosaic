@@ -210,14 +210,81 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
     }
     q.save(&ctx.layout)?;
     if error.is_none() {
-        for &stage in stages {
+        let mut queue: Vec<Stage> = stages.to_vec();
+        let mut resume = resume;
+        let mut restored = false;
+        let mut i = 0;
+        while i < queue.len() {
+            let stage = queue[i];
+            // fetch + clip together: each sheet is clipped as soon as its download lands.
+            if stage == Stage::Fetch && queue.get(i + 1) == Some(&Stage::Clip) {
+                let ts = Instant::now();
+                tracing::info!("== stage fetch+clip (pipelined) ==");
+                match stage_fetch_clip(ctx, resume) {
+                    Ok(((fi, fnote, fsecs), (ci, cnote))) => {
+                        let secs = ts.elapsed().as_secs_f64();
+                        println!("[{:>7}] ok   {:>7.1}s  {}", "fetch", fsecs, fnote);
+                        println!("[{:>7}] ok   {:>7.1}s  {} (pipelined with fetch; fetch+clip wall)", "clip", secs, cnote);
+                        runs.push(StageRun { stage: Stage::Fetch, seconds: fsecs, ok: true, issues: fi, note: fnote });
+                        runs.push(StageRun { stage: Stage::Clip, seconds: secs, ok: true, issues: ci, note: format!("{cnote} (pipelined with fetch)") });
+                    }
+                    Err(e) => {
+                        let secs = ts.elapsed().as_secs_f64();
+                        println!("[fetch+clip] FAIL {secs:>7.1}s  {e:#}");
+                        runs.push(StageRun { stage: Stage::Clip, seconds: secs, ok: false, issues: 0, note: format!("{e:#}") });
+                        error = Some(format!("stage fetch+clip: {e:#}"));
+                        break;
+                    }
+                }
+                i += 2;
+                continue;
+            }
             let ts = Instant::now();
             tracing::info!("== stage {} ==", stage.name());
             match run_stage(ctx, stage, resume) {
-                Ok((issues, note)) => {
+                Ok((issues, mut note)) => {
+                    if stage == Stage::Mosaic {
+                        let rep: histopo_mosaic::MosaicReport = read_json(&ctx.layout.report("mosaic"))?;
+                        if !rep.needs_restore.is_empty() {
+                            if restored {
+                                error = Some(format!("mosaic: sheets {:?} still pruned after a restore pass", rep.needs_restore));
+                            } else {
+                                // A changed layer needs sheets whose intermediates were pruned:
+                                // drop their sidecars and run fetch -> mosaic once more.
+                                restored = true;
+                                resume = true;
+                                let plan = ctx.plan()?;
+                                for id in &rep.needs_restore {
+                                    if let Some(band) = plan.sheet_band.get(id) {
+                                        let _ = std::fs::remove_file(ctx.layout.clipped_meta(band, *id));
+                                    }
+                                }
+                                note.push_str(&format!("; restoring {} pruned sheets", rep.needs_restore.len()));
+                                queue.splice(i + 1..i + 1, [Stage::Fetch, Stage::Clip, Stage::Qa, Stage::Mosaic]);
+                            }
+                        } else if ctx.cfg.mosaic.prune_clipped {
+                            let mut pr = histopo_mosaic::prune_clipped(&ctx.layout, &rep)?;
+                            let bands: Vec<String> = ctx.cfg.bands.iter().map(|b| b.name.clone()).collect();
+                            let orphans = histopo_mosaic::remove_orphans(&ctx.layout, &ctx.plan()?, &bands)?;
+                            pr.bytes += orphans.bytes;
+                            if orphans.sheets > 0 {
+                                note.push_str(&format!("; removed {} orphaned intermediates", orphans.sheets));
+                            }
+                            write_report(&ctx.layout, "prune", &pr)?;
+                            if pr.sheets > 0 {
+                                note.push_str(&format!("; pruned {} intermediates", pr.sheets));
+                            }
+                            if pr.bytes > 0 {
+                                note.push_str(&format!(" ({:.0} MB freed)", pr.bytes as f64 / 1e6));
+                            }
+                        }
+                    }
                     let secs = ts.elapsed().as_secs_f64();
                     println!("[{:>7}] ok   {:>7.1}s  {}", stage.name(), secs, note);
                     runs.push(StageRun { stage, seconds: secs, ok: true, issues, note });
+                    if error.is_some() {
+                        break;
+                    }
                 }
                 Err(e) => {
                     let secs = ts.elapsed().as_secs_f64();
@@ -227,6 +294,7 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                     break;
                 }
             }
+            i += 1;
         }
     }
     let quarantine = Quarantine::load(&ctx.layout);
@@ -272,14 +340,7 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
             let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
             let r = histopo_clip::run_clip(ctx.gdal()?, &cfg, &layout, &plan, &ov, resume)?;
             write_report(&layout, "clip", &r)?;
-            let zooms: Vec<String> = r.band_res.iter().map(|(b, z)| format!("{b}=z{}", z.zoom)).collect();
-            Ok((
-                r.errors + r.missing,
-                format!(
-                    "done={} reused={} quarantined={} missing={} errors={} [{}]",
-                    r.done, r.reused, r.quarantined, r.missing, r.errors, zooms.join(" ")
-                ),
-            ))
+            Ok((r.errors + r.missing, clip_note(&r)))
         }
         Stage::Qa => {
             let plan = ctx.plan()?;
@@ -353,6 +414,59 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     ))
 }
 
+fn fetch_jobs(layout: &Layout, plan: &Plan, need: &[u64]) -> Vec<histopo_fetch::FetchJob> {
+    need.iter()
+        .filter_map(|id| plan.sheets.get(id))
+        .map(|s| histopo_fetch::FetchJob { scan_id: s.scan_id, url: s.geotiff_url.clone(), dest: layout.download_path(s.scan_id) })
+        .collect()
+}
+
+fn fetch_note(r: &histopo_fetch::FetchReport) -> String {
+    format!("jobs={} ok={} skipped={} failed={} {:.1} MB", r.jobs, r.ok, r.skipped, r.failed, r.total_bytes as f64 / 1e6)
+}
+
+fn clip_note(r: &histopo_clip::ClipReport) -> String {
+    let zooms: Vec<String> = r.band_res.iter().map(|(b, z)| format!("{b}=z{}", z.zoom)).collect();
+    format!("done={} reused={} quarantined={} missing={} errors={} [{}]", r.done, r.reused, r.quarantined, r.missing, r.errors, zooms.join(" "))
+}
+
+/// Fetch on a background thread while clip consumes finished downloads. Fetch is throttled so at
+/// most `fetch.max_pending` raw files wait for clip. Returns ((issues, note, fetch secs), (issues, note)).
+#[allow(clippy::type_complexity)]
+fn stage_fetch_clip(ctx: &mut Ctx, resume: bool) -> Result<((usize, String, f64), (usize, String))> {
+    let plan = ctx.plan()?;
+    let ov = ctx.overrides()?;
+    let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
+    let gdal = ctx.gdal()?;
+    let need = histopo_clip::needs_source(&cfg, &layout, &plan, &ov, resume);
+    let jobs = fetch_jobs(&layout, &plan, &need);
+    std::fs::create_dir_all(layout.downloads_dir())?;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backlog = histopo_fetch::Backlog::new(cfg.fetch.max_pending.max(cfg.clip.jobs));
+    let fetch_cfg = cfg.fetch.clone();
+    let fb = backlog.clone();
+    let fetcher = std::thread::spawn(move || {
+        let t = Instant::now();
+        let r = histopo_fetch::fetch_all_notify(jobs, &fetch_cfg, histopo_fetch::Notify { tx, backlog: Some(fb) });
+        (r, t.elapsed().as_secs_f64())
+    });
+    let arrivals = histopo_clip::Arrivals { expected: need.iter().copied().collect(), rx, release: Box::new(move || backlog.release()) };
+    let clip = histopo_clip::run_clip_streaming(gdal, &cfg, &layout, &plan, &ov, resume, Some(arrivals));
+    let (fr, fsecs) = fetcher.join().map_err(|_| anyhow::anyhow!("fetch thread panicked"))?;
+    write_report(&layout, "fetch", &fr)?;
+    // Clip saved the quarantine; add download failures afterwards.
+    let mut q = Quarantine::load(&layout);
+    q.clear_stage("fetch");
+    for o in fr.outcomes.iter().filter(|o| !o.ok) {
+        q.add(o.scan_id, "fetch", "download", o.error.clone().unwrap_or_default());
+    }
+    q.save(&layout)?;
+    let clip = clip?;
+    write_report(&layout, "clip", &clip)?;
+    Ok(((0, fetch_note(&fr), fsecs), (clip.errors + clip.missing, clip_note(&clip))))
+}
+
 fn stage_fetch(ctx: &mut Ctx, resume: bool) -> Result<(usize, String)> {
     let plan = ctx.plan()?;
     let ov = ctx.overrides()?;
@@ -360,11 +474,7 @@ fn stage_fetch(ctx: &mut Ctx, resume: bool) -> Result<(usize, String)> {
     let mut q = Quarantine::load(layout);
     q.clear_stage("fetch");
     let need = histopo_clip::needs_source(cfg, layout, &plan, &ov, resume);
-    let jobs: Vec<histopo_fetch::FetchJob> = need
-        .iter()
-        .filter_map(|id| plan.sheets.get(id))
-        .map(|s| histopo_fetch::FetchJob { scan_id: s.scan_id, url: s.geotiff_url.clone(), dest: layout.download_path(s.scan_id) })
-        .collect();
+    let jobs = fetch_jobs(layout, &plan, &need);
     std::fs::create_dir_all(layout.downloads_dir())?;
     let r = histopo_fetch::fetch_all(jobs, &cfg.fetch);
     for o in r.outcomes.iter().filter(|o| !o.ok) {
@@ -372,15 +482,5 @@ fn stage_fetch(ctx: &mut Ctx, resume: bool) -> Result<(usize, String)> {
     }
     q.save(layout)?;
     write_report(layout, "fetch", &r)?;
-    Ok((
-        0, // failures are counted via quarantine
-        format!(
-            "jobs={} ok={} skipped={} failed={} {:.1} MB",
-            r.jobs,
-            r.ok,
-            r.skipped,
-            r.failed,
-            r.total_bytes as f64 / 1e6
-        ),
-    ))
+    Ok((0, fetch_note(&r))) // failures are counted via quarantine
 }

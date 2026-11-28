@@ -54,3 +54,11 @@ pub fn build_layer(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band
   spans both sheets' extents.
 - run_mosaic with a Plan where one layer is publish=false → "skipped_policy", stale COG file
   deleted; quarantined sheet dropped; resume → "reused".
+
+
+## Pruning (added)
+Sources may be pruned sidecars (tif deleted); they count toward the layer hash, so an unchanged
+layer is "reused". A layer that must be rebuilt with pruned sources gets status "needs_restore"
+(old COG kept) and its ids go to `MosaicReport.needs_restore`. `prune_clipped(layout, report)`
+deletes tifs of sheets used by built/reused layers, sets `pruned`, removes their VRTs.
+Test: prune_then_reuse_or_restore.

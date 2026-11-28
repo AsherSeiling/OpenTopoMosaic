@@ -169,7 +169,7 @@ async fn respond(
 }
 
 fn cfg(concurrency: usize, retries: u32) -> FetchConfig {
-    FetchConfig { concurrency, keep_downloads: false, retries, timeout_secs: 30 }
+    FetchConfig { concurrency, keep_downloads: false, retries, timeout_secs: 30, max_pending: 32 }
 }
 
 fn job(id: u64, srv: &Server, path: &str, dir: &std::path::Path) -> FetchJob {
@@ -296,4 +296,40 @@ fn concurrency_is_bounded() {
     assert!(rep.outcomes.windows(2).all(|w| w[0].scan_id < w[1].scan_id));
     let max = srv.stats.max_inflight.load(Ordering::SeqCst);
     assert!((2..=3).contains(&max), "max inflight {max}");
+}
+
+#[test]
+fn notify_and_backlog_bound_pending_files() {
+    use histopo_fetch::{fetch_all_notify, Backlog, Notify};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let srv = rt.block_on(start(vec![("/missing.tif", Fault::NotFound)]));
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs: Vec<FetchJob> = (1..=6).map(|i| job(i, &srv, &format!("/n{i}.tif"), dir.path())).collect();
+    jobs.push(job(99, &srv, "/missing.tif", dir.path()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let backlog = Backlog::new(2);
+    let consumer_backlog = backlog.clone();
+    let d = dir.path().to_path_buf();
+    let consumer = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        let mut max_pending = 0;
+        for (id, ok) in rx {
+            let pending = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "tif")).count();
+            max_pending = max_pending.max(pending);
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = std::fs::remove_file(d.join(format!("{id}.tif")));
+            got.push((id, ok));
+            consumer_backlog.release();
+        }
+        (got, max_pending)
+    });
+    let cfg = FetchConfig { max_pending: 2, ..cfg(4, 1) };
+    let rep = fetch_all_notify(jobs, &cfg, Notify { tx, backlog: Some(backlog) });
+    let (mut got, max_pending) = consumer.join().unwrap();
+    got.sort();
+    assert_eq!(got.len(), 7);
+    assert_eq!(got.iter().filter(|(_, ok)| *ok).count(), 6);
+    assert_eq!(got.last(), Some(&(99, false)));
+    assert!(max_pending <= 2, "pending downloads {max_pending} > backlog 2");
+    assert_eq!((rep.ok, rep.failed), (6, 1));
 }

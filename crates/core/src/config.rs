@@ -104,10 +104,17 @@ pub struct FetchConfig {
     pub keep_downloads: bool,
     pub retries: u32,
     pub timeout_secs: u64,
+    /// When fetch and clip run together: max raw downloads waiting to be clipped
+    /// (bounds disk use; fetch pauses until clip catches up).
+    #[serde(default = "default_max_pending")]
+    pub max_pending: usize,
+}
+fn default_max_pending() -> usize {
+    32
 }
 impl Default for FetchConfig {
     fn default() -> Self {
-        Self { concurrency: 12, keep_downloads: false, retries: 4, timeout_secs: 600 }
+        Self { concurrency: 12, keep_downloads: false, retries: 4, timeout_secs: 600, max_pending: default_max_pending() }
     }
 }
 
@@ -139,10 +146,14 @@ impl Default for ClipConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MosaicConfig {
     pub jpeg_quality: u8,
+    /// Delete clipped intermediates (and VRTs) once every layer is built. Sidecars stay, so
+    /// `--resume` still reuses them; a layer that must be rebuilt re-fetches its pruned sheets.
+    #[serde(default)]
+    pub prune_clipped: bool,
 }
 impl Default for MosaicConfig {
     fn default() -> Self {
-        Self { jpeg_quality: 85 }
+        Self { jpeg_quality: 85, prune_clipped: false }
     }
 }
 

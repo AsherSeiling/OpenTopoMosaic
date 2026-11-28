@@ -53,6 +53,7 @@ fn clip_fixture(gdal: &Gdal, layout: &Layout, id: u64, fixture: &str, b: Bounds)
         height: h,
         seconds: 0.0,
         raw_bytes: 0,
+        pruned: false,
     };
     write_json(&layout.clipped_meta("24k", id), &cs).unwrap();
     cs
@@ -69,6 +70,17 @@ fn setup() -> (Gdal, tempfile::TempDir, Layout, ClippedSheet, ClippedSheet) {
 
 fn plan(layers: Vec<PlannedLayer>) -> Plan {
     Plan { aoi_name: "t".into(), created: "now".into(), sheets: BTreeMap::new(), sheet_band: BTreeMap::new(), layers }
+}
+
+/// Plan whose sheet_band lists the layers' sheets (band 24k).
+fn plan_one(layers: Vec<PlannedLayer>) -> Plan {
+    let mut p = plan(layers);
+    for l in &p.layers.clone() {
+        for id in &l.sheets {
+            p.sheet_band.insert(*id, "24k".into());
+        }
+    }
+    p
 }
 
 fn pl(epoch: &str, publish: bool, sheets: Vec<u64>) -> PlannedLayer {
@@ -160,4 +172,39 @@ fn run_mosaic_policy_quarantine_resume() {
 
 fn plan_empty() -> Plan {
     plan(vec![pl("latest", true, vec![99])])
+}
+
+#[test]
+fn prune_then_reuse_or_restore() {
+    let (gdal, _d, layout, _a, _b) = setup();
+    let cfg = cfg();
+    let plan = plan(vec![pl("latest", true, vec![1, 2])]);
+    let r = run_mosaic(&gdal, &cfg, &layout, &plan, false).unwrap();
+    assert_eq!(r.built, 1);
+    let pr = histopo_mosaic::prune_clipped(&layout, &r).unwrap();
+    assert_eq!(pr.sheets, 2);
+    assert!(pr.bytes > 0);
+    assert!(!layout.clipped_path("24k", 1).exists() && !layout.vrt_path("latest", "24k").exists());
+    let sc: ClippedSheet = histopo_core::report::read_json(&layout.clipped_meta("24k", 1)).unwrap();
+    assert!(sc.pruned);
+
+    // Unchanged layer: reused from pruned sidecars.
+    let r2 = run_mosaic(&gdal, &cfg, &layout, &plan, true).unwrap();
+    assert_eq!((r2.reused, r2.layers[0].status.as_str()), (1, "reused"));
+    assert!(r2.needs_restore.is_empty());
+
+    // Layer changes (sheet 2 quarantined): rebuild needed, sheet 1 is pruned -> restore, COG kept.
+    let mut q = Quarantine::default();
+    q.add(2, "qa", "seam", "bad");
+    q.save(&layout).unwrap();
+    let r3 = run_mosaic(&gdal, &cfg, &layout, &plan, true).unwrap();
+    assert_eq!(r3.layers[0].status, "needs_restore");
+    assert_eq!(r3.needs_restore, vec![1]);
+    assert!(layout.cog_path("latest", "24k").exists());
+
+    // Sheet 2 leaves the plan: its sidecar + tif are orphans.
+    let small = plan_one(vec![pl("latest", true, vec![1])]);
+    let o = histopo_mosaic::remove_orphans(&layout, &small, &["24k".to_string()]).unwrap();
+    assert_eq!(o.sheets, 1);
+    assert!(!layout.clipped_meta("24k", 2).exists() && layout.clipped_meta("24k", 1).exists());
 }

@@ -153,4 +153,7 @@ pub struct ClippedSheet {
     pub height: u32,
     pub seconds: f64,
     pub raw_bytes: u64,
+    /// The GeoTIFF at `path` was deleted after mosaicking (mosaic.prune_clipped).
+    #[serde(default)]
+    pub pruned: bool,
 }

@@ -104,3 +104,14 @@ collar, green interior, black neatline exactly on cell -85.75..-85.625 x 36.125.
 - sheet_a_nad83.tif with a catalog datum "NAD27" → quarantined check "crs", thumbnail written.
 - resume=true second run → "reused", no gdalwarp call (outputs' mtime unchanged).
 - input_hash changes with shift; needs_source respects reuse.
+
+
+## Streaming + pruning (added)
+`run_clip_streaming(.., arrivals: Option<Arrivals { expected, rx, release }>)`: sheets not in
+`expected` are clipped immediately; expected ones when `(id, true)` arrives (`(id, false)` = failed
+download: no record, caller quarantines). Band zoom is decided before any clip: local probes +
+sidecars, else `probe_url` (gdalinfo on /vsicurl/<url>, ≤5 evenly spread sheets), else previous
+band_res.json, else the band waits for all its downloads. band_res.json reports the zoom used and
+the median of all natives (warns if they disagree). `resampling = "auto"`: bilinear when
+target/native ≤ 1.2, else average. A sidecar with `pruned: true` and a matching hash is reusable
+(no source needed). Tests: streaming_arrivals, pruned_sidecar_is_reused.

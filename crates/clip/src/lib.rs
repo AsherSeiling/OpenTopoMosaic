@@ -11,7 +11,7 @@ use histopo_core::report::{read_json, write_json};
 use histopo_core::{ClippedSheet, Config, Datum, Gdal, Layout, Overrides, Plan, Quarantine, Sheet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -61,7 +61,21 @@ struct Probe {
 }
 
 fn probe_inner(gdal: &Gdal, src: &Path, sheet: &Sheet) -> Result<Probe> {
-    let info = gdal.info_json(src)?;
+    probe_from_info(gdal.info_json(src)?, sheet)
+}
+
+/// Header-only probe of a sheet's GeoTIFF at its URL (GDAL /vsicurl/ range reads, a few KB),
+/// used to pick the band zoom before downloads finish. Non-http URLs are read as local paths.
+fn probe_url(gdal: &Gdal, url: &str, sheet: &Sheet) -> Result<Probe> {
+    let path = if url.starts_with("http://") || url.starts_with("https://") { format!("/vsicurl/{url}") } else { url.to_string() };
+    let out = gdal.run(
+        "gdalinfo",
+        &["--config", "GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR", "--config", "GDAL_HTTP_USERAGENT", "histopo/0.1", "-json", &path],
+    )?;
+    probe_from_info(serde_json::from_str(&out)?, sheet)
+}
+
+fn probe_from_info(info: serde_json::Value, sheet: &Sheet) -> Result<Probe> {
     let wkt = info.pointer("/coordinateSystem/wkt").and_then(|v| v.as_str()).unwrap_or("");
     if wkt.trim().is_empty() {
         return Ok(Probe { native: None, datum: None, info });
@@ -115,7 +129,7 @@ fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
 fn sidecar_reusable(layout: &Layout, sheet: &Sheet, band: &str, cfg: &Config, ov: &Overrides, zoom: Option<u8>) -> Option<ClippedSheet> {
     let sc = read_sidecar(layout, band, sheet.scan_id)?;
     let hash = input_hash(sheet, band, &cfg.clip, ov.shift_for(sheet.scan_id));
-    if sc.hash != hash || !layout.clipped_path(band, sheet.scan_id).exists() {
+    if sc.hash != hash || !(sc.pruned || layout.clipped_path(band, sheet.scan_id).exists()) {
         return None;
     }
     let z = zoom.unwrap_or_else(|| geom::pick_zoom(sc.native_res_3857, cfg.clip.upsample_tolerance));
@@ -125,6 +139,8 @@ fn sidecar_reusable(layout: &Layout, sheet: &Sheet, band: &str, cfg: &Config, ov
 /// Sheets in the plan that need their raw GeoTIFF (no reusable clipped output).
 pub fn needs_source(cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Overrides, resume: bool) -> Vec<u64> {
     let q = Quarantine::load(layout);
+    // Reuse is judged against the band zoom (median of the band), not each sheet's own ideal zoom.
+    let band_res: BTreeMap<String, BandRes> = read_json(&layout.report("band_res")).unwrap_or_default();
     let mut out = Vec::new();
     for (&id, band) in &plan.sheet_band {
         let Some(sheet) = plan.sheets.get(&id) else { continue };
@@ -132,7 +148,7 @@ pub fn needs_source(cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Over
         if q.entries.iter().any(|e| e.scan_id == id && e.stage != "clip") {
             continue;
         }
-        if resume && sidecar_reusable(layout, sheet, band, cfg, overrides, None).is_some() {
+        if resume && sidecar_reusable(layout, sheet, band, cfg, overrides, band_res.get(band).map(|b| b.zoom)).is_some() {
             continue;
         }
         out.push(id);
@@ -165,6 +181,8 @@ fn mb(bytes: u64) -> f64 {
 struct Outcome {
     rec: SheetClipRecord,
     quarantine: Option<(String, String)>,
+    /// Native pixel size (EPSG:3857 m) when known, for the band_res report.
+    native: Option<f64>,
 }
 
 struct Ctx<'a> {
@@ -173,11 +191,9 @@ struct Ctx<'a> {
     layout: &'a Layout,
     overrides: &'a Overrides,
     resume: bool,
-    zooms: &'a BTreeMap<String, BandRes>,
-    probes: &'a BTreeMap<u64, Probe>,
 }
 
-fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str) -> Outcome {
+fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Option<u8>) -> Outcome {
     let start = Instant::now();
     let id = sheet.scan_id;
     let src = ctx.layout.download_path(id);
@@ -191,15 +207,19 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str) -> Outcome {
         raw_mb: 0.0,
         out_mb: 0.0,
     };
-    let zoom = ctx.zooms.get(band).map(|b| b.zoom);
     let has_src = src.exists();
     let mut quarantine = None;
+    let mut native = None;
 
     let res = (|| -> Result<()> {
         if ctx.resume {
             if let Some(z) = zoom {
                 if let Some(sc) = sidecar_reusable(ctx.layout, sheet, band, ctx.cfg, ctx.overrides, Some(z)) {
                     rec.status = "reused".into();
+                    native = Some(sc.native_res_3857).filter(|n| *n > 0.0);
+                    if has_src {
+                        finish_src(ctx, &src); // stale or unneeded raw download
+                    }
                     rec.raw_mb = mb(sc.raw_bytes);
                     rec.out_mb = mb(std::fs::metadata(ctx.layout.clipped_path(band, id)).map(|m| m.len()).unwrap_or(0));
                     return Ok(());
@@ -212,7 +232,11 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str) -> Outcome {
         };
         let raw_bytes = std::fs::metadata(&src)?.len();
         rec.raw_mb = mb(raw_bytes);
-        let probe = ctx.probes.get(&id).ok_or_else(|| anyhow!("source was not probed"))?;
+        let probe = match probe {
+            Some(p) => p,
+            None => probe_inner(ctx.gdal, &src, sheet)?,
+        };
+        native = probe.native;
 
         // CRS checks.
         let cat = sheet.catalog_datum();
@@ -245,7 +269,7 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str) -> Outcome {
         std::fs::create_dir_all(&scratch)?;
         let cut_path = scratch.join(format!("{id}_cut.geojson"));
         let mut scratch_files = vec![cut_path.clone()];
-        let result = warp_sheet(ctx, sheet, band, zoom, &src, &probe.info, &datum, &cut_path, &mut scratch_files, raw_bytes, start);
+        let result = warp_sheet(ctx, sheet, band, zoom, &src, &probe.info, &datum, &cut_path, &mut scratch_files, raw_bytes, start, probe.native.unwrap_or(0.0));
         for f in &scratch_files {
             let _ = std::fs::remove_file(f);
         }
@@ -276,7 +300,7 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str) -> Outcome {
         rec.error = Some(reason.clone());
     }
     rec.seconds = start.elapsed().as_secs_f64();
-    Outcome { rec, quarantine }
+    Outcome { rec, quarantine, native }
 }
 
 fn finish_src(ctx: &Ctx, src: &Path) {
@@ -330,6 +354,7 @@ fn warp_sheet(
     scratch_files: &mut Vec<PathBuf>,
     raw_bytes: u64,
     start: Instant,
+    native: f64,
 ) -> std::result::Result<u64, WarpError> {
     let id = sheet.scan_id;
     let other = WarpError::Other;
@@ -398,7 +423,7 @@ fn warp_sheet(
         os(&r),
         os("-tap"),
         os("-r"),
-        os(&resampling_for(&ctx.cfg.clip.resampling, ctx.probes.get(&id).and_then(|p| p.native).unwrap_or(0.0), geom::zoom_res(zoom))),
+        os(&resampling_for(&ctx.cfg.clip.resampling, native, geom::zoom_res(zoom))),
         os("-dstalpha"),
         os("-multi"),
         os("-wo"),
@@ -427,7 +452,6 @@ fn warp_sheet(
     let extent = [gt[0], gt[3] + gt[5] * h as f64, gt[0] + gt[1] * w as f64, gt[3]];
     let out_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     let abs = std::fs::canonicalize(&final_path).unwrap_or(final_path.clone());
-    let native = ctx.probes.get(&id).and_then(|p| p.native).unwrap_or(0.0);
     let sidecar = ClippedSheet {
         scan_id: id,
         band: band.to_string(),
@@ -442,6 +466,7 @@ fn warp_sheet(
         height: h as u32,
         seconds: start.elapsed().as_secs_f64(),
         raw_bytes,
+        pruned: false,
     };
     write_json(&ctx.layout.clipped_meta(band, id), &sidecar).map_err(other)?;
     Ok(out_bytes)
@@ -464,9 +489,54 @@ fn os(s: &str) -> std::ffi::OsString {
     s.into()
 }
 
+/// Downloads that finish while clip runs (fetch -> clip pipelining).
+pub struct Arrivals {
+    /// Sheets whose source is being downloaded; each is clipped once announced on `rx`.
+    pub expected: BTreeSet<u64>,
+    /// `(scan_id, ok)` per finished download. Failed ones are skipped (the caller quarantines them).
+    pub rx: std::sync::mpsc::Receiver<(u64, bool)>,
+    /// Called once per message, after that sheet's raw file is no longer needed.
+    pub release: Box<dyn Fn() + Send + Sync>,
+}
+
 /// Clip all plan sheets. Updates the quarantine, writes sidecars, deletes raw downloads after
 /// a successful clip unless `cfg.fetch.keep_downloads`. Does not write reports/clip.json.
 pub fn run_clip(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Overrides, resume: bool) -> Result<ClipReport> {
+    run_clip_streaming(gdal, cfg, layout, plan, overrides, resume, None)
+}
+
+/// Median native resolution -> band zoom.
+fn band_res_from(samples: &mut [f64], cfg: &Config) -> Option<BandRes> {
+    if samples.is_empty() {
+        return None;
+    }
+    let med = median(samples);
+    let zoom = geom::pick_zoom(med, cfg.clip.upsample_tolerance);
+    Some(BandRes { zoom, res: geom::zoom_res(zoom), native_median: med, samples: samples.len() })
+}
+
+/// Up to `n` items spread evenly over `v` (deterministic sample).
+fn spread<T: Copy>(v: &[T], n: usize) -> Vec<T> {
+    if v.len() <= n {
+        return v.to_vec();
+    }
+    (0..n).map(|i| v[i * (v.len() - 1) / (n - 1).max(1)]).collect()
+}
+
+/// As `run_clip`, but sheets in `arrivals.expected` are clipped as their downloads finish.
+/// Band zoom must be known before the first clip: it comes from sources already on disk and
+/// sidecars, else from header-only probes of a few sheets at their URL, else the previous
+/// band_res.json; a band with none of those waits for all of its downloads.
+#[allow(clippy::too_many_arguments)]
+pub fn run_clip_streaming(
+    gdal: &Gdal,
+    cfg: &Config,
+    layout: &Layout,
+    plan: &Plan,
+    overrides: &Overrides,
+    resume: bool,
+    arrivals: Option<Arrivals>,
+) -> Result<ClipReport> {
     let start = Instant::now();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(cfg.clip.jobs.max(1)).build().context("building rayon pool")?;
 
@@ -480,11 +550,12 @@ pub fn run_clip(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrid
         .filter_map(|(id, band)| plan.sheets.get(id).map(|s| (s, band)))
         .filter(|(s, _)| !quarantine.contains(s.scan_id))
         .collect();
+    let expected: BTreeSet<u64> = arrivals.as_ref().map(|a| a.expected.clone()).unwrap_or_default();
 
-    // Probe phase.
-    let probes: BTreeMap<u64, Probe> = pool.install(|| {
+    // Probe sources already on disk (expected ones may still be replaced by the download).
+    let mut probes: BTreeMap<u64, Probe> = pool.install(|| {
         work.par_iter()
-            .filter(|(s, _)| layout.download_path(s.scan_id).exists())
+            .filter(|(s, _)| !expected.contains(&s.scan_id) && layout.download_path(s.scan_id).exists())
             .filter_map(|(s, _)| match probe_inner(gdal, &layout.download_path(s.scan_id), s) {
                 Ok(p) => Some((s.scan_id, p)),
                 Err(e) => {
@@ -499,40 +570,133 @@ pub fn run_clip(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrid
 
     // Band zoom.
     let previous: BTreeMap<String, BandRes> = read_json(&layout.report("band_res")).unwrap_or_default();
-    let mut band_res: BTreeMap<String, BandRes> = BTreeMap::new();
     let mut bands: Vec<&String> = work.iter().map(|(_, b)| *b).collect();
     bands.sort();
     bands.dedup();
+    let mut zooms: BTreeMap<String, u8> = BTreeMap::new();
     for band in bands {
         let mut samples = Vec::new();
-        for (s, b) in &work {
-            if *b != band {
-                continue;
-            }
+        for (s, b) in work.iter().filter(|(_, b)| *b == band) {
             if let Some(n) = probes.get(&s.scan_id).and_then(|p| p.native) {
                 samples.push(n);
-            } else if let Some(sc) = read_sidecar(layout, band, s.scan_id) {
-                if sc.native_res_3857 > 0.0 {
-                    samples.push(sc.native_res_3857);
-                }
+            } else if let Some(sc) = read_sidecar(layout, b, s.scan_id).filter(|sc| sc.native_res_3857 > 0.0) {
+                samples.push(sc.native_res_3857);
             }
         }
         if samples.is_empty() {
-            if let Some(prev) = previous.get(band) {
-                band_res.insert(band.clone(), prev.clone());
-            }
-            continue;
+            let pending: Vec<&Sheet> = work.iter().filter(|(s, b)| *b == band && expected.contains(&s.scan_id)).map(|(s, _)| *s).collect();
+            let picks = spread(&pending, 5);
+            samples = pool.install(|| {
+                picks
+                    .par_iter()
+                    .filter_map(|s| match probe_url(gdal, &s.geotiff_url, s) {
+                        Ok(p) => p.native,
+                        Err(e) => {
+                            tracing::warn!("remote probe of {} failed: {e:#}", s.scan_id);
+                            None
+                        }
+                    })
+                    .collect()
+            });
         }
-        let n = samples.len();
-        let med = median(&mut samples);
-        let zoom = geom::pick_zoom(med, cfg.clip.upsample_tolerance);
-        band_res.insert(band.clone(), BandRes { zoom, res: geom::zoom_res(zoom), native_median: med, samples: n });
+        if let Some(br) = band_res_from(&mut samples, cfg) {
+            zooms.insert(band.clone(), br.zoom);
+        } else if let Some(prev) = previous.get(band) {
+            zooms.insert(band.clone(), prev.zoom);
+        }
     }
-    write_json(&layout.report("band_res"), &band_res)?;
 
     // Per-sheet phase.
-    let ctx = Ctx { gdal, cfg, layout, overrides, resume, zooms: &band_res, probes: &probes };
-    let outcomes: Vec<Outcome> = pool.install(|| work.par_iter().map(|(s, b)| clip_one(&ctx, s, b)).collect());
+    let ctx = Ctx { gdal, cfg, layout, overrides, resume };
+    let outcomes: std::sync::Mutex<Vec<Outcome>> = std::sync::Mutex::new(Vec::new());
+    let push = |o: Outcome| outcomes.lock().expect("outcomes lock").push(o);
+    let mut deferred: Vec<(&Sheet, &String)> = Vec::new();
+    pool.in_place_scope(|sc| {
+        for &(s, b) in work.iter().filter(|(s, _)| !expected.contains(&s.scan_id)) {
+            let (probe, zoom, ctx, push) = (probes.remove(&s.scan_id), zooms.get(b.as_str()).copied(), &ctx, &push);
+            sc.spawn(move |_| push(clip_one(ctx, s, b, probe, zoom)));
+        }
+        let Some(a) = arrivals.as_ref() else { return };
+        let release: &(dyn Fn() + Send + Sync) = &*a.release;
+        let by_id: BTreeMap<u64, (&Sheet, &String)> = work.iter().filter(|(s, _)| expected.contains(&s.scan_id)).map(|&(s, b)| (s.scan_id, (s, b))).collect();
+        let mut seen = BTreeSet::new();
+        for (id, ok) in a.rx.iter() {
+            seen.insert(id);
+            let Some(&(s, b)) = by_id.get(&id).filter(|_| ok) else {
+                (a.release)();
+                continue;
+            };
+            match zooms.get(b.as_str()).copied() {
+                Some(z) => {
+                    let (ctx, push) = (&ctx, &push);
+                    sc.spawn(move |_| {
+                        push(clip_one(ctx, s, b, None, Some(z)));
+                        release();
+                    });
+                }
+                None => {
+                    // Zoom unknown: hold until all downloads are in. Release now so fetch can't stall.
+                    (a.release)();
+                    deferred.push((s, b));
+                }
+            }
+        }
+        // Expected but never announced (fetch task died): clip_one reports missing_source.
+        deferred.extend(by_id.iter().filter(|(id, _)| !seen.contains(*id)).map(|(_, v)| *v));
+    });
+    if !deferred.is_empty() {
+        let mut by_band: BTreeMap<&String, Vec<f64>> = BTreeMap::new();
+        let local: BTreeMap<u64, Probe> = pool.install(|| {
+            deferred
+                .par_iter()
+                .filter(|(s, _)| layout.download_path(s.scan_id).exists())
+                .filter_map(|(s, _)| probe_inner(gdal, &layout.download_path(s.scan_id), s).ok().map(|p| (s.scan_id, p)))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect()
+        });
+        for (s, b) in &deferred {
+            if let Some(n) = local.get(&s.scan_id).and_then(|p| p.native) {
+                by_band.entry(b).or_default().push(n);
+            }
+        }
+        for (b, mut v) in by_band {
+            if !zooms.contains_key(b.as_str()) {
+                if let Some(br) = band_res_from(&mut v, cfg) {
+                    zooms.insert(b.clone(), br.zoom);
+                }
+            }
+        }
+        let mut local = local;
+        let items: Vec<(&Sheet, &String, Option<Probe>)> = deferred.iter().map(|&(s, b)| (s, b, local.remove(&s.scan_id))).collect();
+        let more: Vec<Outcome> = pool.install(|| {
+            items.into_par_iter().map(|(s, b, p)| clip_one(&ctx, s, b, p, zooms.get(b.as_str()).copied())).collect()
+        });
+        outcomes.lock().expect("outcomes lock").extend(more);
+    }
+    let mut outcomes = outcomes.into_inner().expect("outcomes lock");
+    outcomes.sort_by_key(|o| o.rec.scan_id);
+
+    // band_res report: zoom used + median of every native resolution seen.
+    let mut band_res: BTreeMap<String, BandRes> = BTreeMap::new();
+    for (band, &zoom) in &zooms {
+        let mut v: Vec<f64> = outcomes.iter().filter(|o| &o.rec.band == band).filter_map(|o| o.native).collect();
+        match band_res_from(&mut v, cfg) {
+            Some(mut br) => {
+                if br.zoom != zoom {
+                    tracing::warn!(band = %band, used = zoom, full_median = br.zoom, "band zoom from early sample differs from the full median");
+                }
+                br.zoom = zoom;
+                br.res = geom::zoom_res(zoom);
+                band_res.insert(band.clone(), br);
+            }
+            None => {
+                let prev = previous.get(band).cloned().unwrap_or(BandRes { zoom, res: geom::zoom_res(zoom), native_median: 0.0, samples: 0 });
+                band_res.insert(band.clone(), prev);
+            }
+        }
+    }
+    write_json(&layout.report("band_res"), &band_res)?;
 
     let mut report = ClipReport { band_res, sheets: Vec::new(), done: 0, reused: 0, quarantined: 0, missing: 0, errors: 0, seconds: 0.0 };
     for o in outcomes {

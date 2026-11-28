@@ -17,7 +17,8 @@ pub const MOSAIC_VERSION: u32 = 1;
 pub struct LayerMosaic {
     pub epoch: String,
     pub band: String,
-    /// "built" | "reused" | "skipped_policy" | "empty"
+    /// "built" | "reused" | "skipped_policy" | "empty" | "needs_restore" (must be rebuilt but
+    /// some of its clipped sheets were pruned; the old COG is kept)
     pub status: String,
     pub sheets_used: Vec<u64>,
     /// Quarantined or no sidecar.
@@ -36,6 +37,15 @@ pub struct MosaicReport {
     pub built: usize,
     pub reused: usize,
     pub seconds: f64,
+    /// Pruned sheets that must be re-fetched and re-clipped before their layers can be rebuilt.
+    #[serde(default)]
+    pub needs_restore: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub sheets: usize,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,6 +159,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
     let quarantine = Quarantine::load(layout);
     let mut layers = Vec::new();
     let (mut built, mut reused) = (0usize, 0usize);
+    let mut needs_restore: Vec<u64> = Vec::new();
 
     for pl in &plan.layers {
         let lt = Instant::now();
@@ -180,7 +191,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
             }
             let sidecar: Option<ClippedSheet> = read_json(&layout.clipped_meta(&pl.band, id)).ok();
             match sidecar {
-                Some(s) if Path::new(&s.path).exists() => sources.push(s),
+                Some(s) if s.pruned || Path::new(&s.path).exists() => sources.push(s),
                 _ => rec.sheets_dropped.push(id),
             }
         }
@@ -198,6 +209,11 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
         if resume && cog.exists() && stored.is_some_and(|s| s.hash == rec.hash) {
             rec.status = "reused".into();
             reused += 1;
+        } else if sources.iter().any(|s| !Path::new(&s.path).exists()) {
+            let missing: Vec<u64> = sources.iter().filter(|s| !Path::new(&s.path).exists()).map(|s| s.scan_id).collect();
+            tracing::warn!(epoch = %pl.epoch, band = %pl.band, ?missing, "layer must be rebuilt but sheets were pruned");
+            needs_restore.extend(missing);
+            rec.status = "needs_restore".into();
         } else {
             tracing::info!(epoch = %pl.epoch, band = %pl.band, sheets = sources.len(), "building mosaic");
             build_layer(gdal, cfg, layout, &pl.epoch, &pl.band, &sources)?;
@@ -210,5 +226,63 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
         rec.seconds = lt.elapsed().as_secs_f64();
         layers.push(rec);
     }
-    Ok(MosaicReport { layers, built, reused, seconds: t0.elapsed().as_secs_f64() })
+    needs_restore.sort_unstable();
+    needs_restore.dedup();
+    Ok(MosaicReport { layers, built, reused, seconds: t0.elapsed().as_secs_f64(), needs_restore })
+}
+
+/// Delete the clipped GeoTIFFs of every sheet used by a built/reused layer, mark their sidecars
+/// `pruned`, and remove the layers' VRTs (which point at them). Quarantined sheets are not in
+/// any layer, so they keep their intermediates for review. Call only after a mosaic run with
+/// no `needs_restore`.
+pub fn prune_clipped(layout: &Layout, report: &MosaicReport) -> Result<PruneReport> {
+    let mut out = PruneReport::default();
+    let mut done = std::collections::BTreeSet::new();
+    for l in report.layers.iter().filter(|l| l.status == "built" || l.status == "reused") {
+        for &id in &l.sheets_used {
+            if !done.insert(id) {
+                continue;
+            }
+            let meta = layout.clipped_meta(&l.band, id);
+            let Ok(mut sc) = read_json::<ClippedSheet>(&meta) else { continue };
+            let tif = PathBuf::from(&sc.path);
+            if let Ok(m) = std::fs::metadata(&tif) {
+                std::fs::remove_file(&tif).with_context(|| format!("removing {}", tif.display()))?;
+                out.bytes += m.len();
+            }
+            if !sc.pruned {
+                sc.pruned = true;
+                write_json(&meta, &sc)?;
+                out.sheets += 1;
+            }
+        }
+        let _ = std::fs::remove_file(layout.vrt_path(&l.epoch, &l.band));
+        let _ = std::fs::remove_file(layout.vrt_dir().join(format!("{}_{}.txt", l.epoch, l.band)));
+    }
+    Ok(out)
+}
+
+/// Delete clipped outputs (tif + sidecar) of sheets no longer in the plan (e.g. after a
+/// selection change). Returns the number of sheets and bytes removed.
+pub fn remove_orphans(layout: &Layout, plan: &Plan, bands: &[String]) -> Result<PruneReport> {
+    let mut out = PruneReport::default();
+    for band in bands {
+        let Ok(rd) = std::fs::read_dir(layout.clipped_dir(band)) else { continue };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()) else { continue };
+            if plan.sheet_band.get(&id).is_some_and(|b| b == band) {
+                continue;
+            }
+            let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("");
+            if ext == "tif" || ext == "json" {
+                out.bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+                if ext == "json" {
+                    out.sheets += 1;
+                }
+            }
+        }
+    }
+    Ok(out)
 }

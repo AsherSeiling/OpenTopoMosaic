@@ -59,6 +59,7 @@ concurrency = 16
 keep_downloads = false
 retries = 4
 timeout_secs = 600
+max_pending = 32        # fetch+clip pipelined: at most this many raw files waiting for clip
 
 [clip]
 jobs = 4
@@ -69,6 +70,7 @@ upsample_tolerance = 0.10   # allow target pixel up to 10% finer than native: 24
 
 [mosaic]
 jpeg_quality = 85
+prune_clipped = true    # delete clipped intermediates after mosaic (~28-110 MB/quad); --resume re-fetches only if a layer must rebuild
 
 [qa]
 white_threshold = 235

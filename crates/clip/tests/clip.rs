@@ -157,3 +157,65 @@ fn shift_and_keep_downloads() {
     assert!(layout.download_path(1).exists());
     assert!(!layout.scratch_dir().join("1_shift.vrt").exists());
 }
+
+/// fetch -> clip pipelining: nothing on disk at start, zoom from a URL probe (local path here),
+/// sources "arrive" from another thread; a failed download is skipped; every message is released.
+#[test]
+fn streaming_arrivals() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let gdal = Gdal::detect().unwrap();
+    let (_d, layout, mut plan) = setup(&[(1, -85.75, "NAD27", "sheet_a_nad27.tif"), (2, -85.625, "NAD27", "sheet_b_nad27.tif")]);
+    plan.sheets.insert(3, sheet(3, -85.5, "NAD27"));
+    plan.sheet_band.insert(3, "24k".into());
+    // Move sources away; they come back one at a time as "downloads".
+    let staged = layout.aoi_dir().join("staged");
+    std::fs::create_dir_all(&staged).unwrap();
+    for id in [1u64, 2] {
+        std::fs::rename(layout.download_path(id), staged.join(format!("{id}.tif"))).unwrap();
+        plan.sheets.get_mut(&id).unwrap().geotiff_url = staged.join(format!("{id}.tif")).display().to_string();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let released = Arc::new(AtomicUsize::new(0));
+    let r2 = released.clone();
+    let arrivals = Arrivals { expected: [1u64, 2, 3].into(), rx, release: Box::new(move || {
+        r2.fetch_add(1, Ordering::SeqCst);
+    }) };
+    let (st, dl) = (staged.clone(), [layout.download_path(1), layout.download_path(2)]);
+    let feeder = std::thread::spawn(move || {
+        for (i, id) in [1u64, 2].iter().enumerate() {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::fs::copy(st.join(format!("{id}.tif")), &dl[i]).unwrap();
+            tx.send((*id, true)).unwrap();
+        }
+        tx.send((3, false)).unwrap();
+    });
+    let rep = run_clip_streaming(&gdal, &cfg(false), &layout, &plan, &Overrides::default(), false, Some(arrivals)).unwrap();
+    feeder.join().unwrap();
+    assert_eq!((rep.done, rep.errors, rep.missing), (2, 0, 0), "{:?}", rep.sheets);
+    assert_eq!(rep.sheets.len(), 2, "failed download must not get a clip record");
+    assert_eq!(rep.band_res["24k"].zoom, 11);
+    assert_eq!(released.load(Ordering::SeqCst), 3);
+    for id in [1u64, 2] {
+        assert!(layout.clipped_path("24k", id).exists());
+        assert!(!layout.download_path(id).exists());
+    }
+}
+
+/// A pruned sidecar (intermediate deleted after mosaic) is still reusable on --resume.
+#[test]
+fn pruned_sidecar_is_reused() {
+    let gdal = Gdal::detect().unwrap();
+    let (_d, layout, plan) = setup(&[(1, -85.75, "NAD27", "sheet_a_nad27.tif")]);
+    let (c, ov) = (cfg(false), Overrides::default());
+    run_clip(&gdal, &c, &layout, &plan, &ov, false).unwrap();
+    let meta = layout.clipped_meta("24k", 1);
+    let mut sc: histopo_core::ClippedSheet = histopo_core::report::read_json(&meta).unwrap();
+    std::fs::remove_file(layout.clipped_path("24k", 1)).unwrap();
+    assert_eq!(needs_source(&c, &layout, &plan, &ov, true), vec![1], "deleted without pruned flag => re-fetch");
+    sc.pruned = true;
+    histopo_core::report::write_json(&meta, &sc).unwrap();
+    assert!(needs_source(&c, &layout, &plan, &ov, true).is_empty());
+    let rep = run_clip(&gdal, &c, &layout, &plan, &ov, true).unwrap();
+    assert_eq!(rep.reused, 1, "{:?}", rep.sheets);
+}

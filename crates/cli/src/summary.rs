@@ -87,10 +87,15 @@ pub fn render(cfg: &Config, layout: &Layout, run: &Value, wall: f64) -> String {
     }
     // Totals from the per-sheet sidecars (survive --resume runs that did no new work).
     let mut side: Vec<(f64, f64, f64)> = Vec::new(); // (raw MB, clipped MB, clip seconds)
+    let mut pruned = 0usize;
     for b in &cfg.bands {
         if let Ok(rd) = std::fs::read_dir(layout.clipped_dir(&b.name)) {
             for e in rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json")) {
                 if let Ok(v) = std::fs::read(e.path()).map(|b| serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null)) {
+                    if v["pruned"] == true {
+                        pruned += 1;
+                        continue;
+                    }
                     let out_mb = std::fs::metadata(e.path().with_extension("tif")).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
                     side.push((f(&v["raw_bytes"]) / 1e6, out_mb, f(&v["seconds"])));
                 }
@@ -106,6 +111,14 @@ pub fn render(cfg: &Config, layout: &Layout, run: &Value, wall: f64) -> String {
             side.iter().map(|x| x.0).sum::<f64>() / n,
             side.iter().map(|x| x.1).sum::<f64>() / n,
             side.iter().map(|x| x.2).sum::<f64>() / n
+        );
+    }
+    if pruned > 0 {
+        let prune = load(layout, "prune");
+        let _ = writeln!(
+            s,
+            "- pruned intermediates: {pruned} sheets (last prune freed {:.0} MB); `--resume` reuses them unless a layer must be rebuilt",
+            f(&prune["bytes"]) / 1e6
         );
     }
     if !clipped.is_empty() {
@@ -165,12 +178,14 @@ pub fn render(cfg: &Config, layout: &Layout, run: &Value, wall: f64) -> String {
     if !qa.is_null() {
         let _ = writeln!(
             s,
-            "\n## QA\n\n- sheets checked {}, failed {}, quarantined {}  \n- seams checked {}, failed {}",
+            "\n## QA\n\n- sheets checked {}, failed {}, quarantined {}  \n- seams checked {}, failed {}  \n- pruned sheets {} ({} results carried forward from the previous QA run)",
             u(&qa["sheets_checked"]),
             u(&qa["sheets_failed"]),
             u(&qa["sheets_quarantined"]),
             u(&qa["seams_checked"]),
-            u(&qa["seams_failed"])
+            u(&qa["seams_failed"]),
+            u(&qa["sheets_pruned"]),
+            u(&qa["carried_forward"])
         );
         for seam in qa["seams"].as_array().cloned().unwrap_or_default().iter().filter(|x| x["passed"] == false) {
             let _ = writeln!(

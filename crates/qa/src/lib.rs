@@ -62,6 +62,12 @@ pub struct QaReport {
     pub seams_checked: usize,
     pub seams_failed: usize,
     pub seconds: f64,
+    /// Sheets whose clipped intermediate was pruned after mosaicking. Their sheet results and
+    /// the seams touching them are carried forward from the previous qa.json (not rechecked).
+    #[serde(default)]
+    pub sheets_pruned: usize,
+    #[serde(default)]
+    pub carried_forward: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -460,6 +466,7 @@ fn thumbnail(gdal: &Gdal, layout: &Layout, clipped: &ClippedSheet) -> Result<()>
 /// Everything: sheet checks, seams, coverage copy, quarantine, thumbnails, reports/qa.json.
 pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Overrides) -> Result<QaReport> {
     let t0 = Instant::now();
+    let previous: Option<QaReport> = read_json(&layout.report("qa")).ok();
     let mut quarantine = Quarantine::load(layout);
     quarantine.clear_stage("qa");
     let todo: Vec<(&Sheet, ClippedSheet)> = plan
@@ -503,8 +510,33 @@ pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides
         sheets.push(q);
     }
     quarantine.save(layout)?;
-    let seams = check_seams(gdal, cfg, layout, plan)?;
+    let mut seams = check_seams(gdal, cfg, layout, plan)?;
+    // Pruned sheets: carry their previous results forward.
+    let pruned: std::collections::BTreeSet<u64> = plan
+        .sheet_band
+        .iter()
+        .filter(|(id, band)| {
+            read_json::<ClippedSheet>(&layout.clipped_meta(band, **id)).is_ok_and(|c| c.pruned && !Path::new(&c.path).exists())
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let mut carried = 0;
+    if let Some(prev) = previous.filter(|_| !pruned.is_empty()) {
+        let fresh: std::collections::BTreeSet<u64> = sheets.iter().map(|x: &SheetQa| x.scan_id).collect();
+        for q in prev.sheets.into_iter().filter(|q| pruned.contains(&q.scan_id) && !fresh.contains(&q.scan_id)) {
+            sheets.push(q);
+            carried += 1;
+        }
+        for q in prev.seams.into_iter().filter(|q| pruned.contains(&q.a) || pruned.contains(&q.b)) {
+            if !seams.iter().any(|x| x.epoch == q.epoch && x.band == q.band && x.a == q.a && x.b == q.b && x.edge == q.edge) {
+                seams.push(q);
+                carried += 1;
+            }
+        }
+    }
     let report = QaReport {
+        sheets_pruned: pruned.len(),
+        carried_forward: carried,
         sheets_checked: sheets.len(),
         sheets_failed: sheets.iter().filter(|q| !q.passed).count(),
         sheets_quarantined: quarantined,

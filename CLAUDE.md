@@ -18,6 +18,11 @@ multi-scale (bands), multi-epoch COG mosaics + a QGIS project. First AOI: Putnam
 
 Stages: `plan -> fetch -> clip -> qa -> mosaic -> publish`. Data flows via files in the work dir
 (plan.json, clipped/<band>/<id>.json sidecars, reports/*.json) — crates don't call each other.
+The CLI runs fetch+clip pipelined (std mpsc channel + `fetch.max_pending` backlog); band zoom is
+fixed up front (local probes/sidecars, else /vsicurl/ header probes). With
+`mosaic.prune_clipped`, clipped tifs are deleted after a clean mosaic (sidecars keep
+`pruned: true`); a layer that must rebuild reports `needs_restore` and the CLI runs one restore
+pass (re-fetch those sheets -> clip -> qa -> mosaic). QA carries pruned sheets' results forward.
 
 ## Commands
 ```bash

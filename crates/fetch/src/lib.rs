@@ -45,18 +45,47 @@ pub struct FetchReport {
     pub outcomes: Vec<FetchOutcome>,
 }
 
+/// Bounds how many finished downloads may wait for a consumer (e.g. clip). Each job takes a
+/// slot before it starts; the consumer calls `release` once per notification it handled.
+#[derive(Clone)]
+pub struct Backlog(Arc<Semaphore>);
+impl Backlog {
+    pub fn new(slots: usize) -> Self {
+        Self(Arc::new(Semaphore::new(slots.max(1))))
+    }
+    pub fn release(&self) {
+        self.0.add_permits(1);
+    }
+}
+
+/// Per-job completion notifications for pipelining: `(scan_id, ok)` is sent as soon as a job
+/// finishes (skipped-on-disk jobs count as ok).
+pub struct Notify {
+    pub tx: std::sync::mpsc::Sender<(u64, bool)>,
+    pub backlog: Option<Backlog>,
+}
+
 pub fn fetch_all(jobs: Vec<FetchJob>, cfg: &FetchConfig) -> FetchReport {
     fetch_all_with_backoff(jobs, cfg, Duration::from_secs(1))
 }
 
+/// Like `fetch_all`, notifying `notify.tx` as each job finishes. Jobs start in the given order.
+pub fn fetch_all_notify(jobs: Vec<FetchJob>, cfg: &FetchConfig, notify: Notify) -> FetchReport {
+    fetch_inner(jobs, cfg, Duration::from_secs(1), Some(notify))
+}
+
 pub fn fetch_all_with_backoff(jobs: Vec<FetchJob>, cfg: &FetchConfig, base: Duration) -> FetchReport {
+    fetch_inner(jobs, cfg, base, None)
+}
+
+fn fetch_inner(jobs: Vec<FetchJob>, cfg: &FetchConfig, base: Duration, notify: Option<Notify>) -> FetchReport {
     let start = Instant::now();
     let njobs = jobs.len();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("build tokio runtime");
-    let mut outcomes = rt.block_on(run_all(jobs, cfg, base));
+    let mut outcomes = rt.block_on(run_all(jobs, cfg, base, notify));
     outcomes.sort_by_key(|o| o.scan_id);
     let ok = outcomes.iter().filter(|o| o.ok).count();
     FetchReport {
@@ -70,7 +99,7 @@ pub fn fetch_all_with_backoff(jobs: Vec<FetchJob>, cfg: &FetchConfig, base: Dura
     }
 }
 
-async fn run_all(jobs: Vec<FetchJob>, cfg: &FetchConfig, base: Duration) -> Vec<FetchOutcome> {
+async fn run_all(jobs: Vec<FetchJob>, cfg: &FetchConfig, base: Duration, notify: Option<Notify>) -> Vec<FetchOutcome> {
     let client = match Client::builder()
         .user_agent("histopo/0.1")
         .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
@@ -88,13 +117,32 @@ async fn run_all(jobs: Vec<FetchJob>, cfg: &FetchConfig, base: Duration) -> Vec<
     let sem = Arc::new(Semaphore::new(cfg.concurrency.clamp(1, 32)));
     let retries = cfg.retries;
     let mut handles = Vec::with_capacity(jobs.len());
+    let tx = notify.as_ref().map(|n| n.tx.clone());
+    let backlog = notify.as_ref().and_then(|n| n.backlog.clone());
+    drop(notify);
     for job in &jobs {
         let (client, sem, j) = (client.clone(), sem.clone(), job.clone());
+        let (tx, backlog) = (tx.clone(), backlog.clone());
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire_owned().await.expect("semaphore closed");
-            run_job(&client, &j, retries, base).await
+            // The backlog slot is handed to the consumer with the notification (it releases it).
+            if let Some(b) = &backlog {
+                b.0.acquire().await.expect("backlog closed").forget();
+            }
+            let o = {
+                let _permit = sem.acquire_owned().await.expect("semaphore closed");
+                run_job(&client, &j, retries, base).await
+            };
+            if let Some(tx) = &tx {
+                if tx.send((o.scan_id, o.ok)).is_err() {
+                    if let Some(b) = &backlog {
+                        b.release(); // consumer gone: don't block later jobs
+                    }
+                }
+            }
+            o
         }));
     }
+    drop(tx);
     let mut out = Vec::with_capacity(jobs.len());
     for (h, job) in handles.into_iter().zip(&jobs) {
         out.push(match h.await {
