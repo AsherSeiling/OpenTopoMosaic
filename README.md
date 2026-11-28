@@ -225,7 +225,9 @@ or replaced on its own. The CLI pipelines **fetch and clip** (a bounded channel;
 - **Filtering:** bands filter by `scales`, `grid_sizes` and `exclude_variations` (by default
   `OrthophotoQuad`, `OrthophotoMap` and `Planimetric` are dropped), so "latest" means the newest
   **real line-drawn topo**, not a 2000s photo-image map.
-- **Epochs:** `latest` (currently the only one built), or year/decade windows. Epochs always use
+- **Epochs:** `latest` (currently the only one built), `earliest`, `decade`, or `series` (latest
+  edition within a `from`/`to` year window, nearest edition where a cell has none; see
+  `configs/tn_series.toml`). Epochs always use
   **`date_on_map`**; the imprint year only breaks ties between reprints.
 - **Duplicate scans** of one edition: the scan with the **woodland green plate** wins (a cheap
   probe of the overview, cached in `catalog/woodland.json`). This avoids black-and-white or
@@ -649,6 +651,13 @@ cargo build --release
   can be decades apart. Each quad's edition year is in the footprints/frames attributes.
 - **Scope:** only the 24k band and the `latest` epoch have been built at scale. The engine
   supports other bands and epochs (see `years.py` for why they're not complete yet).
+- **USGS source errors:** the HTMC occasionally files a scan under the wrong quad. In Tennessee,
+  `TN_Clifton_148996_1968` actually contains the Clinton quadrangle. Such scans are excluded with
+  `blacklist` in that block's `overrides.toml`, and the next edition is used. A statewide check
+  (correlating every sheet's image against every other sheet) found no other duplicates.
+- **Block edges at small scales:** at whole-state zoom levels a faint line can show along block
+  boundaries, because the block COG overviews predate the cross-block seam repair. Full
+  resolution and regional zooms are clean.
 - **Platform:** developed and tested on macOS. Linux should work with GDAL + PROJ grids
   installed.
 

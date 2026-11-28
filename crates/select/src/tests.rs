@@ -250,3 +250,29 @@ fn orthophoto_editions_are_never_selected() {
     assert_eq!(ids(&p, "latest", "24k"), vec![30]);
     assert!(rep.excluded.iter().any(|e| e.scan_id == 31 && e.reason.contains("OrthophotoQuad")));
 }
+
+#[test]
+fn series_takes_latest_in_window_else_nearest() {
+    let mut c = cfg("strict");
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "series", "rule": "series", "from": 1950, "to": 1959})).unwrap()];
+    let mut g = grid();
+    // cell 2 gets a later 1950s reprint of the same series: the latest version wins
+    let mut r = sheet(8, 2, Some(1958));
+    r.imprint_year = Some(1975);
+    g.push(r);
+    let (plan, _) = build_plan(&c, &aoi(), &g, &Overrides::default()).unwrap();
+    let l = plan.layer("series", "24k").unwrap();
+    // c0: 1955 (in window, not the 1982 latest); c1: 1946 (4 yrs from window) beats 1982 (23);
+    // c2: 1958; c3: only 1982 (nearest available). Full coverage, published.
+    let mut got = l.sheets.clone();
+    got.sort();
+    assert_eq!(got, vec![2, 4, 7, 8]);
+    assert!(l.publish && (l.coverage - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn series_requires_window() {
+    let toml = "work_dir = \"/tmp/x\"\n[aoi]\nname = \"t\"\ngeoid = \"1\"\n[[bands]]\nname = \"24k\"\nscales = [24000]\n[[epochs]]\nname = \"s\"\nrule = \"series\"\n";
+    let c: histopo_core::Config = toml::from_str(toml).unwrap();
+    assert!(c.validate().is_err());
+}

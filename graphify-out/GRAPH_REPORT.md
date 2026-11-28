@@ -1,22 +1,22 @@
 # Graph Report - TΝ Μosaic  (2026-11-28)
 
 ## Corpus Check
-- 65 files · ~68,602 words
+- 65 files · ~69,078 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 11 file(s) not represented in the graph (top: .tif 4, (none) 2, .csv 2)
+- Unclassified: 12 file(s) not represented in the graph (top: .tif 4, (none) 2, .toml 2)
 
 ## Summary
-- 1018 nodes · 2572 edges · 39 communities (32 shown, 7 thin omitted)
-- Extraction: 94% EXTRACTED · 6% INFERRED · 0% AMBIGUOUS · INFERRED: 154 edges (avg confidence: 0.83)
+- 1023 nodes · 2587 edges · 36 communities (32 shown, 4 thin omitted)
+- Extraction: 94% EXTRACTED · 6% INFERRED · 0% AMBIGUOUS · INFERRED: 155 edges (avg confidence: 0.83)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `007943de`
+- Built from commit: `590f37aa`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
 ## Community Hubs (Navigation)
-- mosaic/src/lib.rs
+- Gdal
 - fetch/src/lib.rs
 - seams.rs
 - main.rs
@@ -30,18 +30,16 @@
 - qa/src/lib.rs
 - color.rs
 - Sheet
-- tests.rs
+- Quarantine
 - Layout
 - OpenTopoMosaic
 - Config
-- summary.rs
 - gdal.rs
 - Spec: histopo-mosaic
 - result
 - Backlog
 - histopo-cli
 - Website handoff: histopo Tennessee mosaic
-- mosaic.rs
 - Spec: histopo-qa
 - Spec: histopo-clip
 - histopo
@@ -51,14 +49,13 @@
 - report
 - Spec: histopo-select
 - path
-- pathbuf
 - make_fixtures.sh
 
 ## God Nodes (most connected - your core abstractions)
 1. `Layout` - 97 edges
 2. `Gdal` - 75 edges
 3. `Config` - 70 edges
-4. `Sheet` - 59 edges
+4. `Sheet` - 61 edges
 5. `Plan` - 43 edges
 6. `Bounds` - 32 edges
 7. `ClippedSheet` - 29 edges
@@ -75,17 +72,17 @@
   crates/cli/src/main.rs → crates/core/src/report.rs
 - `input_hash()` --calls--> `hash_json()`  [INFERRED]
   crates/clip/src/lib.rs → crates/core/src/hash.rs
-- `clip_resume_and_collar()` --calls--> `needs_source()`  [INFERRED]
-  crates/clip/tests/clip.rs → crates/clip/src/lib.rs
+- `needs_source()` --calls--> `read_json()`  [INFERRED]
+  crates/clip/src/lib.rs → crates/core/src/report.rs
 
 ## Import Cycles
 - 1-file cycle: `crates/clip/src/lib.rs -> crates/clip/src/lib.rs`
 
-## Communities (39 total, 7 thin omitted)
+## Communities (36 total, 4 thin omitted)
 
-### Community 0 - "mosaic/src/lib.rs"
-Cohesion: 0.15
-Nodes (28): ClippedSheet, write_json(), build_layer(), build_layer_with(), cog_sidecar_path(), CogSidecar, color_dir(), color_inputs() (+20 more)
+### Community 0 - "Gdal"
+Cohesion: 0.07
+Nodes (56): Gdal, ClippedSheet, Plan, PlannedLayer, write_json(), buildvrt(), combine_layer(), CombinedLayer (+48 more)
 
 ### Community 1 - "fetch/src/lib.rs"
 Cohesion: 0.08
@@ -109,7 +106,7 @@ Nodes (28): aoi_rings(), ascii(), centre(), decade_color(), Doc, f(), hms(), Inp
 
 ### Community 6 - "grid.rs"
 Cohesion: 0.09
-Nodes (41): carries_oblique_contour_through(), cleanup(), contrast(), DARK, detect(), detects_and_removes_black_line(), EDGE, expected_lines() (+33 more)
+Nodes (39): carries_oblique_contour_through(), cleanup(), contrast(), DARK, detect(), detects_and_removes_black_line(), EDGE, expected_lines() (+31 more)
 
 ### Community 7 - "align_check.py"
 Cohesion: 0.09
@@ -121,47 +118,47 @@ Nodes (25): aligned_sheet_has_no_deviation(), ALONG, COLLAR_MIN, correct(), Corr
 
 ### Community 9 - "clip/src/lib.rs"
 Cohesion: 0.06
-Nodes (61): Arrivals, band_res_from(), BandRes, clip_one(), CLIP_VERSION, ClipReport, Ctx, datum_name() (+53 more)
+Nodes (62): Arrivals, band_res_from(), BandRes, clip_one(), CLIP_VERSION, ClipReport, Ctx, datum_name() (+54 more)
 
 ### Community 10 - "publish/src/lib.rs"
 Cohesion: 0.11
 Nodes (31): cfg(), collect_coords(), esc(), escapes_attrs(), extent_of_aoi(), extent_of_footprints(), FOOTPRINT_LAYER, footprints_maplayer_xml() (+23 more)
 
 ### Community 11 - "qa/src/lib.rs"
-Cohesion: 0.06
-Nodes (49): needs_source(), sample_window(), Gdal, Plan, read_json(), buildvrt(), combine_layer(), CombinedLayer (+41 more)
+Cohesion: 0.11
+Nodes (31): read_json(), analyze_pixels(), build(), check_dir(), check_seams(), check_sheet(), clean_neatline_at_zero(), DARK (+23 more)
 
 ### Community 12 - "color.rs"
 Cohesion: 0.09
-Nodes (54): Anchors, apply(), chroma(), COLOR_VERSION, Correction, Curve, curve_keeps_light_tints_and_blackens_ink(), cyan() (+46 more)
+Nodes (55): Anchors, apply(), chroma(), COLOR_VERSION, Correction, Curve, curve_keeps_light_tints_and_blackens_ink(), cyan() (+47 more)
 
 ### Community 13 - "Sheet"
-Cohesion: 0.06
-Nodes (28): DecadePolicy, Partial, Strict, EpochConfig, EpochRule, Decade, Earliest, Latest (+20 more)
+Cohesion: 0.09
+Nodes (41): Aoi, from_geojson_str(), load_or_fetch(), build_plan(), build_plan_with(), Cand, CoverageReport, earliest_cmp() (+33 more)
 
-### Community 14 - "tests.rs"
-Cohesion: 0.30
-Nodes (21): from_geojson_str(), load_or_fetch(), build_plan(), aoi(), band_grid_size_filter(), bands_are_independent(), blacklist_and_force(), cell() (+13 more)
+### Community 15 - "Layout"
+Cohesion: 0.09
+Nodes (15): f(), load(), render(), u(), Layout, area_km2(), chrono_now(), civil() (+7 more)
 
 ### Community 16 - "OpenTopoMosaic"
 Cohesion: 0.06
 Nodes (34): 1. Catalog, 1. Measure the raw scan, 2. Correct, in this order, 2. Plan / select, 3. Fetch, 3. Where the standard should not apply, it isn't forced, 4. Clip, 4. Implementation (+26 more)
 
 ### Community 17 - "Config"
-Cohesion: 0.09
-Nodes (14): AoiConfig, BandConfig, CatalogConfig, ClipConfig, ColorConfig, Config, default_max_pending(), default_seam_fix_px() (+6 more)
-
-### Community 18 - "summary.rs"
-Cohesion: 0.62
-Nodes (4): f(), load(), render(), u()
+Cohesion: 0.07
+Nodes (23): AoiConfig, BandConfig, CatalogConfig, ClipConfig, ColorConfig, Config, DecadePolicy, Partial (+15 more)
 
 ### Community 19 - "gdal.rs"
-Cohesion: 0.14
+Cohesion: 0.13
 Nodes (9): bin_candidates(), detect_preflight(), gdal_proj_dirs(), grid_dir_candidates(), NADCON_GRID, parse_xy(), TOOL_STATS, which() (+1 more)
 
 ### Community 20 - "Spec: histopo-mosaic"
 Cohesion: 0.17
 Nodes (11): Added: colour matching (`[mosaic.color]`), Added: combine (`combine.rs`, `histopo combine --blocks <configs>`), Added: grid-line removal (`grid.rs`, GRID_VERSION 3, `mosaic.remove_grid`, default on), Added: seam feature jog (MOSAIC_VERSION 7), Added: seams (`seams.rs`, MOSAIC_VERSION 6), Behaviour, Colour (v8), Pruning (added) (+3 more)
+
+### Community 21 - "result"
+Cohesion: 0.22
+Nodes (3): ForceEdition, TEMPLATE, QuarantineEntry
 
 ### Community 22 - "Backlog"
 Cohesion: 0.20
@@ -174,10 +171,6 @@ Nodes (10): histopo-catalog, histopo-cli, histopo-clip, histopo-core, histopo-fe
 ### Community 24 - "Website handoff: histopo Tennessee mosaic"
 Cohesion: 0.22
 Nodes (8): Constraints from the user, Footprint attributes (`footprints.gpkg`), Frame attributes (`frames.shp.zip`, the richer option), Known open items in the mosaic, Suggested approach for the website (not decided; the user chooses), Website handoff: histopo Tennessee mosaic, What exists, Where the data is (never in the repo)
-
-### Community 25 - "mosaic.rs"
-Cohesion: 0.16
-Nodes (20): PlannedLayer, build_layer_makes_cog(), cfg(), FIX, mixed_zoom_errors(), pl(), plan(), plan_empty() (+12 more)
 
 ### Community 26 - "Spec: histopo-qa"
 Cohesion: 0.22
@@ -211,25 +204,29 @@ Nodes (4): Added (2026-11-28), API, Pages (A4, builtin Helvetica, ASCII-sanitise
 Cohesion: 0.40
 Nodes (4): Public API, Rules, Spec: histopo-select, Tests
 
+### Community 34 - "path"
+Cohesion: 0.18
+Nodes (3): hash_json(), stable(), names()
+
 ## Knowledge Gaps
-- **31 isolated node(s):** `NotModified`, `Done`, `Catalog`, `Plan`, `Run` (+26 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 316 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **7 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **32 isolated node(s):** `NotModified`, `Done`, `Catalog`, `Plan`, `Run` (+27 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 318 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **4 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Layout` connect `Layout` to `mosaic/src/lib.rs`, `main.rs`, `catalog/src/lib.rs`, `pathbuf`, `report/src/lib.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `qa/src/lib.rs`, `Sheet`, `tests.rs`, `summary.rs`, `gdal.rs`, `result`, `mosaic.rs`?**
-  _High betweenness centrality (0.112) - this node is a cross-community bridge._
+- **Why does `Layout` connect `Layout` to `Gdal`, `path`, `main.rs`, `catalog/src/lib.rs`, `report/src/lib.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `qa/src/lib.rs`, `Sheet`, `Quarantine`, `Config`, `gdal.rs`, `result`?**
+  _High betweenness centrality (0.116) - this node is a cross-community bridge._
 - **What connects `NotModified`, `Done`, `Catalog` to the rest of the system?**
-  _31 weakly-connected nodes found - possible documentation gaps or missing edges._
+  _32 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Should `Gdal` be split into smaller, more focused modules?**
+  _Cohesion score 0.06604938271604938 - nodes in this community are weakly interconnected._
+- **Why does `Config` connect `Config` to `Gdal`, `fetch/src/lib.rs`, `main.rs`, `catalog/src/lib.rs`, `report/src/lib.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `qa/src/lib.rs`, `Sheet`, `Layout`, `gdal.rs`?**
+  _High betweenness centrality (0.099) - this node is a cross-community bridge._
 - **Should `fetch/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.07645875251509054 - nodes in this community are weakly interconnected._
-- **Why does `Config` connect `Config` to `mosaic/src/lib.rs`, `fetch/src/lib.rs`, `main.rs`, `catalog/src/lib.rs`, `report/src/lib.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `qa/src/lib.rs`, `Sheet`, `tests.rs`, `summary.rs`, `gdal.rs`, `mosaic.rs`?**
-  _High betweenness centrality (0.103) - this node is a cross-community bridge._
+- **Why does `Gdal` connect `Gdal` to `seams.rs`, `main.rs`, `grid.rs`, `distortion.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `qa/src/lib.rs`, `color.rs`, `Layout`, `Config`, `gdal.rs`?**
+  _High betweenness centrality (0.079) - this node is a cross-community bridge._
 - **Should `seams.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.14814814814814814 - nodes in this community are weakly interconnected._
-- **Why does `Gdal` connect `qa/src/lib.rs` to `mosaic/src/lib.rs`, `seams.rs`, `main.rs`, `grid.rs`, `distortion.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `color.rs`, `Sheet`, `gdal.rs`, `mosaic.rs`?**
-  _High betweenness centrality (0.074) - this node is a cross-community bridge._
-- **Should `main.rs` be split into smaller, more focused modules?**
-  _Cohesion score 0.07337662337662337 - nodes in this community are weakly interconnected._

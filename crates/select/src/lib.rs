@@ -112,6 +112,22 @@ fn earliest_cmp(a: &Sheet, b: &Sheet, wood: &dyn Fn(&Sheet) -> bool) -> Ordering
         .then_with(|| b.scan_id.cmp(&a.scan_id))
 }
 
+/// Years between a sheet's date and the series window (0 inside; undated = far).
+fn series_distance(s: &Sheet, from: i32, to: i32) -> i32 {
+    match s.date_on_map {
+        Some(y) if y < from => from - y,
+        Some(y) if y > to => y - to,
+        Some(_) => 0,
+        None => i32::MAX,
+    }
+}
+
+/// Ordering where Greater means "preferred" under the `series` rule: editions inside the
+/// window first, then the one nearest the window; ties as `latest` (latest version wins).
+fn series_cmp(a: &Sheet, b: &Sheet, from: i32, to: i32, wood: &dyn Fn(&Sheet) -> bool) -> Ordering {
+    series_distance(b, from, to).cmp(&series_distance(a, from, to)).then_with(|| latest_cmp(a, b, wood))
+}
+
 fn ratio(n: usize, d: usize) -> f64 {
     if d == 0 {
         0.0
@@ -221,6 +237,7 @@ pub fn build_plan_with(
             let rule_cmp = |a: &Sheet, b: &Sheet| -> Ordering {
                 match epoch.rule {
                     EpochRule::Earliest => earliest_cmp(a, b, &wood),
+                    EpochRule::Series => series_cmp(a, b, epoch.from.unwrap_or(i32::MIN), epoch.to.unwrap_or(i32::MAX), &wood),
                     _ => latest_cmp(a, b, &wood),
                 }
             };
@@ -340,7 +357,7 @@ pub fn build_plan_with(
 /// Whether a candidate is eligible for this epoch (decade rule filters by date_on_map).
 fn in_epoch(epoch: &EpochConfig, c: &Cand) -> bool {
     match epoch.rule {
-        EpochRule::Latest | EpochRule::Earliest => true,
+        EpochRule::Latest | EpochRule::Earliest | EpochRule::Series => true,
         EpochRule::Decade => epoch.decade.is_some_and(|d| c.sheet.date_on_map.is_some_and(|y| y >= d && y <= d + 9)),
     }
 }

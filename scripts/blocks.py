@@ -88,7 +88,10 @@ def make_config(aoi, geoid="00"):
 
 binary = os.path.join(work, f"{a.name}_bin", "histopo")
 os.makedirs(os.path.dirname(binary), exist_ok=True)
-shutil.copy2(a.bin, binary)
+# copy to a temp file and rename: overwriting a binary in place leaves macOS with a stale code
+# signature for that inode and every later launch is killed (SIGKILL, exit -9)
+shutil.copy2(a.bin, binary + ".new")
+os.replace(binary + ".new", binary)
 
 done, configs = [], []
 for i, key in enumerate(order):

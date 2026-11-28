@@ -90,6 +90,12 @@ pub struct EpochConfig {
     /// Start year of the decade, required when rule = "decade".
     #[serde(default)]
     pub decade: Option<i32>,
+    /// Year window of the map series, required when rule = "series": each cell gets its latest
+    /// edition dated within [from, to]; cells without one get the edition nearest the window.
+    #[serde(default)]
+    pub from: Option<i32>,
+    #[serde(default)]
+    pub to: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +104,7 @@ pub enum EpochRule {
     Latest,
     Earliest,
     Decade,
+    Series,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -264,6 +271,9 @@ impl Config {
         for e in &self.epochs {
             if e.rule == EpochRule::Decade && e.decade.is_none() {
                 bail!("config: epoch {} has rule=decade but no `decade` year", e.name);
+            }
+            if e.rule == EpochRule::Series && !matches!((e.from, e.to), (Some(a), Some(b)) if a <= b) {
+                bail!("config: epoch {} has rule=series but no valid `from`/`to` years", e.name);
             }
         }
         if !(1..=100).contains(&self.mosaic.jpeg_quality) {
