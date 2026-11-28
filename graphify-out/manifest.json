@@ -300,9 +300,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1795894466.8231726,
-    "seen": 1795894500.241664,
-    "ast_hash": "d35a06fd0856e49067f759a3b911bd58",
+    "mtime": 1795902191.9747348,
+    "seen": 1795902194.2106419,
+    "ast_hash": "5da791e54768ec753f8fd21d54bee831",
     "semantic_hash": ""
   },
   "docs/BACKLOG.md": {
@@ -318,9 +318,9 @@
     "semantic_hash": ""
   },
   "docs/specs/clip.md": {
-    "mtime": 1795894466.8237586,
-    "seen": 1795894500.241695,
-    "ast_hash": "2954e8976576f050fb078412fca86a44",
+    "mtime": 1795902192.0007396,
+    "seen": 1795902194.210677,
+    "ast_hash": "3e81b6ed56f2df89607594ced355cb56",
     "semantic_hash": ""
   },
   "docs/specs/fetch.md": {
@@ -360,15 +360,27 @@
     "semantic_hash": ""
   },
   "crates/core/src/color.rs": {
-    "mtime": 1795894262.3888187,
-    "seen": 1795894500.241132,
-    "ast_hash": "119017f3578de68bf26377b76fa4e2cd",
+    "mtime": 1795901938.4475284,
+    "seen": 1795902194.209881,
+    "ast_hash": "d3636b5220af346a2141e6cfa6d815b2",
     "semantic_hash": ""
   },
   "crates/core/src/distortion.rs": {
     "mtime": 1795893046.3109226,
     "seen": 1795894500.2411342,
     "ast_hash": "4090133c7b5730d31d797d17d1525c70",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1795906807.126018,
+    "seen": 1795907772.6898649,
+    "ast_hash": "9f05a6c517f48dfe4ab03556951fe072",
+    "semantic_hash": ""
+  },
+  "docs/website_handoff.md": {
+    "mtime": 1795906414.8364806,
+    "seen": 1795907772.689996,
+    "ast_hash": "bb332abda3b0fc0bd19f004d77a82bad",
     "semantic_hash": ""
   }
 }
