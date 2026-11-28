@@ -72,6 +72,15 @@ pub struct BandConfig {
     /// Catalog `grid_size` values accepted (e.g. "7.5 X 7.5 Minute"); empty = any.
     #[serde(default)]
     pub grid_sizes: Vec<String>,
+    /// Catalog `variations` never selected. Default: the photo-image editions (orthophotoquads
+    /// and orthophotomaps are aerial photographs, not line-drawn topos) and planimetric maps
+    /// (no contours).
+    #[serde(default = "default_exclude_variations")]
+    pub exclude_variations: Vec<String>,
+}
+
+fn default_exclude_variations() -> Vec<String> {
+    vec!["OrthophotoQuad".into(), "OrthophotoMap".into(), "Planimetric".into()]
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

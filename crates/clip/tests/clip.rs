@@ -34,6 +34,7 @@ fn sheet(id: u64, west: f64, datum: &str) -> Sheet {
         publishers: "USGS".into(),
         grid_size: "7.5".into(),
         geotiff_url: String::new(),
+        variations: String::new(),
     }
 }
 

@@ -56,6 +56,9 @@ pub fn build_plan(cfg: &Config, aoi: &aoi::Aoi, candidates: &[Sheet], overrides:
    Datum difference NAD27 vs NAD83 (~10 m) is ignored for selection/coverage.
 2. Cells: within a band, group by `sheet.cell_key()`. Cells of different sizes may overlap
    (e.g. 100k band has 30'x30' and 30'x60' cells) — that's fine, they are independent cells.
+   Sheets whose catalog `variations` include one of the band's `exclude_variations` (default
+   OrthophotoQuad, OrthophotoMap, Planimetric) are excluded ("map type ..."): only line-drawn
+   topos are used.
 3. Per epoch and cell pick at most one sheet:
    - `latest`: max date_on_map; ties → print_release "Standard" over others → imprint_year desc
      (None last) → scan_id desc.

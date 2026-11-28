@@ -67,17 +67,21 @@ Test: prune_then_reuse_or_restore.
 - Config: `enabled` (default true), optional fixed `paper` / `ink` RGB targets.
 - `color::sample`: gdal_translate the clipped sheet to ENVI (BSQ forced), nearest, long side
   1536 px; keep fully opaque pixels.
-- `color::measure`: 16-level 3-D histogram, peaks >= 2% of pixels. Paper = brightest peak,
-  mean-shift refined (r=20); rejected if luminance < 140. Ink = mean of darkest 1%. Tint =
+- `color::measure`: 16-level 3-D histogram, peaks >= 2% of pixels. Paper = brightest
+  paper-like peak (chroma < 70 and not pale green: g-r > 10 && g-b > 40), mean-shift refined
+  (r=20); no anchors (sheet unchanged) if luminance < 140 or no paper-like peak. Ink = mean of darkest 1%. Tint =
   largest woodland peak (g-b > 40, g >= r-15, away from paper), refined (r=16).
 - `color::target`: channel-wise median of all sheets' anchors (fixed overrides win).
-- Water = modal (5-bit bins) colour of pixels with b-r > 20, g-r > 20, lum > 110, if >= 0.1%.
-- `color::matrix` (COLOR_VERSION 7): per-sheet affine 3x3 + offset, weighted ridge least
-  squares (prior identity, ridge 0.003 on 0..1 colour) mapping anchors to targets; weights
-  paper 8, tint 3 (target blended by `tint_strength`, default 1.0), water 2, ink 1; target
-  shifts capped at 70. Cross-channel terms fix hue casts (yellowed 1950 "file copy" scans:
-  woodland and paper equal in red, differ only in blue), which per-channel curves cannot.
-  None when near identity.
+- Water = modal (5-bit bins) colour of pixels with b-r > 20, g-r > 20, lum > 170 (light fill only), if >= 0.1%.
+- `color::matrix` (COLOR_VERSION 9): (1) base = per-channel gain/offset mapping paper and
+  ink exactly (gain clamped 0.6..1.8, paper-ink spread >= 30); (2) full affine 3x3 + offset,
+  weighted ridge least squares (ridge 0.02 on 0..1 colour, prior = the base) over paper 8,
+  tint 3 (target blended by `tint_strength`), water 2, ink 1; tint/water anchors within 35 RGB
+  of the sheet's paper are dropped (near-paper "water" forced 2x gains and pink/purple casts
+  in v7); target shifts capped at 70; (3) if the fit moves any of 10 typical map colours
+  (browns, reds, pink, purple, greys, orange, tan, blue, magenta) more than 80 levels beyond
+  the base, it is blended back towards the base until it does not. Cross-channel terms fix
+  hue casts (yellowed 1950 "file copy" scans). None when near identity.
 - Applied as a per-sheet VRT (`vrt/color_<epoch>_<band>/<id>.vrt`): bands 1-3 become
   `VRTDerivedRasterBand`s, PixelFunctionType `sum` over three `ComplexSource`s with
   ScaleRatio (and ScaleOffset on the first), SourceTransferType Float32, Byte output; alpha

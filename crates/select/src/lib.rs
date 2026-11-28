@@ -171,6 +171,10 @@ pub fn build_plan_with(
             excluded.push(Excluded { scan_id: s.scan_id, reason: "blacklisted".into() });
             continue;
         }
+        if s.has_variation(&band.exclude_variations) {
+            excluded.push(Excluded { scan_id: s.scan_id, reason: format!("map type {}", s.variations) });
+            continue;
+        }
         if s.geotiff_url.trim().is_empty() {
             excluded.push(Excluded { scan_id: s.scan_id, reason: "no geotiff_url".into() });
             continue;

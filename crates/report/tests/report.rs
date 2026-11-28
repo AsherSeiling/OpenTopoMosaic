@@ -18,6 +18,7 @@ fn sheet(id: u64, col: usize, year: i32) -> Sheet {
         publishers: "USGS".into(),
         grid_size: "7.5 X 7.5 Minute".into(),
         geotiff_url: String::new(),
+        variations: String::new(),
     }
 }
 

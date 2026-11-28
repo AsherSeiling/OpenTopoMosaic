@@ -30,11 +30,17 @@ fixed up front (local probes/sidecars, else /vsicurl/ header probes). With
 `pruned: true`); a layer that must rebuild reports `needs_restore` and the CLI runs one restore
 pass (re-fetch those sheets -> clip -> qa -> mosaic). QA carries pruned sheets' results forward.
 
+Map types: only line-drawn topos are selected. Catalog `variations` is stored; each band's
+`exclude_variations` (default OrthophotoQuad, OrthophotoMap, Planimetric) drops aerial-photo
+and contour-less editions, so `latest` falls back to the newest real topo.
+
 Colour matching (`[mosaic.color]`, on by default): each clipped sheet is sampled (nearest,
-1536 px) and paper (brightest large colour cluster), ink (darkest 1%), woodland tint
-(green..yellow-green cluster) and water (modal cyan) measured; per layer the targets are the
-channel-wise medians (or fixed `paper`/`ink`). Each sheet gets an affine 3x3+offset colour
-matrix (weighted ridge fit, paper first) applied as VRT derived bands (`sum` pixel function),
+1536 px) and paper (brightest near-neutral, non-green cluster), ink (darkest 1%), woodland tint
+(green..yellow-green cluster) and water (modal light cyan) measured; per layer the targets are
+the channel-wise medians (or fixed values). Each sheet gets a per-channel white/black point
+(paper, ink) plus cross-channel terms from a ridge fit over all anchors pulled towards it,
+capped so typical map colours move <= 80 levels beyond the base (tint/water anchors within 35
+of paper are ignored). Applied as VRT derived bands (`sum` pixel function),
 rendered to temp tifs in parallel for the COG. Report: `reports/color_<epoch>_<band>.json`;
 bump `COLOR_VERSION` when the recipe changes.
 

@@ -74,7 +74,10 @@ Use `reqwest::blocking` with a generic User-Agent `histopo/0.1` (no personal inf
 ## SQLite schema
 - `sheets(scan_id INTEGER PRIMARY KEY, map_name, state, scale INTEGER, west REAL, south REAL,
   east REAL, north REAL, date_on_map INTEGER NULL, imprint_year INTEGER NULL, datum, projection,
-  print_release, publishers, grid_size, geotiff_url, source TEXT)`
+  print_release, publishers, grid_size, geotiff_url, source TEXT, variations TEXT)`.
+  `variations` (map type, optional CSV column) was added in schema 2: older databases get the
+  column via ALTER TABLE and are re-ingested from the cached bulk zip on the next sync
+  (`meta.schema_version`).
 - `CREATE VIRTUAL TABLE sheets_rtree USING rtree(id, minx, maxx, miny, maxy)` (id = scan_id).
   rusqlite `bundled` includes RTREE.
 - `meta(key TEXT PRIMARY KEY, value TEXT)` — `last_sync` = SyncReport JSON.

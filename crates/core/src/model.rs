@@ -84,11 +84,19 @@ pub struct Sheet {
     pub publishers: String,
     pub grid_size: String,
     pub geotiff_url: String,
+    /// Catalog `variations`: map type(s), comma-separated ("Woodland", "OrthophotoQuad",
+    /// "ShadedRelief,OrthophotoQuad", "Planimetric", "None"). Empty when unknown.
+    #[serde(default)]
+    pub variations: String,
 }
 
 impl Sheet {
     pub fn cell_key(&self) -> String {
         self.bounds.cell_key()
+    }
+    /// True if any of the sheet's catalog variations is in `names` (case-insensitive).
+    pub fn has_variation(&self, names: &[String]) -> bool {
+        self.variations.split(',').map(str::trim).any(|v| names.iter().any(|n| n.eq_ignore_ascii_case(v)))
     }
     pub fn catalog_datum(&self) -> Datum {
         Datum::from_catalog(&self.datum)

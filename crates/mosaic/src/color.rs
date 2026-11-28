@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the measurement or curve recipe changes.
-pub const COLOR_VERSION: u32 = 7;
+pub const COLOR_VERSION: u32 = 9;
 
 /// Long side of the sample image (px). Nearest-neighbour, so thin ink lines keep their colour.
 const SAMPLE_PX: u32 = 1536;
@@ -69,9 +69,17 @@ fn woodland(c: &Rgb) -> bool {
     c[1] - c[2] > 40.0 && c[1] >= c[0] - 15.0
 }
 
-/// Water fill: clearly more blue and green than red, and light (not ink or line work).
+/// Water fill: clearly more blue and green than red, and light (not ink, line work or dark
+/// blue-green print).
 fn is_water(c: &Rgb) -> bool {
-    c[2] - c[0] > 20.0 && c[1] - c[0] > 20.0 && lum(c) > 110.0
+    c[2] - c[0] > 20.0 && c[1] - c[0] > 20.0 && lum(c) > 170.0
+}
+
+/// Plausible paper: near neutral (yellowed paper allowed: red ~ green, blue lower) and not a
+/// pale woodland green, which is the brightest large cluster on mostly forested sheets.
+fn paper_like(c: &Rgb) -> bool {
+    let chroma = c.iter().cloned().fold(f64::MIN, f64::max) - c.iter().cloned().fold(f64::MAX, f64::min);
+    chroma < 70.0 && !(c[1] - c[0] > 10.0 && c[1] - c[2] > 40.0)
 }
 
 fn dist2(a: &Rgb, b: &Rgb) -> f64 {
@@ -116,10 +124,10 @@ pub fn measure(px: &[[u8; 3]]) -> Option<Anchors> {
     let centre = |i: usize| -> Rgb { [((i >> 8) * 16 + 8) as f64, (((i >> 4) & 15) * 16 + 8) as f64, ((i & 15) * 16 + 8) as f64] };
     let peaks: Vec<(Rgb, usize)> = (0..4096).filter(|&i| hist[i] >= min).map(|i| (centre(i), hist[i])).collect();
 
-    // Paper: the brightest peak.
-    let paper0 = peaks.iter().map(|p| p.0).max_by(|a, b| lum(a).total_cmp(&lum(b)))?;
+    // Paper: the brightest paper-like peak.
+    let paper0 = peaks.iter().map(|p| p.0).filter(paper_like).max_by(|a, b| lum(a).total_cmp(&lum(b)))?;
     let (paper, _) = refine(px, paper0, 20.0);
-    if lum(&paper) < 140.0 {
+    if lum(&paper) < 140.0 || !paper_like(&paper) {
         return None;
     }
 
@@ -199,14 +207,37 @@ pub fn target(all: &[&Anchors], cfg: &histopo_core::config::ColorConfig) -> Opti
 /// Affine colour transform: `out[c] = m[c][0]*r + m[c][1]*g + m[c][2]*b + m[c][3]`, on 0..255.
 pub type Matrix = [[f64; 4]; 3];
 
-/// Pull of the matrix towards identity (ridge weight, in units of 0..1 colour). Small: the
-/// anchors decide, but with only paper/ink (no tint) the fit stays a near-diagonal gain.
-const RIDGE: f64 = 0.003;
+/// Pull of the full fit towards the per-channel base (ridge weight, in units of 0..1 colour).
+const RIDGE: f64 = 0.02;
 /// Anchor weights in the fit: paper (white balance) dominates, then woodland, then ink.
 const W_PAPER: f64 = 8.0;
 const W_TINT: f64 = 3.0;
 const W_INK: f64 = 1.0;
 const W_WATER: f64 = 2.0;
+/// Tint / water anchors closer than this (RGB distance) to the sheet's paper are ignored: a
+/// faintly cyan or green paper read as "water"/"tint" would force a huge gain onto a tiny
+/// colour difference.
+const ANCHOR_MIN_DIST: f64 = 35.0;
+/// Per-channel gain limits of the base transform, and the smallest paper-ink spread used.
+const GAIN: (f64, f64) = (0.6, 1.8);
+const MIN_SPREAD: f64 = 30.0;
+/// Largest change (0-255, any channel) the cross-channel part of the fit may make to a typical
+/// map colour beyond what the per-channel base does. Larger fits are shrunk towards the base.
+const MAX_TWIST: f64 = 80.0;
+/// Typical map colours the twist limit is checked on: contour browns, road reds, urban pink,
+/// revision purple, greys, orange, tan, line blue, magenta.
+const PALETTE: [Rgb; 10] = [
+    [170.0, 110.0, 70.0],
+    [220.0, 80.0, 70.0],
+    [240.0, 180.0, 180.0],
+    [200.0, 150.0, 220.0],
+    [128.0, 128.0, 128.0],
+    [90.0, 90.0, 90.0],
+    [230.0, 160.0, 100.0],
+    [200.0, 170.0, 140.0],
+    [60.0, 120.0, 200.0],
+    [180.0, 60.0, 160.0],
+];
 
 fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
     for i in 0..4 {
@@ -229,27 +260,67 @@ fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
     Some([0, 1, 2, 3].map(|i| b[i] / a[i][i]))
 }
 
-/// Per-sheet affine colour matrix mapping the sheet's anchors onto the layer targets by
-/// weighted ridge least squares (prior: identity). Unlike per-channel curves it can move hues:
-/// yellowed "file copy" scans have woodland and paper almost equal in red and differ only in
-/// blue, which a cross-channel term fixes. Tint target is blended by `tint_strength` (0..1).
-/// None when the result is (near) identity.
-pub fn matrix(src: &Anchors, dst: &Anchors, tint_strength: f64) -> Option<Matrix> {
-    let mut pts: Vec<(Rgb, Rgb, f64)> = vec![(src.paper, dst.paper, W_PAPER), (src.ink, dst.ink, W_INK)];
-    if let (Some(st), Some(dt)) = (src.tint, dst.tint) {
-        let k = tint_strength.clamp(0.0, 1.0);
-        pts.push((st, [0, 1, 2].map(|c| st[c] + (dt[c] - st[c]) * k), W_TINT));
-    }
-    if let (Some(sw), Some(dw)) = (src.water, dst.water) {
-        pts.push((sw, dw, W_WATER));
-    }
+/// Per-channel white/black point: maps the sheet's paper and ink onto the targets with one
+/// gain and offset per channel (cannot twist hues).
+fn base(src: &Anchors, dst: &Anchors) -> Matrix {
     let mut m = [[0.0; 4]; 3];
     for (c, row) in m.iter_mut().enumerate() {
+        let spread = (src.paper[c] - src.ink[c]).max(MIN_SPREAD);
+        let g = ((dst.paper[c] - dst.ink[c]) / spread).clamp(GAIN.0, GAIN.1);
+        row[c] = g;
+        row[3] = dst.paper[c] - g * src.paper[c];
+    }
+    m
+}
+
+fn blend(a: &Matrix, b: &Matrix, t: f64) -> Matrix {
+    let mut m = *a;
+    for (r, row) in m.iter_mut().enumerate() {
+        for (k, v) in row.iter_mut().enumerate() {
+            *v += t * (b[r][k] - a[r][k]);
+        }
+    }
+    m
+}
+
+fn twist(m: &Matrix, d: &Matrix) -> f64 {
+    PALETTE.iter().flat_map(|p| {
+        let (x, y) = (apply(m, p), apply(d, p));
+        (0..3).map(move |c| (x[c] - y[c]).abs())
+    })
+    .fold(0.0, f64::max)
+}
+
+/// Per-sheet affine colour matrix mapping the sheet's anchors onto the layer targets. Built
+/// in two steps: a per-channel white/black point from paper and ink (the base), then a full
+/// 3x3+offset weighted ridge fit over all anchors pulled towards that base. Cross-channel
+/// terms can fix hue casts that per-channel gains cannot (yellowed "file copy" scans have
+/// woodland and paper almost equal in red and differ only in blue), but they are limited to
+/// MAX_TWIST on typical map colours, so a fit driven by a few nearly collinear anchors cannot
+/// push reds, browns or purples off scale. Tint target is blended by `tint_strength` (0..1).
+/// None when the result is (near) identity.
+pub fn matrix(src: &Anchors, dst: &Anchors, tint_strength: f64) -> Option<Matrix> {
+    let d = base(src, dst);
+    let mut pts: Vec<(Rgb, Rgb, f64)> = vec![(src.paper, dst.paper, W_PAPER), (src.ink, dst.ink, W_INK)];
+    let apart = |c: &Rgb| dist2(c, &src.paper).sqrt() > ANCHOR_MIN_DIST;
+    if let (Some(st), Some(dt)) = (src.tint, dst.tint) {
+        if apart(&st) {
+            let k = tint_strength.clamp(0.0, 1.0);
+            pts.push((st, [0, 1, 2].map(|c| st[c] + (dt[c] - st[c]) * k), W_TINT));
+        }
+    }
+    if let (Some(sw), Some(dw)) = (src.water, dst.water) {
+        if apart(&sw) {
+            pts.push((sw, dw, W_WATER));
+        }
+    }
+    let mut full = [[0.0; 4]; 3];
+    for (c, row) in full.iter_mut().enumerate() {
         let mut a = [[0.0; 4]; 4];
         let mut b = [0.0; 4];
-        for (s, d, w) in &pts {
+        for (s, t, w) in &pts {
             let x = [s[0] / 255.0, s[1] / 255.0, s[2] / 255.0, 1.0];
-            let y = d[c].clamp(-MAX_SHIFT + s[c], MAX_SHIFT + s[c]) / 255.0;
+            let y = t[c].clamp(-MAX_SHIFT + s[c], MAX_SHIFT + s[c]) / 255.0;
             for i in 0..4 {
                 for j in 0..4 {
                     a[i][j] += w * x[i] * x[j];
@@ -257,15 +328,28 @@ pub fn matrix(src: &Anchors, dst: &Anchors, tint_strength: f64) -> Option<Matrix
                 b[i] += w * x[i] * y;
             }
         }
-        for (i, ai) in a.iter_mut().enumerate() {
-            ai[i] += RIDGE;
-            if i == c {
-                b[i] += RIDGE;
-            }
+        let prior = [d[c][0], d[c][1], d[c][2], d[c][3] / 255.0];
+        for i in 0..4 {
+            a[i][i] += RIDGE;
+            b[i] += RIDGE * prior[i];
         }
         let w = solve4(a, b)?;
         *row = [w[0], w[1], w[2], w[3] * 255.0];
     }
+    let m = if twist(&full, &d) <= MAX_TWIST {
+        full
+    } else {
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..20 {
+            let t = (lo + hi) / 2.0;
+            if twist(&blend(&d, &full, t), &d) <= MAX_TWIST {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        blend(&d, &full, lo)
+    };
     let identity = m.iter().enumerate().all(|(c, r)| (0..3).all(|k| (r[k] - if k == c { 1.0 } else { 0.0 }).abs() < 0.002) && r[3].abs() < 0.5);
     (!identity).then_some(m)
 }
@@ -373,7 +457,8 @@ mod tests {
         let t = target(&[&a, &b], &Default::default()).unwrap();
         let m = matrix(&a, &t, 1.0).unwrap();
         assert!(dist2(&apply(&m, &a.paper), &t.paper) < 4.0, "paper");
-        assert!(dist2(&apply(&m, &a.tint.unwrap()), &t.tint.unwrap()) < 16.0, "tint");
+        // tint is approached, not forced: the cross-channel twist is capped (MAX_TWIST)
+        assert!(dist2(&apply(&m, &a.tint.unwrap()), &t.tint.unwrap()) < 100.0, "tint {:?}", apply(&m, &a.tint.unwrap()));
         assert!(dist2(&apply(&m, &a.ink), &t.ink) < 36.0, "ink");
         // identical sheets: no change
         assert!(matrix(&a, &a, 1.0).is_none());
@@ -385,9 +470,43 @@ mod tests {
         let src = Anchors { paper: [250.0, 249.0, 215.0], ink: [56.0, 46.0, 15.0], tint: Some([244.0, 244.0, 143.0]), water: Some([156.0, 211.0, 195.0]), samples: 1 };
         let dst = Anchors { paper: [250.0, 251.0, 244.0], ink: [65.0, 54.0, 34.0], tint: Some([224.0, 249.0, 177.0]), water: Some([189.0, 245.0, 243.0]), samples: 1 };
         let m = matrix(&src, &dst, 1.0).unwrap();
-        for (s, d) in [(src.paper, dst.paper), (src.tint.unwrap(), dst.tint.unwrap()), (src.ink, dst.ink), (src.water.unwrap(), dst.water.unwrap())] {
-            assert!(dist2(&apply(&m, &s), &d) < 25.0, "{s:?} -> {:?} vs {d:?}", apply(&m, &s));
+        // paper and ink exact; tint and water approached within the twist cap (MAX_TWIST)
+        for (s, d, tol) in [(src.paper, dst.paper, 5.0), (src.ink, dst.ink, 8.0), (src.tint.unwrap(), dst.tint.unwrap(), 15.0), (src.water.unwrap(), dst.water.unwrap(), 35.0)] {
+            assert!(dist2(&apply(&m, &s), &d) < tol * tol, "{s:?} -> {:?} vs {d:?}", apply(&m, &s));
         }
+        // the yellow cast is reduced: woodland blue moves most of the way to target
+        assert!(apply(&m, &src.tint.unwrap())[2] > 165.0);
+    }
+
+    #[test]
+    fn near_paper_water_does_not_twist_colours() {
+        // Bristol 2003 (measured 2026-11-28): "water" anchor is faintly cyan paper. The old
+        // fit mapped red with 2.19R - 1.03G and pushed every red/brown/purple off scale.
+        let src = Anchors { paper: [249.2, 251.0, 247.8], ink: [21.5, 20.4, 13.0], tint: Some([230.8, 250.0, 197.9]), water: Some([227.4, 253.3, 253.7]), samples: 1 };
+        let dst = Anchors { paper: [250.0, 251.0, 244.0], ink: [65.0, 54.0, 34.0], tint: Some([224.0, 249.0, 177.0]), water: Some([188.0, 243.0, 244.0]), samples: 1 };
+        let m = matrix(&src, &dst, 1.0).unwrap();
+        assert!(dist2(&apply(&m, &src.paper), &dst.paper) < 16.0, "paper {:?}", apply(&m, &src.paper));
+        let d = base(&src, &dst);
+        assert!(twist(&m, &d) <= MAX_TWIST + 1e-6);
+        for (r, row) in m.iter().enumerate() {
+            for (k, v) in row[..3].iter().enumerate() {
+                assert!(r == k || v.abs() < 0.4, "cross term m[{r}][{k}] = {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn green_cluster_is_not_paper() {
+        // mostly forested sheet: pale woodland is the biggest bright cluster, paper is scarce
+        let mut v = vec![[225u8, 249, 190]; 7000];
+        v.extend(vec![[248u8, 250, 240]; 600]);
+        v.extend(vec![[40u8, 40, 20]; 400]);
+        let a = measure(&v).unwrap();
+        assert!(dist2(&a.paper, &[248.0, 250.0, 240.0]) < 4.0, "paper {:?}", a.paper);
+        // no paper-coloured cluster at all: unchanged rather than greens turned white
+        let mut v = vec![[206u8, 238, 143]; 9000];
+        v.extend(vec![[40u8, 40, 20]; 1000]);
+        assert!(measure(&v).is_none());
     }
 
     #[test]

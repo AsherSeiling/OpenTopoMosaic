@@ -17,6 +17,7 @@ fn sheet(id: u64, datum: &str, b: Bounds, scale: u32, edition: Option<i32>) -> S
         publishers: "USGS".into(),
         grid_size: "7.5 x 7.5 minute".into(),
         geotiff_url: format!("https://example.invalid/{id}.tif"),
+        variations: String::new(),
     }
 }
 

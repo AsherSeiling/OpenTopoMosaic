@@ -41,13 +41,16 @@ CREATE TABLE IF NOT EXISTS sheets(
   west REAL, south REAL, east REAL, north REAL,
   date_on_map INTEGER NULL, imprint_year INTEGER NULL,
   datum TEXT, projection TEXT, print_release TEXT, publishers TEXT, grid_size TEXT,
-  geotiff_url TEXT, source TEXT);
+  geotiff_url TEXT, source TEXT, variations TEXT NOT NULL DEFAULT '');
 CREATE VIRTUAL TABLE IF NOT EXISTS sheets_rtree USING rtree(id, minx, maxx, miny, maxy);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 ";
 
 const SELECT_COLS: &str = "scan_id, map_name, state, scale, west, south, east, north, date_on_map, \
-imprint_year, datum, projection, print_release, publishers, grid_size, geotiff_url";
+imprint_year, datum, projection, print_release, publishers, grid_size, geotiff_url, variations";
+
+/// Catalog schema version; a database below it is re-ingested from the cached bulk zip.
+const SCHEMA_VERSION: i64 = 2;
 
 fn row_to_sheet(r: &rusqlite::Row) -> rusqlite::Result<Sheet> {
     Ok(Sheet {
@@ -64,6 +67,7 @@ fn row_to_sheet(r: &rusqlite::Row) -> rusqlite::Result<Sheet> {
         publishers: r.get(13)?,
         grid_size: r.get(14)?,
         geotiff_url: r.get(15)?,
+        variations: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
     })
 }
 
@@ -81,12 +85,12 @@ fn parse_year(s: &str) -> Option<i32> {
 fn insert_sheet(conn: &Connection, s: &Sheet, source: &str) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO sheets(scan_id,map_name,state,scale,west,south,east,north,date_on_map,\
-         imprint_year,datum,projection,print_release,publishers,grid_size,geotiff_url,source) \
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+         imprint_year,datum,projection,print_release,publishers,grid_size,geotiff_url,source,variations) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             s.scan_id as i64, s.map_name, s.state, s.scale as i64, s.bounds.west, s.bounds.south,
             s.bounds.east, s.bounds.north, s.date_on_map, s.imprint_year, s.datum, s.projection,
-            s.print_release, s.publishers, s.grid_size, s.geotiff_url, source
+            s.print_release, s.publishers, s.grid_size, s.geotiff_url, source, s.variations
         ],
     )?;
     // R*Tree stores f32; pad outward so the stored box always contains the exact one.
@@ -115,7 +119,23 @@ impl Catalog {
         }
         let conn = Connection::open(db).with_context(|| format!("opening {}", db.display()))?;
         conn.execute_batch(SCHEMA)?;
+        // v1 databases lack `variations`: add it (filled by the next ingest).
+        let has_var = conn.prepare("SELECT 1 FROM pragma_table_info('sheets') WHERE name='variations'")?.exists([])?;
+        if !has_var {
+            conn.execute_batch("ALTER TABLE sheets ADD COLUMN variations TEXT NOT NULL DEFAULT ''")?;
+        }
         Ok(Catalog { conn })
+    }
+
+    /// Schema version the stored rows were ingested with (1 = before `variations`).
+    pub fn schema_version(&self) -> Result<i64> {
+        let v: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
+        Ok(v.and_then(|v| v.parse().ok()).unwrap_or(1))
+    }
+
+    fn set_schema_version(&self) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)", [SCHEMA_VERSION.to_string()])?;
+        Ok(())
     }
 
     pub fn ingest_csv<R: Read>(&mut self, reader: R, source_url: &str) -> Result<SyncReport> {
@@ -136,6 +156,8 @@ impl Catalog {
             idx("date_on_map"), idx("imprint_year"), idx("datum"), idx("projection"),
             idx("print_releases"), idx("publishers"), idx("map_scale"), idx("grid_size"), idx("geotiff_url"),
         );
+        // Optional: map type (Woodland, OrthophotoQuad, Planimetric, ...).
+        let i_var = headers.iter().position(|h| h == "variations");
 
         let tx = self.conn.transaction()?;
         tx.execute_batch("DELETE FROM sheets; DELETE FROM sheets_rtree;")?;
@@ -183,11 +205,13 @@ impl Catalog {
                 publishers: g(i_pub).to_string(),
                 grid_size: g(i_grid).to_string(),
                 geotiff_url: g(i_url).to_string(),
+                variations: i_var.map(|i| g(i).to_string()).unwrap_or_default(),
             };
             insert_sheet(&tx, &sheet, "bulk")?;
             inserted += 1;
         }
         tx.commit()?;
+        self.set_schema_version()?;
         Ok(SyncReport {
             source: "bulk".into(),
             url: source_url.into(),
@@ -345,6 +369,7 @@ fn tnm_item_to_sheet(it: &serde_json::Value) -> Option<Sheet> {
         publishers: String::new(),
         grid_size: it.get("extent").and_then(|x| x.as_str()).unwrap_or("").to_string(),
         geotiff_url: url.to_string(),
+        variations: String::new(),
     })
 }
 
@@ -412,6 +437,15 @@ pub fn sync(cfg: &Config, layout: &Layout, force: bool, fallback_bbox: Option<Bo
     let bulk: Result<SyncReport> = (|| {
         let prev_bulk = prev.as_ref().filter(|p| p.source != "tnm");
         match download_bulk(&url, &dest, prev_bulk, force)? {
+            Download::NotModified if cat.schema_version()? < SCHEMA_VERSION && dest.exists() => {
+                tracing::info!("catalog schema upgraded; re-ingesting cached bulk zip");
+                let mut r = cat.ingest_bulk_zip(&dest, &url)?;
+                if let Some(p) = prev_bulk {
+                    r.etag = p.etag.clone();
+                    r.last_modified = p.last_modified.clone();
+                }
+                Ok(r)
+            }
             Download::NotModified => {
                 let mut r = prev_bulk
                     .cloned()

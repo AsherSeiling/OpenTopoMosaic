@@ -17,6 +17,8 @@ max_age_days = 30
 name = "24k"
 scales = [20000, 21120, 24000, 25000, 30000, 31680]
 grid_sizes = ["7.5 X 7.5 Minute"]
+# map types never used (default): aerial-photo editions and planimetric (no contours)
+# exclude_variations = ["OrthophotoQuad", "OrthophotoMap", "Planimetric"]
 
 [[epochs]]
 name = "latest"

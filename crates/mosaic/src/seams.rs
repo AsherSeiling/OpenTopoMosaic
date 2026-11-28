@@ -517,6 +517,7 @@ mod tests {
             publishers: String::new(),
             grid_size: "7.5 X 7.5 Minute".into(),
             geotiff_url: String::new(),
+            variations: String::new(),
         }
     }
 

@@ -28,6 +28,7 @@ fn sheet(id: u64, w: f64, e: f64) -> Sheet {
         publishers: "USGS".into(),
         grid_size: "7.5".into(),
         geotiff_url: String::new(),
+        variations: String::new(),
     }
 }
 

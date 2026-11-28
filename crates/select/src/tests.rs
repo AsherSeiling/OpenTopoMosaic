@@ -47,6 +47,7 @@ fn sheet(id: u64, c: usize, date: Option<i32>) -> Sheet {
         publishers: String::new(),
         grid_size: String::new(),
         geotiff_url: format!("http://x/{id}.tif"),
+        variations: String::new(),
     }
 }
 
@@ -236,4 +237,16 @@ fn band_grid_size_filter() {
     b.grid_size = "7.5 X 7.5 Minute".into();
     let (plan, _) = build_plan(&c, &aoi(), &[a, b], &Overrides::default()).unwrap();
     assert_eq!(ids(&plan, "latest", "24k"), vec![2]);
+}
+
+#[test]
+fn orthophoto_editions_are_never_selected() {
+    // Kyles Ford: newest edition is a 1976 orthophotoquad (aerial photo), older one a topo.
+    let mut topo = sheet(30, 0, Some(1946));
+    topo.variations = "Woodland".into();
+    let mut photo = sheet(31, 0, Some(1976));
+    photo.variations = "ShadedRelief,OrthophotoQuad".into();
+    let (p, rep) = build_plan(&cfg("partial"), &aoi(), &[topo, photo], &Overrides::default()).unwrap();
+    assert_eq!(ids(&p, "latest", "24k"), vec![30]);
+    assert!(rep.excluded.iter().any(|e| e.scan_id == 31 && e.reason.contains("OrthophotoQuad")));
 }
