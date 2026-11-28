@@ -153,10 +153,28 @@ pub struct MosaicConfig {
     /// `--resume` still reuses them; a layer that must be rebuilt re-fetches its pruned sheets.
     #[serde(default)]
     pub prune_clipped: bool,
+    /// Colour matching between scans (paper, ink and woodland tint matched per layer).
+    #[serde(default)]
+    pub color: ColorConfig,
 }
 impl Default for MosaicConfig {
     fn default() -> Self {
-        Self { jpeg_quality: 85, prune_clipped: false }
+        Self { jpeg_quality: 85, prune_clipped: false, color: ColorConfig::default() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ColorConfig {
+    pub enabled: bool,
+    /// Fixed paper colour target; default = median paper colour of the layer's sheets.
+    pub paper: Option<[u8; 3]>,
+    /// Fixed ink (black) target; default = median of the layer's sheets.
+    pub ink: Option<[u8; 3]>,
+}
+impl Default for ColorConfig {
+    fn default() -> Self {
+        Self { enabled: true, paper: None, ink: None }
     }
 }
 

@@ -393,6 +393,17 @@ pub fn write_pdf(inp: &Input) -> Result<PathBuf> {
         let mb: f64 = ls.iter().map(|l| f(&l["bytes"])).sum::<f64>() / 1e6;
         stat.push(vec!["mosaics".into(), format!("{} layers, {:.0} MB of COGs", ls.iter().filter(|l| l["cog"].is_string()).count(), mb)]);
     }
+    for (e, b) in cfg.epochs.iter().flat_map(|e| cfg.bands.iter().map(move |b| (e.name.clone(), b.name.clone()))) {
+        let c = load(&format!("color_{e}_{b}"));
+        let Some(sheets) = c["sheets"].as_array() else { continue };
+        let rgb = |v: &Value| v.as_array().map(|a| a.iter().map(|x| format!("{:.0}", f(x))).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "-".into());
+        let adjusted = sheets.iter().filter(|s| s["curves"].as_array().is_some_and(|c| c.iter().any(|ch| ch.as_array().is_some_and(|a| !a.is_empty())))).count();
+        let t = &c["target"];
+        stat.push(vec![
+            format!("colour matching {e}/{b}"),
+            format!("{adjusted}/{} sheets adjusted; target paper ({}) ink ({}) woodland ({})", sheets.len(), rgb(&t["paper"]), rgb(&t["ink"]), rgb(&t["tint"])),
+        ]);
+    }
     let quar = load("quarantine");
     stat.push(vec!["quarantined sheets".into(), quar["entries"].as_array().map(|a| a.len()).unwrap_or(0).to_string()]);
     d.table(&["item", "value"], &[45.0, 135.0], &stat, 8.0);

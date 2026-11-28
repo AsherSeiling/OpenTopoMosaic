@@ -17,7 +17,7 @@ decade covers any region, so only `latest` is built. The engine still supports m
 | fetch | tokio+reqwest parallel resumable downloads, size-checked against Content-Length |
 | clip | one gdalwarp per sheet: neatline cutline (map datum, densified) -> EPSG:3857 ZSTD+alpha at band zoom res |
 | qa | collar residue, footprint offset, CRS mismatch, seams, coverage -> qa.json, quarantine |
-| mosaic | gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
+| mosaic | colour matching (paper/ink/woodland anchors -> per-sheet LUT) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
 | publish | footprints.gpkg + QGIS .qgs (groups per epoch, scale-based band visibility, OSM) |
 | report | PDF statistics report (printpdf): run/stage stats, edition years used vs available, quad map by decade, sheet table |
 | cli | `histopo` binary; stage orchestration, RUN_SUMMARY.md, report PDF after every run, exit codes |
@@ -29,6 +29,13 @@ fixed up front (local probes/sidecars, else /vsicurl/ header probes). With
 `mosaic.prune_clipped`, clipped tifs are deleted after a clean mosaic (sidecars keep
 `pruned: true`); a layer that must rebuild reports `needs_restore` and the CLI runs one restore
 pass (re-fetch those sheets -> clip -> qa -> mosaic). QA carries pruned sheets' results forward.
+
+Colour matching (`[mosaic.color]`, on by default): each clipped sheet is sampled (nearest,
+1536 px) and paper (brightest large colour cluster), ink (darkest 1%) and woodland tint
+(green..yellow-green cluster) measured; per layer the targets are the channel-wise medians
+(or fixed `paper`/`ink`). Per-sheet curves are VRT `<LUT>`s, rendered to temp tifs in
+parallel for the COG (LUT reads are ~3x slower on the debug GDAL). Report:
+`reports/color_<epoch>_<band>.json`; bump `COLOR_VERSION` when the recipe changes.
 
 ## Commands
 ```bash

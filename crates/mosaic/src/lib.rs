@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+pub mod color;
+
 /// Bump when the build recipe changes so old COGs are rebuilt.
-pub const MOSAIC_VERSION: u32 = 1;
+pub const MOSAIC_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMosaic {
@@ -66,7 +68,8 @@ fn remove_stale(cog: &Path) {
 
 fn layer_hash(cfg: &Config, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
     let items: Vec<(u64, &str, u8)> = sheets.iter().map(|s| (s.scan_id, s.hash.as_str(), s.zoom)).collect();
-    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality))
+    let col = cfg.mosaic.color.enabled.then_some((color::COLOR_VERSION, &cfg.mosaic.color));
+    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, col))
 }
 
 fn common_zoom(sheets: &[ClippedSheet]) -> Result<u8> {
@@ -85,31 +88,35 @@ pub fn build_layer(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band
     std::fs::create_dir_all(&vrt_dir)?;
     let vrt = layout.vrt_path(epoch, band);
     let list = vrt_dir.join(format!("{epoch}_{band}.txt"));
-    let mut text = String::new();
-    for s in sheets {
-        text.push_str(&s.path);
-        text.push('\n');
-    }
-    std::fs::write(&list, text)?;
-
     let res_s = format!("{res}");
-    gdal.run(
-        "gdalbuildvrt",
-        &[
-            "-q".as_ref(),
-            "-overwrite".as_ref(),
-            "-input_file_list".as_ref(),
-            list.as_os_str(),
-            "-tr".as_ref(),
-            res_s.as_ref(),
-            res_s.as_ref(),
-            "-tap".as_ref(),
-            "-r".as_ref(),
-            "nearest".as_ref(),
-            vrt.as_os_str(),
-        ],
-    )
-    .with_context(|| format!("gdalbuildvrt for {epoch}/{band}"))?;
+    let buildvrt = |inputs: &[PathBuf]| -> Result<()> {
+        let mut text = String::new();
+        for p in inputs {
+            text.push_str(&p.display().to_string());
+            text.push('\n');
+        }
+        std::fs::write(&list, text)?;
+        gdal.run(
+            "gdalbuildvrt",
+            &[
+                "-q".as_ref(),
+                "-overwrite".as_ref(),
+                "-input_file_list".as_ref(),
+                list.as_os_str(),
+                "-tr".as_ref(),
+                res_s.as_ref(),
+                res_s.as_ref(),
+                "-tap".as_ref(),
+                "-r".as_ref(),
+                "nearest".as_ref(),
+                vrt.as_os_str(),
+            ],
+        )
+        .with_context(|| format!("gdalbuildvrt for {epoch}/{band}"))?;
+        Ok(())
+    };
+    let inputs = color_inputs(gdal, cfg, layout, epoch, band, sheets)?;
+    buildvrt(&inputs.rendered)?;
 
     let cog = layout.cog_path(epoch, band);
     if let Some(d) = cog.parent() {
@@ -151,7 +158,89 @@ pub fn build_layer(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band
     }
     std::fs::rename(&tmp, &cog)?;
     write_json(&cog_sidecar_path(&cog), &CogSidecar { hash: layer_hash(cfg, epoch, band, sheets) })?;
+    // The kept layer VRT points at the light LUT VRTs; the rendered temp tifs go.
+    if inputs.rendered != inputs.light {
+        buildvrt(&inputs.light)?;
+        for p in inputs.rendered.iter().filter(|p| !inputs.light.contains(p)) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
     Ok((vrt, cog))
+}
+
+/// Per-layer colour report path.
+pub fn color_report_path(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
+    layout.report(&format!("color_{epoch}_{band}"))
+}
+
+fn color_dir(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
+    layout.vrt_dir().join(format!("color_{epoch}_{band}"))
+}
+
+/// gdalbuildvrt inputs per sheet, in sheet order.
+struct Inputs {
+    /// For building the COG: colour-matched sheets rendered to temporary tifs (in parallel; a
+    /// per-pixel VRT LUT read is ~3x slower than a plain tif read).
+    rendered: Vec<PathBuf>,
+    /// For the kept layer VRT: the sheet, or its LUT VRT.
+    light: Vec<PathBuf>,
+}
+
+/// Colour-match the sheets when enabled. Writes reports/color_<epoch>_<band>.json.
+fn color_inputs(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> Result<Inputs> {
+    use rayon::prelude::*;
+    let dir = color_dir(layout, epoch, band);
+    let _ = std::fs::remove_dir_all(&dir);
+    let report = color_report_path(layout, epoch, band);
+    if !cfg.mosaic.color.enabled {
+        let _ = std::fs::remove_file(&report);
+        let plain: Vec<PathBuf> = sheets.iter().map(|s| PathBuf::from(&s.path)).collect();
+        return Ok(Inputs { rendered: plain.clone(), light: plain });
+    }
+    let t0 = Instant::now();
+    let tmp = dir.join("samples");
+    let measured: Vec<(Option<color::Anchors>, String)> = sheets
+        .par_iter()
+        .map(|s| match color::sample(gdal, Path::new(&s.path), &tmp) {
+            Ok(px) => match color::measure(&px) {
+                Some(a) => (Some(a), String::new()),
+                None => (None, "no plausible paper colour; left unchanged".into()),
+            },
+            Err(e) => (None, format!("sampling failed: {e:#}; left unchanged")),
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let all: Vec<&color::Anchors> = measured.iter().filter_map(|m| m.0.as_ref()).collect();
+    let target = color::target(&all, cfg.mosaic.color.paper, cfg.mosaic.color.ink);
+    let mut out = Vec::with_capacity(sheets.len());
+    let mut recs = Vec::with_capacity(sheets.len());
+    for (s, (anchors, note)) in sheets.iter().zip(measured) {
+        let curves = match (&anchors, &target) {
+            (Some(a), Some(t)) => color::curves(a, t),
+            _ => Default::default(),
+        };
+        if !note.is_empty() {
+            tracing::warn!(sheet = s.scan_id, "colour matching: {note}");
+        }
+        out.push(color::write_vrt(gdal, s, &curves, &dir)?);
+        recs.push(color::SheetColor { scan_id: s.scan_id, anchors, curves, note });
+    }
+    write_json(&report, &color::LayerColor { epoch: epoch.into(), band: band.into(), target, sheets: recs })?;
+    let rendered: Vec<PathBuf> = out
+        .par_iter()
+        .map(|p| -> Result<PathBuf> {
+            if p.extension().and_then(|e| e.to_str()) != Some("vrt") {
+                return Ok(p.clone());
+            }
+            let tif = p.with_extension("tif");
+            let args: Vec<std::ffi::OsString> =
+                ["-q", "-co", "COMPRESS=ZSTD", "-co", "TILED=YES", "-co", "BIGTIFF=IF_SAFER"].iter().map(Into::into).chain([p.as_os_str().to_owned(), tif.as_os_str().to_owned()]).collect();
+            gdal.run("gdal_translate", &args).with_context(|| format!("rendering {}", p.display()))?;
+            Ok(tif)
+        })
+        .collect::<Result<_>>()?;
+    tracing::info!(epoch, band, seconds = t0.elapsed().as_secs_f64(), "colour matching measured and applied");
+    Ok(Inputs { rendered, light: out })
 }
 
 pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resume: bool) -> Result<MosaicReport> {
@@ -259,6 +348,7 @@ pub fn prune_clipped(layout: &Layout, report: &MosaicReport) -> Result<PruneRepo
         }
         let _ = std::fs::remove_file(layout.vrt_path(&l.epoch, &l.band));
         let _ = std::fs::remove_file(layout.vrt_dir().join(format!("{}_{}.txt", l.epoch, l.band)));
+        let _ = std::fs::remove_dir_all(color_dir(layout, &l.epoch, &l.band));
     }
     Ok(out)
 }

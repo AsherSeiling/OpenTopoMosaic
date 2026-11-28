@@ -62,3 +62,20 @@ layer is "reused". A layer that must be rebuilt with pruned sources gets status 
 (old COG kept) and its ids go to `MosaicReport.needs_restore`. `prune_clipped(layout, report)`
 deletes tifs of sheets used by built/reused layers, sets `pruned`, removes their VRTs.
 Test: prune_then_reuse_or_restore.
+
+## Added: colour matching (`[mosaic.color]`)
+- Config: `enabled` (default true), optional fixed `paper` / `ink` RGB targets.
+- `color::sample`: gdal_translate the clipped sheet to ENVI (BSQ forced), nearest, long side
+  1536 px; keep fully opaque pixels.
+- `color::measure`: 16-level 3-D histogram, peaks >= 2% of pixels. Paper = brightest peak,
+  mean-shift refined (r=20); rejected if luminance < 140. Ink = mean of darkest 1%. Tint =
+  largest woodland peak (g-b > 40, g >= r-15, away from paper), refined (r=16).
+- `color::target`: channel-wise median of all sheets' anchors (fixed overrides win).
+- `color::curves`: per channel piecewise linear (0,0)-(ink)-(tint)-(paper)-(255, ..);
+  shifts capped at 70; tint point only if strictly between ink and paper; monotonic.
+- Applied as a per-sheet VRT (`vrt/color_<epoch>_<band>/<id>.vrt`, `<ComplexSource><LUT>`
+  on bands 1-3, alpha untouched). For the COG the VRTs are rendered to ZSTD tifs in parallel
+  (deleted after); the kept layer VRT references the LUT VRTs.
+- Layer hash includes `COLOR_VERSION` and the colour config; MOSAIC_VERSION = 2.
+- Report: `reports/color_<epoch>_<band>.json` (anchors, curves, target per sheet); the PDF
+  report shows sheets adjusted and the targets.

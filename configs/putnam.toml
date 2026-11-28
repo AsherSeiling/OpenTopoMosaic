@@ -45,3 +45,8 @@ white_threshold = 235
 collar_max_px = 1
 offset_max_px = 2.0
 seam_max_px = 1
+
+[mosaic.color]
+enabled = true     # match paper / ink / woodland tint across scans (per-layer median targets)
+# paper = [250, 250, 245]   # optional fixed targets instead of the median
+# ink = [60, 55, 40]
