@@ -49,6 +49,16 @@ pub struct Seam {
     /// Core half-width repaired (px); 0 = measured only.
     pub fixed_px: i64,
     pub patch: Option<String>,
+    /// Feature jog along the seam: shift (px) of sheet b's features relative to sheet a's
+    /// where they cross the edge (median over segments; + = down for V seams, right for H).
+    /// NaN when no segment had enough crossing features to measure.
+    #[serde(default)]
+    pub jog_px: f64,
+    /// Segments that gave a confident jog measurement / mean peak correlation.
+    #[serde(default)]
+    pub jog_segments: usize,
+    #[serde(default)]
+    pub jog_corr: f64,
 }
 
 /// Shared edges between sheets (geographic, each sheet in its own datum: 7.5' neighbours
@@ -137,6 +147,89 @@ impl Strip {
             })
             .collect()
     }
+}
+
+/// Along-seam segment length (px) and largest shift searched for the feature jog.
+const JOG_SEG: usize = 512;
+const JOG_MAX: i64 = 16;
+
+/// Mean luminance per row over columns `cols` (NaN where any pixel is transparent).
+fn row_profile(s: &Strip, cols: std::ops::RangeInclusive<usize>) -> Vec<f64> {
+    (0..s.h)
+        .map(|r| {
+            if cols.clone().any(|c| s.get(3, r, c) != 255) {
+                return f64::NAN;
+            }
+            cols.clone().map(|c| s.lum(r, c)).sum::<f64>() / cols.clone().count() as f64
+        })
+        .collect()
+}
+
+/// Remove the slow trend (moving mean, 31 px) so only crossing features remain.
+fn highpass(v: &[f64]) -> Vec<f64> {
+    (0..v.len())
+        .map(|i| {
+            let (lo, hi) = (i.saturating_sub(15), (i + 16).min(v.len()));
+            let w: Vec<f64> = v[lo..hi].iter().copied().filter(|x| x.is_finite()).collect();
+            if w.is_empty() || !v[i].is_finite() {
+                f64::NAN
+            } else {
+                v[i] - w.iter().sum::<f64>() / w.len() as f64
+            }
+        })
+        .collect()
+}
+
+/// Edge matching (no external data): correlate the feature profile just left of the seam with
+/// the one just right of it; the best shift per segment is the jog of features across the
+/// edge. Returns (median jog px, confident segments, mean correlation).
+fn jog(s: &Strip, centre: usize) -> (f64, usize, f64) {
+    if centre < 9 || centre + 9 >= s.w {
+        return (f64::NAN, 0, 0.0);
+    }
+    let a = highpass(&row_profile(s, centre - 7..=centre - 5));
+    let b = highpass(&row_profile(s, centre + 5..=centre + 7));
+    let mut found: Vec<(f64, f64)> = Vec::new();
+    for start in (0..s.h).step_by(JOG_SEG) {
+        let end = (start + JOG_SEG).min(s.h);
+        let mut best = (0i64, f64::NEG_INFINITY);
+        let mut scores = Vec::new();
+        for k in -JOG_MAX..=JOG_MAX {
+            let (mut sab, mut saa, mut sbb, mut n) = (0.0, 0.0, 0.0, 0usize);
+            for r in start..end {
+                let rb = r as i64 + k;
+                if rb < 0 || rb as usize >= s.h {
+                    continue;
+                }
+                let (x, y) = (a[r], b[rb as usize]);
+                if x.is_finite() && y.is_finite() {
+                    sab += x * y;
+                    saa += x * x;
+                    sbb += y * y;
+                    n += 1;
+                }
+            }
+            // need real features (variance) on both sides, not paper noise
+            if n < JOG_SEG / 3 || saa / (n as f64) < 30.0 || sbb / (n as f64) < 30.0 {
+                continue;
+            }
+            let c = sab / (saa.sqrt() * sbb.sqrt());
+            scores.push(c);
+            if c > best.1 {
+                best = (k, c);
+            }
+        }
+        if best.1 >= 0.5 && best.0.abs() < JOG_MAX && scores.len() > 2 {
+            found.push((best.0 as f64, best.1));
+        }
+    }
+    if found.is_empty() {
+        return (f64::NAN, 0, 0.0);
+    }
+    let mut ks: Vec<f64> = found.iter().map(|f| f.0).collect();
+    ks.sort_by(f64::total_cmp);
+    let corr = found.iter().map(|f| f.1).sum::<f64>() / found.len() as f64;
+    (ks[ks.len() / 2], found.len(), corr)
 }
 
 fn residue(col: &[f64], centre: usize, r: usize) -> f64 {
@@ -275,7 +368,11 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
         color_step,
         fixed_px: 0,
         patch: None,
+        jog_px: f64::NAN,
+        jog_segments: 0,
+        jog_corr: 0.0,
     };
+    (out.jog_px, out.jog_segments, out.jog_corr) = jog(&strip, centre);
     if fix == 0 {
         cleanup(&stem);
         return Ok(out);
@@ -374,6 +471,30 @@ pub fn locate(gdal: &Gdal, sheets: &BTreeMap<u64, Sheet>, ids: &[u64]) -> Result
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod jog_tests {
+    use super::*;
+
+    #[test]
+    fn measures_feature_jog() {
+        // vertical seam at col 24; dark horizontal features every ~37 px, shifted 5 px on the right
+        let (w, h) = (49usize, 1024usize);
+        let mut s = Strip { w, h, px: vec![vec![255u8; w * h]; 4] };
+        for r in 0..h {
+            for c in 0..w {
+                let rr = if c > 24 { r as i64 - 5 } else { r as i64 };
+                let dark = rr >= 0 && (rr % 37 < 2 || rr % 101 < 3);
+                for b in 0..3 {
+                    s.set(b, r, c, if dark { 90 } else { 240 });
+                }
+            }
+        }
+        let (j, n, c) = jog(&s, 24);
+        assert_eq!(j, 5.0, "jog {j} segs {n} corr {c}");
+        assert!(n >= 1 && c > 0.8);
+    }
 }
 
 #[cfg(test)]

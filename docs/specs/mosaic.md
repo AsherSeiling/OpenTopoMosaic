@@ -111,3 +111,15 @@ Test: prune_then_reuse_or_restore.
   oblique contours/roads cross intact; other colours on the line are never touched.
 - Patches (alpha where replaced) sit on top of their sheet in the layer VRT, before seams.
   Report `reports/grid_<epoch>_<band>.json` (lines expected/found, contrast before/after).
+
+## Added: seam feature jog (MOSAIC_VERSION 7)
+Per seam, the high-passed luminance profiles 5-7 px each side of the line are correlated per
+512-px segment over shifts +-16 px; confident segments (r >= 0.5, interior peak, real
+features on both sides) give `jog_px` (median), `jog_segments`, `jog_corr`; in the seams
+shapefile as jog_px / jog_segs / jog_corr. Measurement only.
+
+## Added: combine (`combine.rs`, `histopo combine --blocks <configs>`)
+VRT (-addalpha) over the block COGs; seams between sheets of different blocks are processed
+on it and their patches (3 bands + internal mask) are listed on top. Reports
+`reports/seams_<e>_<b>.json`, `reports/combine.json`; publish merges frames/quads_all/seams
+shapefiles and footprints and writes one .qgs.

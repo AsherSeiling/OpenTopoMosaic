@@ -45,6 +45,16 @@ edition: the one with the woodland green plate wins (probe cached in
 (every GDAL call with timing), zipped shapefiles `<aoi>/shapefiles/{frames,quads_all,seams}
 .shp.zip`, and the report as PDF + MD + JSON (history in `reports/history/`).
 
+Grid lines: printed 1000 m UTM grids (later reprints) are found from the known grid geometry
+(strip reads only, 4 probe lines first) and filled edge-directed (`grid.rs`,
+`mosaic.remove_grid`). Seams also report the feature jog across each edge (`jog_px`).
+
+Large areas: `scripts/blocks.py` cuts a state into 1x0.5 deg blocks of 7.5' cells (one AOI each,
+pruning on, fixed colour targets, disk budget), then `histopo combine --blocks <cfgs>` makes one
+VRT over the block COGs with the seams between blocks repaired, merged shapefiles and one QGIS
+project. Alignment vs 3DEP contours / NHD flowlines (measurement only):
+`scripts/align_check.py --config <cfg>` -> `reports/alignment.{json,csv}`.
+
 ## Commands
 ```bash
 source ~/.cargo/env

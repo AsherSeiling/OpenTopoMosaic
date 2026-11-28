@@ -178,7 +178,7 @@ pub fn write_shapes(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, ava
                 "properties": {
                     "sheet_a": s["a"], "sheet_b": s["b"], "name_a": name(&s["a"]), "name_b": name(&s["b"]),
                     "orient": s["orient"], "epoch": l.epoch, "band": l.band, "length_m": r1(&s["length_m"]),
-                    "line_off": r1(&s["line_offset_px"]), "res_before": r1(&s["residue_before"]), "res_after": r1(&s["residue_after"]), "res_max": r1(&s["residue_after_max"]),
+                    "line_off": r1(&s["line_offset_px"]), "res_before": r1(&s["residue_before"]), "res_after": r1(&s["residue_after"]), "res_max": r1(&s["residue_after_max"]), "jog_px": r1(&s["jog_px"]), "jog_segs": s["jog_segments"].as_u64().unwrap_or(0), "jog_corr": r1(&s["jog_corr"]),
                     "gap_rows": s["gap_rows"], "col_step": r1(&s["color_step"]), "fixed_px": s["fixed_px"],
                 }
             }));

@@ -74,7 +74,7 @@ Requests logged 2026-11-28 (user, after colour-matching build). Status: open unl
       Putnam before applying it everywhere.
 
 ## DEM alignment (logged 2026-11-28)
-12. **Check, and optionally correct, alignment against 3DEP DEM** (NAD83, 1/3" or 1 m lidar):
+12. **[measured 2026-11-28: scripts/align_check.py, DEM-contour correlation; correction still open]** **Check, and optionally correct, alignment against 3DEP DEM** (NAD83, 1/3" or 1 m lidar):
     - Measure: per sheet, compare the printed blue-line streams and contours with
       DEM-derived drainage and contours (cross-correlation or matched stream junctions). Report
       the offset vector and RMS per sheet in the frame shapefile and the report.
@@ -87,7 +87,7 @@ Requests logged 2026-11-28 (user, after colour-matching build). Status: open unl
       the DEM (small in TN).
 
 ## Feature-based alignment at seams (logged 2026-11-28)
-13. Use linear features to measure and fix misalignment, in this priority order:
+13. **[measured 2026-11-28: seam jog_px (edge matching) + NHD correlation in align_check.py; roads and correction still open]** Use linear features to measure and fix misalignment, in this priority order:
     1. **Edge matching between neighbours** (no external data). Detect where contours,
        streams and roads cross the shared neatline on each side of the seam. Pair the
        crossings by colour class and position, and fit the offset along the edge with a
