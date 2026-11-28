@@ -132,7 +132,7 @@ pub fn build_plan(
         if !seen.insert(s.scan_id) {
             continue;
         }
-        let Some(band) = cfg.band_for_scale(s.scale) else { continue };
+        let Some(band) = cfg.band_for_sheet(s.scale, &s.grid_size) else { continue };
         if !intersects_aoi(aoi, s) {
             continue;
         }

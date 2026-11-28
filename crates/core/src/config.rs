@@ -69,6 +69,9 @@ pub struct BandConfig {
     /// (zoom-out cutoff). None = always visible.
     #[serde(default)]
     pub visible_below: Option<u32>,
+    /// Catalog `grid_size` values accepted (e.g. "7.5 X 7.5 Minute"); empty = any.
+    #[serde(default)]
+    pub grid_sizes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +227,13 @@ impl Config {
         self.bands.iter().find(|b| b.scales.contains(&scale))
     }
 
+    /// Band for a catalog sheet: scale match plus the band's grid_size filter (if any).
+    pub fn band_for_sheet(&self, scale: u32, grid_size: &str) -> Option<&BandConfig> {
+        self.bands
+            .iter()
+            .find(|b| b.scales.contains(&scale) && (b.grid_sizes.is_empty() || b.grid_sizes.iter().any(|g| g.eq_ignore_ascii_case(grid_size.trim()))))
+    }
+
     pub fn band(&self, name: &str) -> Option<&BandConfig> {
         self.bands.iter().find(|b| b.name == name)
     }
@@ -271,6 +281,7 @@ decade = 1950
         assert_eq!(c.decade_policy, DecadePolicy::Strict);
         assert_eq!(c.band_for_scale(24000).unwrap().name, "24k");
         assert!(c.band_for_scale(62500).is_none());
+        assert_eq!(c.band_for_sheet(24000, "7.5 X 7.5 Minute").unwrap().name, "24k");
         assert!(c.work_dir().is_absolute());
     }
 

@@ -1,6 +1,5 @@
 # histopo — Putnam County, TN (GEOID 47141)
 work_dir = "~/histopo-work"
-decade_policy = "strict"   # strict: publish a decade layer only at 100% coverage
 
 [aoi]
 name = "putnam"
@@ -11,23 +10,13 @@ bulk_url = "https://thor-f5.er.usgs.gov/ngtoc/metadata/misc/topomaps_all.zip"
 tnm_api_url = "https://tnmaccess.nationalmap.gov/api/v1/products"
 max_age_days = 30
 
-# Latest editions only, styled after Esri's USA Topo Maps: 250k at small/medium scales, 100k and
-# 24k at large scales, no 1:62,500 (lower 48). Bands coarse -> fine (draw order).
-# visible_below = zoom-out cutoff (scale denominator), ~2x printed scale: 100k from web zoom 12,
-# 24k from zoom 14.
-[[bands]]
-name = "250k"
-scales = [250000]
-
-[[bands]]
-name = "100k"
-scales = [100000, 125000]
-visible_below = 200000   # ~2x printed scale: labels ~half size, still legible
-
+# Goal: seamless 7.5' x 7.5' (1:24,000-class) quads, latest edition per cell, visible at every
+# scale (no zoom-out cutoff; COG overviews serve small scales). Year availability per region:
+# scripts/years.py -- no single year/decade is complete in Putnam/UC/TN/CONUS, so latest only.
 [[bands]]
 name = "24k"
-scales = [20000, 24000, 25000, 31680]
-visible_below = 50000
+scales = [20000, 21120, 24000, 25000, 30000, 31680]
+grid_sizes = ["7.5 X 7.5 Minute"]
 
 [[epochs]]
 name = "latest"

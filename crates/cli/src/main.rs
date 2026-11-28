@@ -319,10 +319,34 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
     let md = summary::render(&ctx.cfg, &ctx.layout, &report_json(&report), t0.elapsed().as_secs_f64());
     std::fs::write(ctx.layout.summary_md(), md)?;
     println!("summary: {}", ctx.layout.summary_md().display());
+    match write_report_pdf(ctx, &report_json(&report)) {
+        Ok(p) => println!("report:  {}", p.display()),
+        Err(e) => tracing::warn!("PDF report not written: {e:#}"),
+    }
     if let Some(e) = error {
         eprintln!("histopo: {e}");
     }
     Ok(code)
+}
+
+/// Statistics PDF for this invocation (years used vs. available, stage stats, map, sheet table).
+fn write_report_pdf(ctx: &Ctx, run: &serde_json::Value) -> Result<PathBuf> {
+    let plan = ctx.plan().ok();
+    let mut available = Vec::new();
+    if let Some(p) = plan.as_ref().filter(|p| !p.sheets.is_empty()) {
+        let mut b = histopo_core::Bounds { west: f64::MAX, south: f64::MAX, east: f64::MIN, north: f64::MIN };
+        for s in p.sheets.values() {
+            b.west = b.west.min(s.bounds.west);
+            b.south = b.south.min(s.bounds.south);
+            b.east = b.east.max(s.bounds.east);
+            b.north = b.north.max(s.bounds.north);
+        }
+        match histopo_catalog::Catalog::open(&ctx.layout.catalog_db()).and_then(|c| c.query_bbox(&b)) {
+            Ok(v) => available = v.into_iter().filter(|s| ctx.cfg.band_for_sheet(s.scale, &s.grid_size).is_some()).collect(),
+            Err(e) => tracing::warn!("catalog not readable for the report: {e:#}"),
+        }
+    }
+    histopo_report::write_pdf(&histopo_report::Input { cfg: &ctx.cfg, layout: &ctx.layout, plan: plan.as_ref(), run, available: &available })
 }
 
 fn report_json<T: Serialize>(v: &T) -> serde_json::Value {

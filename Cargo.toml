@@ -15,6 +15,7 @@ histopo-fetch = { path = "crates/fetch" }
 histopo-clip = { path = "crates/clip" }
 histopo-mosaic = { path = "crates/mosaic" }
 histopo-qa = { path = "crates/qa" }
+histopo-report = { path = "crates/report" }
 histopo-publish = { path = "crates/publish" }
 
 anyhow = "1"

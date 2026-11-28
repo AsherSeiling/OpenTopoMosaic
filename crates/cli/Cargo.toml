@@ -17,6 +17,7 @@ histopo-clip.workspace = true
 histopo-mosaic.workspace = true
 histopo-qa.workspace = true
 histopo-publish.workspace = true
+histopo-report.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

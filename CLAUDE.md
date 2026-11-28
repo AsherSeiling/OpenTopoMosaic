@@ -1,7 +1,12 @@
 # histopo
 
-Rust pipeline: USGS Historical Topographic Map Collection (HTMC) GeoTIFFs -> seamless,
-multi-scale (bands), multi-epoch COG mosaics + a QGIS project. First AOI: Putnam County, TN.
+Rust pipeline: USGS Historical Topographic Map Collection (HTMC) GeoTIFFs -> seamless COG
+mosaics + a QGIS project. First AOI: Putnam County, TN.
+
+Current goal: 7.5' x 7.5' quads only (band `24k`, filtered by `grid_sizes`), latest edition per
+cell, viewable at any scale (COG overviews). Separate-year layers were evaluated with
+`queries/years.sql` via `scripts/years.py` (Putnam, Upper Cumberland, TN, CONUS): no exact year or
+decade covers any region, so only `latest` is built. The engine still supports more epochs/bands.
 
 ## Architecture (cargo workspace, `crates/*`)
 | crate | role |
@@ -14,7 +19,8 @@ multi-scale (bands), multi-epoch COG mosaics + a QGIS project. First AOI: Putnam
 | qa | collar residue, footprint offset, CRS mismatch, seams, coverage -> qa.json, quarantine |
 | mosaic | gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
 | publish | footprints.gpkg + QGIS .qgs (groups per epoch, scale-based band visibility, OSM) |
-| cli | `histopo` binary; stage orchestration, RUN_SUMMARY.md, exit codes |
+| report | PDF statistics report (printpdf): run/stage stats, edition years used vs available, quad map by decade, sheet table |
+| cli | `histopo` binary; stage orchestration, RUN_SUMMARY.md, report PDF after every run, exit codes |
 
 Stages: `plan -> fetch -> clip -> qa -> mosaic -> publish`. Data flows via files in the work dir
 (plan.json, clipped/<band>/<id>.json sidecars, reports/*.json) — crates don't call each other.
@@ -35,6 +41,7 @@ cargo build --release
 ./target/release/histopo qa --config configs/putnam.toml
 ./target/release/histopo publish --config configs/putnam.toml --target qgis
 ./scripts/make_fixtures.sh      # regenerate synthetic GeoTIFF fixtures
+scripts/years.py --region putnam=~/histopo-work/regions/putnam.geojson --region conus=conus --out years.md
 ```
 Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard failure.
 
@@ -43,6 +50,7 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
   - `catalog/htmc.sqlite` (shared), `<aoi>/plan.json`, `<aoi>/clipped/`, `<aoi>/histopo_*.tif`
   - Reports: `<aoi>/reports/<stage>.json`, `coverage.json`, `qa.json`, `quarantine.json`,
     `quarantine/*.png` thumbnails, `RUN_SUMMARY.md`
+  - PDF report: `<aoi>/histopo_<aoi>_report.pdf` (+ `reports/history/report_<UTC stamp>.pdf`)
   - Manual fixes: `<aoi>/overrides.toml` (blacklist, qa_accept, force_edition, shift)
   - QGIS project: `<aoi>/histopo_<aoi>.qgs`
 - Specs per crate: `docs/specs/<crate>.md`. Config: `configs/putnam.toml`.

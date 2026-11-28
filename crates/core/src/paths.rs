@@ -85,6 +85,14 @@ impl Layout {
     pub fn summary_md(&self) -> PathBuf {
         self.reports_dir().join("RUN_SUMMARY.md")
     }
+    /// Statistics report regenerated after every run.
+    pub fn report_pdf(&self) -> PathBuf {
+        self.aoi_dir().join(format!("histopo_{}_report.pdf", self.aoi_name))
+    }
+    /// Timestamped copies of every run's PDF report.
+    pub fn report_history_dir(&self) -> PathBuf {
+        self.reports_dir().join("history")
+    }
     pub fn scratch_dir(&self) -> PathBuf {
         self.aoi_dir().join("tmp")
     }

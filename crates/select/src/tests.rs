@@ -225,3 +225,15 @@ fn mixed_grids_choose_per_point() {
     let l = plan.layer("earliest", "24k").unwrap();
     assert!((l.coverage - 1.0).abs() < 1e-9);
 }
+
+#[test]
+fn band_grid_size_filter() {
+    let mut c = cfg("strict");
+    c.bands[1].grid_sizes = vec!["7.5 X 7.5 Minute".into()];
+    let mut a = sheet(1, 0, Some(1990));
+    a.grid_size = "7.5 X 15 Minute".into();
+    let mut b = sheet(2, 0, Some(1980));
+    b.grid_size = "7.5 X 7.5 Minute".into();
+    let (plan, _) = build_plan(&c, &aoi(), &[a, b], &Overrides::default()).unwrap();
+    assert_eq!(ids(&plan, "latest", "24k"), vec![2]);
+}
