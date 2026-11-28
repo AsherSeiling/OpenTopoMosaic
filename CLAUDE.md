@@ -38,7 +38,8 @@ Colour correction (`[mosaic.color]`, on by default; `core::color`) is done in cl
 step after cropping, to a FIXED standard (USGS symbol sheet: paper 255, ink 35/31/32, woodland
 236/245/233 deepened by `tint_strength` 1.5), never relative to other sheets. Each raw scan is
 sampled (centre 70%, nearest, 1536 px); paper (brightest near-neutral cluster, not green, not
-lake cyan), ink (darkest 1%), woodland and water measured. Then: 1. white balance (per-channel
+lake cyan; forested sheets fall back to the brightest >=0.3% paper-like cluster), ink (darkest 1%),
+woodland (scattered patches: modal colour of pixels clearly greener than paper) and water measured. Then: 1. white balance (per-channel
 gains, paper neutral); 2. woodland hue: rank-1 cross-channel step moving the tint to the target
 with paper, ink and water held fixed (shift cap 110, spill cap); 3. brightness curve
 d + k*d^2 (slope 1 at paper, ink -> standard black). Steps 1-2 = derived-band VRT, step 3 = LUT

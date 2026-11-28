@@ -121,3 +121,12 @@ Before the warp: distortion correction (neatline GCPs -> `-order N` polynomial) 
 correction to the fixed USGS standard (white balance -> woodland hue -> brightness curve) as
 VRTs over the source. See `crates/core/src/{color,distortion}.rs`; both recorded in the sidecar
 and in the clip input hash (versions + standard).
+
+### Colour v19 (measurement tiers)
+- Paper: peaks must have lum >= 140 (a dark near-neutral ink/contour peak no longer blocks the
+  fallbacks). After the 2% peak and the bright-5% fallback, a sparse tier takes the brightest
+  16-level cluster of paper-like pixels (lum > 150) with >= 0.3% of the sample, refined over those
+  pixels only. Fixes heavily forested sheets (Flag Pond, Mount Guyot, Ketchen) and faded-yellow
+  woodland plates (White City 1950) that were left uncorrected.
+- Tint: if no woodland bin reaches 2%, the modal colour of woodland pixels with g-b >= paper's
+  g-b + 25 (>= 0.5% of the sample) is used. Fixes vivid scattered woodland (Greeneville, Mosheim).

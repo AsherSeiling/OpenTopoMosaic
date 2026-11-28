@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the measurement or curve recipe changes.
-pub const COLOR_VERSION: u32 = 17;
+pub const COLOR_VERSION: u32 = 19;
 
 /// Long side of the sample image (px). Nearest-neighbour, so thin ink lines keep their colour.
 const SAMPLE_PX: u32 = 1536;
@@ -27,6 +27,10 @@ const SAMPLE_PX: u32 = 1536;
 const PEAK_SHARE: f64 = 0.02;
 /// Share of opaque pixels that must be water-coloured for a water anchor.
 const WATER_SHARE: f64 = 0.001;
+/// Minimum share of the sample for the sparse-paper cluster (forested sheets).
+const SPARSE_SHARE: f64 = 0.003;
+/// Minimum share of woodland-coloured pixels for the scattered-woodland tint.
+const TINT_SPARSE_SHARE: f64 = 0.005;
 
 pub type Rgb = [f64; 3];
 
@@ -139,6 +143,61 @@ fn paper_fallback(px: &[[u8; 3]]) -> Option<Rgb> {
     (chroma(&c) < 90.0 && !pale_green(&c) && !cyan(&c)).then_some(c)
 }
 
+/// Paper on mostly forested sheets, where paper (clearings, roads) is under `PEAK_SHARE`
+/// and the bright-pixel fallback lands in pale woodland: the brightest cluster of
+/// paper-like pixels holding at least `SPARSE_SHARE` of the sample, refined over those
+/// pixels only so it cannot drift into the green.
+fn paper_sparse(px: &[[u8; 3]]) -> Option<Rgb> {
+    let cand: Vec<[u8; 3]> = px
+        .iter()
+        .copied()
+        .filter(|p| {
+            let c = [p[0] as f64, p[1] as f64, p[2] as f64];
+            lum(&c) > 150.0 && paper_like(&c)
+        })
+        .collect();
+    let min = ((px.len() as f64 * SPARSE_SHARE) as usize).max(20);
+    if cand.len() < min {
+        return None;
+    }
+    let mut hist = vec![0usize; 4096];
+    for p in &cand {
+        hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
+    }
+    let centre = |i: usize| -> Rgb { [((i >> 8) * 16 + 8) as f64, (((i >> 4) & 15) * 16 + 8) as f64, ((i & 15) * 16 + 8) as f64] };
+    let best = (0..4096).filter(|&i| hist[i] >= min).map(centre).filter(paper_like).max_by(|a, b| lum(a).total_cmp(&lum(b)))?;
+    let (c, n) = refine(&cand, best, 20.0);
+    (n >= min && paper_like(&c)).then_some(c)
+}
+
+/// Woodland tint on sheets with scattered woodland (no single histogram bin reaches
+/// `PEAK_SHARE`, typically saturated green patches): the modal colour of the woodland
+/// pixels that are clearly greener than the sheet's own paper (so a yellowed paper cast does
+/// not count), refined over those pixels only.
+fn tint_sparse(px: &[[u8; 3]], paper: &Rgb, ink: &Rgb) -> Option<Rgb> {
+    let pgb = paper[1] - paper[2];
+    let cand: Vec<[u8; 3]> = px
+        .iter()
+        .copied()
+        .filter(|p| {
+            let c = [p[0] as f64, p[1] as f64, p[2] as f64];
+            woodland(&c) && c[1] - c[2] > pgb + 25.0 && dist2(&c, paper) > 400.0 && lum(&c) > lum(ink) + 40.0
+        })
+        .collect();
+    let min = ((px.len() as f64 * TINT_SPARSE_SHARE) as usize).max(20);
+    if cand.len() < min {
+        return None;
+    }
+    let mut hist = vec![0usize; 4096];
+    for p in &cand {
+        hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
+    }
+    let bin = (0..4096).max_by_key(|&i| hist[i])?;
+    let start = [((bin >> 8) * 16 + 8) as f64, (((bin >> 4) & 15) * 16 + 8) as f64, ((bin & 15) * 16 + 8) as f64];
+    let (c, n) = refine(&cand, start, 16.0);
+    (n * 4 >= min && woodland(&c) && dist2(&c, paper) > 300.0).then_some(c)
+}
+
 fn dist2(a: &Rgb, b: &Rgb) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
@@ -182,8 +241,8 @@ pub fn measure(px: &[[u8; 3]]) -> Option<Anchors> {
     let peaks: Vec<(Rgb, usize)> = (0..4096).filter(|&i| hist[i] >= min).map(|i| (centre(i), hist[i])).collect();
 
     // Paper: the brightest paper-like peak, else the bright-pixel fallback.
-    let peak = peaks.iter().map(|p| p.0).filter(paper_like).max_by(|a, b| lum(a).total_cmp(&lum(b))).map(|c| refine(px, c, 20.0).0).filter(paper_like);
-    let paper = peak.or_else(|| paper_fallback(px))?;
+    let peak = peaks.iter().map(|p| p.0).filter(|c| paper_like(c) && lum(c) >= 140.0).max_by(|a, b| lum(a).total_cmp(&lum(b))).map(|c| refine(px, c, 20.0).0).filter(|c| paper_like(c) && lum(c) >= 140.0);
+    let paper = peak.or_else(|| paper_fallback(px)).or_else(|| paper_sparse(px))?;
     if lum(&paper) < 140.0 {
         return None;
     }
@@ -207,7 +266,8 @@ pub fn measure(px: &[[u8; 3]]) -> Option<Anchors> {
         .max_by_key(|p| p.1)
         .map(|p| refine(px, p.0, 16.0))
         .filter(|(c, n)| *n >= min && woodland(c) && dist2(c, &paper) > 300.0)
-        .map(|(c, _)| c);
+        .map(|(c, _)| c)
+        .or_else(|| tint_sparse(px, &paper, &ink));
 
     // Water: modal colour (5-bit bins) of the cyan/blue pixels well above ink.
     let wet: Vec<&[u8; 3]> = px.iter().filter(|p| is_water(&[p[0] as f64, p[1] as f64, p[2] as f64])).collect();
@@ -648,6 +708,44 @@ mod tests {
         let mut v = vec![[206u8, 238, 143]; 9000];
         v.extend(vec![[40u8, 40, 20]; 1000]);
         assert!(measure(&v).is_none());
+    }
+
+    #[test]
+    fn scarce_paper_on_forested_sheet() {
+        // paper ~1% (clearings), pale woodland dominates and its bright tail is greenish-white:
+        // the peak and bright-pixel fallback both fail, the sparse tier finds the paper.
+        let mut v = vec![[216u8, 248, 168]; 6000];
+        v.extend(vec![[232u8, 248, 184]; 2500]);
+        v.extend(vec![[240u8, 252, 200]; 800]);
+        v.extend(vec![[248u8, 247, 205]; 120]);
+        v.extend(vec![[60u8, 50, 30]; 580]);
+        let a = measure(&v).expect("sparse paper");
+        assert!(dist2(&a.paper, &[248.0, 247.0, 205.0]) < 25.0, "paper {:?}", a.paper);
+        // faded-yellow woodland plate (white clearings): paper is the clearing, tint the yellow
+        let mut v = vec![[248u8, 248, 136]; 8000];
+        v.extend(vec![[250u8, 250, 220]; 150]);
+        v.extend(vec![[60u8, 50, 30]; 300]);
+        let a = measure(&v).expect("paper from clearings");
+        assert!(dist2(&a.paper, &[250.0, 250.0, 220.0]) < 25.0, "paper {:?}", a.paper);
+        assert!(a.tint.is_some());
+    }
+
+    #[test]
+    fn scattered_woodland_still_gets_a_tint() {
+        // vivid woodland patches spread over several bins (each < 2%), white paper
+        let mut v = vec![[245u8, 244, 236]; 9000];
+        for (i, g) in [[150u8, 205, 70], [158, 212, 78], [142, 198, 62], [165, 218, 90]].iter().enumerate() {
+            v.extend(vec![*g; 150 + 10 * i]);
+        }
+        v.extend(vec![[60u8, 50, 30]; 300]);
+        let a = measure(&v).unwrap();
+        let t = a.tint.expect("sparse tint");
+        assert!(t[1] - t[2] > 100.0 && t[1] > 190.0, "tint {t:?}");
+        // yellowed paper with a slightly yellower margin is not woodland
+        let mut v = vec![[240u8, 235, 185]; 9000];
+        v.extend(vec![[236u8, 232, 168]; 400]);
+        v.extend(vec![[60u8, 50, 30]; 300]);
+        assert!(measure(&v).unwrap().tint.is_none());
     }
 
     #[test]
