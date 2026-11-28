@@ -57,3 +57,31 @@ Requests logged 2026-11-28 (user, after colour-matching build). Status: open unl
       woodland/colour content matches its neighbours. Cheap options are a header or overview
       probe, or a colour sample after clip. Otherwise allow `force_edition` in overrides.
       Re-check the whole AOI for other duplicate pairs.
+    - **Decision (user, 2026-11-28): always pick the scan with the woodland tint.** When two
+      or more scans of one edition exist, choose the one that has the green woodland plate.
+
+## Grid lines (logged 2026-11-28)
+11. **Remove grid lines very efficiently**: the printed grids on the quads, such as the
+    1000 m UTM / 10,000 ft state-plane ticks, full grid lines on later editions, and red
+    land-survey lines.
+    - Ideas:
+      - Grid geometry is known from the sheet's projection, so draw the expected lines in
+        pixel space and only test pixels along them (cheap, no full-image search).
+      - Mask thin straight dark or red lines with directional morphology along the expected
+        orientation.
+      - Inpaint with the median of the pixels across the line (1–3 px).
+    - Must not remove contours, roads or text that cross the lines. Measure the result on
+      Putnam before applying it everywhere.
+
+## DEM alignment (logged 2026-11-28)
+12. **Check, and optionally correct, alignment against 3DEP DEM** (NAD83, 1/3" or 1 m lidar):
+    - Measure: per sheet, compare the printed blue-line streams and contours with
+      DEM-derived drainage and contours (cross-correlation or matched stream junctions). Report
+      the offset vector and RMS per sheet in the frame shapefile and the report.
+    - Correct, opt-in only: apply the per-sheet shift (overrides `shift`), or a low-order
+      GCP warp (`gdalwarp -order 1/2`, or thin-plate spline with seam-shared edge points)
+      when the residuals are systematic. Never warp beyond what the tie points support.
+    - Expected limits: 1:24k National Map Accuracy Standards are 12.2 m (40 ft) for 90% of
+      well-defined points. Old plane-table surveys and generalised features such as roads
+      and boundaries can be off by more. Vertical datum is NGVD29 on the maps vs NAVD88 on
+      the DEM (small in TN).
