@@ -85,3 +85,20 @@ Requests logged 2026-11-28 (user, after colour-matching build). Status: open unl
       well-defined points. Old plane-table surveys and generalised features such as roads
       and boundaries can be off by more. Vertical datum is NGVD29 on the maps vs NAVD88 on
       the DEM (small in TN).
+
+## Feature-based alignment at seams (logged 2026-11-28)
+13. Use linear features to measure and fix misalignment, in this priority order:
+    1. **Edge matching between neighbours** (no external data). Detect where contours,
+       streams and roads cross the shared neatline on each side of the seam. Pair the
+       crossings by colour class and position, and fit the offset along the edge with a
+       robust (RANSAC) fit. This directly measures the seam jog seen in the user's images (b)
+       and (c), and goes into the seam shapefile.
+    2. **NHD hydrography** (USGS National Hydrography Dataset): streams change much less
+       than roads. Rasterize the flowlines and correlate them with the scan's blue-line
+       mask, per sheet and per sub-window.
+    3. **USGS/TNM roads** (from TIGER, modern): use only as a supplementary check. Many
+       roads were realigned, widened or built after 1950–68. Use stable segments only, such
+       as old state highways and rail lines, and RANSAC-reject the rest.
+    - Correction: per-sheet shift, or a low-order warp from consistent tie points only.
+      Shared edge points keep neighbours continuous. Tie points come from feature-matching
+      networks (USGS, OSM/TIGER) fetched per AOI; tests use fixtures and never the network.
