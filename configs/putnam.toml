@@ -11,7 +11,10 @@ bulk_url = "https://thor-f5.er.usgs.gov/ngtoc/metadata/misc/topomaps_all.zip"
 tnm_api_url = "https://tnmaccess.nationalmap.gov/api/v1/products"
 max_age_days = 30
 
-# Bands, coarse -> fine (draw order). visible_below = zoom-out cutoff (scale denominator).
+# Latest editions only, styled after Esri's USA Topo Maps: 250k at small/medium scales, 100k and
+# 24k at large scales, no 1:62,500 (lower 48). Bands coarse -> fine (draw order).
+# visible_below = zoom-out cutoff (scale denominator), ~2x printed scale: 100k from web zoom 12,
+# 24k from zoom 14.
 [[bands]]
 name = "250k"
 scales = [250000]
@@ -22,11 +25,6 @@ scales = [100000, 125000]
 visible_below = 200000   # ~2x printed scale: labels ~half size, still legible
 
 [[bands]]
-name = "62k"
-scales = [48000, 62500]
-visible_below = 125000
-
-[[bands]]
 name = "24k"
 scales = [20000, 24000, 25000, 31680]
 visible_below = 50000
@@ -34,10 +32,6 @@ visible_below = 50000
 [[epochs]]
 name = "latest"
 rule = "latest"
-
-[[epochs]]
-name = "earliest"
-rule = "earliest"
 
 [fetch]
 concurrency = 16

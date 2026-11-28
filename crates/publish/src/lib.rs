@@ -156,15 +156,17 @@ struct TreeLayer {
     name: String,
     provider: &'static str,
     source: String,
+    checked: bool,
 }
 
 fn tree_layer_xml(t: &TreeLayer) -> String {
     format!(
-        "<layer-tree-layer id=\"{}\" name=\"{}\" providerKey=\"{}\" source=\"{}\" checked=\"Qt::Checked\" expanded=\"0\" legend_exp=\"\" patch_size=\"-1,-1\" legend_split_behavior=\"0\"><customproperties><Option/></customproperties></layer-tree-layer>",
+        "<layer-tree-layer id=\"{}\" name=\"{}\" providerKey=\"{}\" source=\"{}\" checked=\"{}\" expanded=\"0\" legend_exp=\"\" patch_size=\"-1,-1\" legend_split_behavior=\"0\"><customproperties><Option/></customproperties></layer-tree-layer>",
         esc(&t.id),
         esc(&t.name),
         t.provider,
-        esc(&t.source)
+        esc(&t.source),
+        if t.checked { "Qt::Checked" } else { "Qt::Unchecked" }
     )
 }
 
@@ -242,7 +244,7 @@ pub fn render_qgs(cfg: &Config, layout: &Layout, layers: &[PublishedLayer], aoi_
     let mut order: Vec<String> = Vec::new();
 
     // 1. footprints
-    tree.push_str(&tree_layer_xml(&TreeLayer { id: fp_id.clone(), name: "Footprints".into(), provider: "ogr", source: fp_source.clone() }));
+    tree.push_str(&tree_layer_xml(&TreeLayer { id: fp_id.clone(), name: "Footprints".into(), provider: "ogr", source: fp_source.clone(), checked: false }));
     maplayers.push_str(&footprints_maplayer_xml(&fp_id, &fp_source));
     order.push(fp_id.clone());
 
@@ -264,7 +266,7 @@ pub fn render_qgs(cfg: &Config, layout: &Layout, layers: &[PublishedLayer], aoi_
         for l in ls {
             let id = layer_id(&l.epoch, &l.band);
             let name = format!("{} {}", l.epoch, l.band);
-            tree.push_str(&tree_layer_xml(&TreeLayer { id: id.clone(), name: name.clone(), provider: "gdal", source: l.path.clone() }));
+            tree.push_str(&tree_layer_xml(&TreeLayer { id: id.clone(), name: name.clone(), provider: "gdal", source: l.path.clone(), checked: true }));
             maplayers.push_str(&raster_maplayer_xml(&id, &name, "gdal", &l.path, l.visible_below, true));
             order.push(id);
         }
@@ -272,7 +274,7 @@ pub fn render_qgs(cfg: &Config, layout: &Layout, layers: &[PublishedLayer], aoi_
     }
 
     // 3. OSM
-    tree.push_str(&tree_layer_xml(&TreeLayer { id: osm_id.clone(), name: "OpenStreetMap".into(), provider: "wms", source: osm_src.clone() }));
+    tree.push_str(&tree_layer_xml(&TreeLayer { id: osm_id.clone(), name: "OpenStreetMap".into(), provider: "wms", source: osm_src.clone(), checked: true }));
     maplayers.push_str(&raster_maplayer_xml(&osm_id, "OpenStreetMap", "wms", &osm_src, None, false));
     order.push(osm_id.clone());
 
@@ -531,6 +533,7 @@ mod tests {
         let in_latest: Vec<&str> = tree_layers.iter().filter(|t| t.1.as_deref() == Some("latest")).map(|t| t.0.as_str()).collect();
         assert_eq!(in_latest, vec!["latest 24k", "latest 62k", "latest 100k", "latest 250k"]);
         assert_eq!(tree_layers.first().unwrap().0, "Footprints");
+        assert!(xml.contains("name=\"Footprints\" providerKey=\"ogr\"") && xml.contains("checked=\"Qt::Unchecked\""), "footprints off by default");
         assert_eq!(tree_layers.last().unwrap().0, "OpenStreetMap");
         assert_eq!(tree_layers.last().unwrap().1, None);
         assert_eq!(maplayers["histopo_latest_24k"], ("1".to_string(), "75000".to_string()));

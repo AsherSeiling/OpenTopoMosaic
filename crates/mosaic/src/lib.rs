@@ -228,6 +228,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
     }
     needs_restore.sort_unstable();
     needs_restore.dedup();
+    remove_unplanned_cogs(layout, plan);
     Ok(MosaicReport { layers, built, reused, seconds: t0.elapsed().as_secs_f64(), needs_restore })
 }
 
@@ -285,4 +286,20 @@ pub fn remove_orphans(layout: &Layout, plan: &Plan, bands: &[String]) -> Result<
         }
     }
     Ok(out)
+}
+
+/// Remove COGs (and their sidecars) of layers that are no longer in the plan, e.g. after an
+/// epoch or band was dropped from the config.
+fn remove_unplanned_cogs(layout: &Layout, plan: &Plan) {
+    let keep: std::collections::BTreeSet<PathBuf> = plan.layers.iter().map(|l| layout.cog_path(&l.epoch, &l.band)).collect();
+    let suffix = format!("_{}.tif", plan.aoi_name);
+    let Ok(rd) = std::fs::read_dir(layout.aoi_dir()) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with("histopo_") && name.ends_with(&suffix) && !keep.contains(&p) {
+            tracing::info!("removing COG of unconfigured layer: {name}");
+            remove_stale(&p);
+        }
+    }
 }

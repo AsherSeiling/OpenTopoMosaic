@@ -140,7 +140,10 @@ fn run_mosaic_policy_quarantine_resume() {
     q.save(&layout).unwrap();
     let plan = plan(vec![pl("latest", true, vec![1, 2, 3]), pl("1950s", false, vec![1])]);
 
+    let unplanned = layout.cog_path("1940s", "62k");
+    std::fs::write(&unplanned, b"old").unwrap();
     let r = run_mosaic(&gdal, &cfg, &layout, &plan, false).unwrap();
+    assert!(!unplanned.exists(), "COG of a layer not in the plan is removed");
     assert_eq!((r.built, r.reused), (1, 0));
     let l = &r.layers[0];
     assert_eq!(l.status, "built");
