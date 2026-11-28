@@ -46,6 +46,13 @@ enum Cmd {
     },
     /// Run QA on the clipped sheets of the current plan.
     Qa,
+    /// Combine block builds (one config each) into this config's area: one VRT per layer over
+    /// the block COGs, cross-block seams repaired, merged shapefiles, one QGIS project.
+    Combine {
+        /// Block config files (each already run).
+        #[arg(long, num_args = 1.., required = true)]
+        blocks: Vec<std::path::PathBuf>,
+    },
     /// Publish outputs.
     Publish {
         #[arg(long, value_enum, default_value = "qgis")]
@@ -217,7 +224,40 @@ fn real_main(cli: Cli) -> Result<u8> {
         }
         Cmd::Qa => run_stages(&mut ctx, &[Stage::Qa], false, &cli.config),
         Cmd::Publish { target: Target::Qgis } => run_stages(&mut ctx, &[Stage::Publish], false, &cli.config),
+        Cmd::Combine { blocks } => combine(&mut ctx, &blocks),
     }
+}
+
+fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
+    let t0 = Instant::now();
+    let mut blocks: Vec<(Layout, Plan)> = Vec::new();
+    for c in block_cfgs {
+        let cfg = Config::load(c)?;
+        let layout = Layout::new(cfg.work_dir(), &cfg.aoi.name);
+        match histopo_core::report::read_json::<Plan>(&layout.plan_json()) {
+            Ok(plan) => blocks.push((layout, plan)),
+            Err(e) => tracing::warn!(config = %c.display(), "block skipped (no plan): {e:#}"),
+        }
+    }
+    anyhow::ensure!(!blocks.is_empty(), "no block plans found");
+    let fix_px = ctx.cfg.mosaic.seam_fix_px;
+    let gdal = ctx.gdal()?.clone();
+    let mut keys: Vec<(String, String)> = blocks.iter().flat_map(|(_, p)| p.layers.iter().filter(|l| l.publish).map(|l| (l.epoch.clone(), l.band.clone()))).collect();
+    keys.sort();
+    keys.dedup();
+    let mut layers = Vec::new();
+    let mut done = Vec::new();
+    for (epoch, band) in &keys {
+        let r = histopo_mosaic::combine::combine_layer(&gdal, fix_px, &ctx.layout, epoch, band, &blocks)?;
+        println!("[combine] {epoch}/{band}: {} blocks, {} sheets, {} cross-block seams repaired, {:.1} GB of COGs -> {}", r.blocks, r.sheets, r.cross_seams, r.bytes as f64 / 1e9, r.vrt);
+        layers.push(histopo_publish::PublishedLayer { epoch: epoch.clone(), band: band.clone(), path: r.vrt.clone(), visible_below: ctx.cfg.band(band).and_then(|b| b.visible_below) });
+        done.push(r);
+    }
+    let block_layouts: Vec<Layout> = blocks.iter().map(|(l, _)| l.clone()).collect();
+    let pr = histopo_publish::publish_combined(&gdal, &ctx.cfg, &ctx.layout, &layers, &block_layouts)?;
+    write_report(&ctx.layout, "combine", &serde_json::json!({"blocks": blocks.len(), "layers": done, "qgs": pr.qgs, "seconds": t0.elapsed().as_secs_f64()}))?;
+    println!("[combine] {} footprints, QGIS project {} ({:.1}s)", pr.footprint_features, pr.qgs, t0.elapsed().as_secs_f64());
+    Ok(0)
 }
 
 fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::path::Path) -> Result<u8> {

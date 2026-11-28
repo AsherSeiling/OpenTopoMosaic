@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Build a large area (e.g. a state) as blocks of 7.5' cells, then combine them.
+
+Each block is an ordinary histopo AOI (its aoi.geojson = the block's cells, shrunk slightly so
+neighbouring cells are not selected), built with pruning on, so peak disk stays at about one
+block of intermediates. Blocks run nearest-first from --start, so a run cut short (disk budget,
+time) still leaves a contiguous area. Colour targets are fixed (taken from --color-from), so the
+blocks match. A frozen copy of the binary is used, so rebuilding histopo mid-run is safe.
+
+  scripts/blocks.py --state Tennessee --name tn --template configs/putnam.toml \\
+      --color-from ~/histopo-work/putnam/reports/color_latest_24k.json --budget-gb 19
+"""
+import argparse, json, math, os, re, shutil, sqlite3, subprocess, sys, time
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--state", required=True)
+ap.add_argument("--name", required=True, help="prefix for block AOI names; combined AOI = <name>")
+ap.add_argument("--template", required=True)
+ap.add_argument("--color-from", required=True, help="colour report whose target is used for every block")
+ap.add_argument("--work", default="~/histopo-work")
+ap.add_argument("--block-w", type=float, default=1.0, help="block width (deg)")
+ap.add_argument("--block-h", type=float, default=0.5, help="block height (deg)")
+ap.add_argument("--start", default="-85.5,36.15", help="lon,lat to build outward from")
+ap.add_argument("--budget-gb", type=float, default=19.0, help="max total size of this area's dirs")
+ap.add_argument("--min-free-gb", type=float, default=6.0)
+ap.add_argument("--peak-mb-per-sheet", type=float, default=180.0)
+ap.add_argument("--bin", default="target/release/histopo")
+ap.add_argument("--dry-run", action="store_true")
+a = ap.parse_args()
+
+work = os.path.expanduser(a.work)
+cfg_dir = os.path.join(work, f"{a.name}_configs")
+os.makedirs(cfg_dir, exist_ok=True)
+log_path = os.path.join(work, f"{a.name}_blocks.log")
+
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    with open(log_path, "a") as f:
+        f.write(line + "\n")
+
+
+def du(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def area_bytes():
+    return sum(du(os.path.join(work, d)) for d in os.listdir(work) if d == a.name or d.startswith(a.name + "_"))
+
+
+def free_bytes():
+    return shutil.disk_usage(work).free
+
+
+# cells of the state (catalog primary state), 7.5' grid
+db = sqlite3.connect(os.path.join(work, "catalog", "htmc.sqlite"))
+cells = sorted({(round(w * 8) / 8, round(s * 8) / 8) for w, s in db.execute(
+    "select west, south from sheets where state = ? and grid_size like '7.5%'", (a.state,))})
+log(f"{a.state}: {len(cells)} cells")
+
+blocks = {}
+for w, s in cells:
+    key = (math.floor(w / a.block_w) * a.block_w, math.floor(s / a.block_h) * a.block_h)
+    blocks.setdefault(key, []).append((w, s))
+x0, y0 = map(float, a.start.split(","))
+order = sorted(blocks, key=lambda k: math.hypot(k[0] + a.block_w / 2 - x0, (k[1] + a.block_h / 2 - y0) * 1.2))
+
+target = json.load(open(os.path.expanduser(a.color_from)))["target"]
+rgb = lambda v: "[" + ", ".join(str(int(round(x))) for x in v) + "]"
+template = open(a.template).read()
+
+
+def make_config(aoi, geoid="00"):
+    t = re.sub(r'(?m)^name = ".*"$', f'name = "{aoi}"', template, count=1)
+    t = re.sub(r'(?m)^geoid = ".*"$', f'geoid = "{geoid}"', t, count=1)
+    t = re.sub(r"(?m)^prune_clipped = .*$", "prune_clipped = true", t)
+    t = re.sub(r"(?m)^# paper = .*$", "", t)
+    t = re.sub(r"(?m)^# ink = .*$", "", t)
+    t = t.replace("[mosaic.color]\n", "[mosaic.color]\n" + "".join(
+        f"{k} = {rgb(target[k])}\n" for k in ("paper", "ink", "tint", "water") if target.get(k)), 1)
+    p = os.path.join(cfg_dir, f"{aoi}.toml")
+    open(p, "w").write(t)
+    return p
+
+
+binary = os.path.join(work, f"{a.name}_bin", "histopo")
+os.makedirs(os.path.dirname(binary), exist_ok=True)
+shutil.copy2(a.bin, binary)
+
+done, configs = [], []
+for i, key in enumerate(order):
+    cs = blocks[key]
+    aoi = f"{a.name}_{key[0]:+07.2f}_{key[1]:05.2f}".replace("+", "e").replace("-", "w").replace(".", "")
+    cfg = make_config(aoi)
+    d = os.path.join(work, aoi)
+    os.makedirs(d, exist_ok=True)
+    e = 0.002
+    feats = [[[[w + e, s + e], [w + 0.125 - e, s + e], [w + 0.125 - e, s + 0.125 - e], [w + e, s + 0.125 - e], [w + e, s + e]]] for w, s in cs]
+    json.dump({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"block": aoi},
+               "geometry": {"type": "MultiPolygon", "coordinates": feats}}]}, open(os.path.join(d, "aoi.geojson"), "w"))
+    need = len(cs) * a.peak_mb_per_sheet * 1e6
+    used, free = area_bytes(), free_bytes()
+    if used + need > a.budget_gb * 1e9 or free - need < a.min_free_gb * 1e9:
+        log(f"STOP before block {i + 1}/{len(order)} {aoi}: area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB, block needs ~{need / 1e9:.1f} GB")
+        break
+    if a.dry_run:
+        log(f"would build {aoi} ({len(cs)} cells)")
+        configs.append(cfg)
+        continue
+    log(f"block {i + 1}/{len(order)} {aoi}: {len(cs)} cells (area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB)")
+    t0 = time.time()
+    r = subprocess.run([binary, "run", "--config", cfg, "--resume"], capture_output=True, text=True)
+    tail = [l for l in r.stdout.splitlines() if l.startswith("[")]
+    log(f"  exit {r.returncode} in {time.time() - t0:.0f}s")
+    for l in tail:
+        log("    " + l[:160])
+    if r.returncode == 2:
+        log("  HARD FAILURE: " + (r.stderr.strip().splitlines() or ["?"])[-1][:300])
+        continue
+    configs.append(cfg)
+    done.append(aoi)
+
+if configs and not a.dry_run:
+    combined = make_config(a.name, "47")
+    log(f"combining {len(configs)} blocks -> {a.name}")
+    r = subprocess.run([binary, "combine", "--config", combined, "--blocks", *configs], capture_output=True, text=True)
+    for l in r.stdout.splitlines():
+        log("  " + l)
+    if r.returncode:
+        log("  COMBINE FAILED: " + r.stderr.strip()[-500:])
+log(f"finished: {len(done)} blocks built; area {area_bytes() / 1e9:.1f} GB, free {free_bytes() / 1e9:.1f} GB")

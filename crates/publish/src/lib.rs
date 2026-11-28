@@ -419,6 +419,54 @@ pub fn run_publish(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> R
     })
 }
 
+/// Append one vector layer from several sources into `out` (GPKG first, then the target format
+/// when `out` is a .shp.zip). Missing sources are skipped; returns how many were merged.
+pub fn merge_vectors(gdal: &Gdal, sources: &[(std::path::PathBuf, Option<String>)], layer: &str, srs: Option<&str>, out: &std::path::Path) -> Result<usize> {
+    let gpkg = if out.extension().is_some_and(|e| e == "gpkg") { out.to_path_buf() } else { std::path::PathBuf::from(format!("{}.tmp.gpkg", out.display())) };
+    let _ = std::fs::remove_file(&gpkg);
+    let mut n = 0;
+    for (src, src_layer) in sources.iter().filter(|(p, _)| p.exists()) {
+        let mut args: Vec<std::ffi::OsString> = vec!["-q".into(), "-f".into(), "GPKG".into()];
+        if n > 0 {
+            args.push("-append".into());
+        }
+        args.extend(["-nln".into(), layer.into(), "-nlt".into(), "PROMOTE_TO_MULTI".into()]);
+        if let Some(srs) = srs {
+            args.extend(["-t_srs".into(), srs.into()]);
+        }
+        args.push(gpkg.clone().into_os_string());
+        let path = if src.extension().is_some_and(|e| e == "zip") { std::ffi::OsString::from(format!("/vsizip/{}", src.display())) } else { src.clone().into_os_string() };
+        args.push(path);
+        if let Some(l) = src_layer {
+            args.push(l.into());
+        }
+        gdal.run("ogr2ogr", &args).with_context(|| format!("merging {}", src.display()))?;
+        n += 1;
+    }
+    if n > 0 && gpkg != out {
+        let _ = std::fs::remove_file(out);
+        gdal.run("ogr2ogr", &["-q".as_ref(), "-f".as_ref(), "ESRI Shapefile".as_ref(), out.as_os_str(), gpkg.as_os_str()])?;
+        let _ = std::fs::remove_file(&gpkg);
+    }
+    Ok(n)
+}
+
+/// QGIS project and merged vectors for a combined (multi-block) area.
+pub fn publish_combined(gdal: &Gdal, cfg: &Config, out: &Layout, layers: &[PublishedLayer], blocks: &[Layout]) -> Result<PublishReport> {
+    std::fs::create_dir_all(out.aoi_dir().join("shapefiles"))?;
+    for name in ["frames", "quads_all", "seams"] {
+        let srcs: Vec<(std::path::PathBuf, Option<String>)> = blocks.iter().map(|b| (b.aoi_dir().join("shapefiles").join(format!("{name}.shp.zip")), None)).collect();
+        merge_vectors(gdal, &srcs, name, Some("EPSG:4269"), &out.aoi_dir().join("shapefiles").join(format!("{name}.shp.zip")))?;
+    }
+    let fps: Vec<(std::path::PathBuf, Option<String>)> = blocks.iter().map(|b| (b.footprints_gpkg(), Some(FOOTPRINT_LAYER.to_string()))).collect();
+    let n = merge_vectors(gdal, &fps, FOOTPRINT_LAYER, None, &out.footprints_gpkg())?;
+    let extent = extent_of_footprints(gdal, &out.footprints_gpkg()).unwrap_or([-20037508.34, -20037508.34, 20037508.34, 20037508.34]);
+    let xml = render_qgs(cfg, out, layers, extent);
+    let qgs = out.qgs_path();
+    std::fs::write(&qgs, xml.as_bytes())?;
+    Ok(PublishReport { qgs: qgs.display().to_string(), footprints: out.footprints_gpkg().display().to_string(), layers: layers.to_vec(), missing: vec![], footprint_features: n })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

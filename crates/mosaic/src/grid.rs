@@ -435,8 +435,32 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
     let gt = [g[0], g[1], g[2], g[3], g[4], g[5]];
     std::fs::create_dir_all(dir)?;
     let lines = expected_lines(gdal, sheet, epsg, gt)?;
+    let is_line = |f: &Found| f.line.segments > 0 && f.line.hits as f64 >= MIN_HIT_SHARE * f.line.segments as f64;
+    // Probe a few lines spread over the sheet first; most sheets have no printed grid, and
+    // then the remaining strips are never read.
+    let es: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].0 == 'E').collect();
+    let ns: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].0 == 'N').collect();
+    let pick = |v: &[usize], f: f64| v.get(((v.len() as f64 - 1.0) * f).round().max(0.0) as usize).copied();
+    let mut order: Vec<usize> = [pick(&es, 0.3), pick(&es, 0.7), pick(&ns, 0.3), pick(&ns, 0.7)].into_iter().flatten().collect();
+    order.dedup();
+    let probes = order.len();
+    for i in 0..lines.len() {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    }
     let mut found: Vec<Found> = Vec::new();
-    for (i, (kind, value, poly)) in lines.iter().enumerate() {
+    for (n, &i) in order.iter().enumerate() {
+        if n == probes && !found.iter().any(is_line) {
+            rep.lines_expected = lines.len();
+            rep.note = format!("no printed grid (0 of {probes} probe lines)");
+            for f in &found {
+                cleanup(&f.stem);
+            }
+            rep.lines = found.into_iter().map(|f| f.line).collect();
+            return Ok(rep);
+        }
+        let (kind, value, poly) = &lines[i];
         let stem = dir.join(format!("{}_{i:02}", clipped.scan_id));
         match detect(gdal, src, size, *kind, *value, poly, stem.clone()) {
             Ok(Some(f)) => found.push(f),
@@ -448,7 +472,6 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
         }
     }
     rep.lines_expected = found.len();
-    let is_line = |f: &Found| f.line.segments > 0 && f.line.hits as f64 >= MIN_HIT_SHARE * f.line.segments as f64;
     rep.lines_found = found.iter().filter(|f| is_line(f)).count();
     rep.removed = rep.lines_expected > 0 && rep.lines_found as f64 >= MIN_LINE_SHARE * rep.lines_expected as f64;
     for mut f in found {

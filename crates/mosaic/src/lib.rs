@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub mod color;
+pub mod combine;
 pub mod grid;
 pub mod seams;
 
