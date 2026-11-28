@@ -69,11 +69,13 @@ Test: prune_then_reuse_or_restore.
   1536 px; keep fully opaque pixels.
 - `color::measure`: 16-level 3-D histogram, peaks >= 2% of pixels. Paper = brightest
   paper-like peak (chroma < 70 and not pale green: g-r > 10 && g-b > 40), mean-shift refined
-  (r=20); no anchors (sheet unchanged) if luminance < 140 or no paper-like peak. Ink = mean of darkest 1%. Tint =
+  (r=20). If no peak qualifies (grainy scans with no 2% bin, strongly yellowed paper): median
+  of the brightest 5% of pixels, refined, accepted at chroma < 90 if not pale green. No
+  anchors (sheet unchanged) if neither works or luminance < 140. Ink = mean of darkest 1%. Tint =
   largest woodland peak (g-b > 40, g >= r-15, away from paper), refined (r=16).
 - `color::target`: channel-wise median of all sheets' anchors (fixed overrides win).
 - Water = modal (5-bit bins) colour of pixels with b-r > 20, g-r > 20, lum > 170 (light fill only), if >= 0.1%.
-- `color::matrix` (COLOR_VERSION 9): (1) base = per-channel gain/offset mapping paper and
+- `color::matrix` (COLOR_VERSION 10): (1) base = per-channel gain/offset mapping paper and
   ink exactly (gain clamped 0.6..1.8, paper-ink spread >= 30); (2) full affine 3x3 + offset,
   weighted ridge least squares (ridge 0.02 on 0..1 colour, prior = the base) over paper 8,
   tint 3 (target blended by `tint_strength`), water 2, ink 1; tint/water anchors within 35 RGB

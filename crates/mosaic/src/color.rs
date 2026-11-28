@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the measurement or curve recipe changes.
-pub const COLOR_VERSION: u32 = 9;
+pub const COLOR_VERSION: u32 = 10;
 
 /// Long side of the sample image (px). Nearest-neighbour, so thin ink lines keep their colour.
 const SAMPLE_PX: u32 = 1536;
@@ -75,11 +75,33 @@ fn is_water(c: &Rgb) -> bool {
     c[2] - c[0] > 20.0 && c[1] - c[0] > 20.0 && lum(c) > 170.0
 }
 
-/// Plausible paper: near neutral (yellowed paper allowed: red ~ green, blue lower) and not a
-/// pale woodland green, which is the brightest large cluster on mostly forested sheets.
+fn chroma(c: &Rgb) -> f64 {
+    c.iter().cloned().fold(f64::MIN, f64::max) - c.iter().cloned().fold(f64::MAX, f64::min)
+}
+
+/// Pale woodland green: the brightest large cluster on mostly forested sheets.
+fn pale_green(c: &Rgb) -> bool {
+    c[1] - c[0] > 10.0 && c[1] - c[2] > 40.0
+}
+
+/// Plausible paper peak: near neutral (yellowed paper allowed: red ~ green, blue lower), not
+/// pale woodland green.
 fn paper_like(c: &Rgb) -> bool {
-    let chroma = c.iter().cloned().fold(f64::MIN, f64::max) - c.iter().cloned().fold(f64::MAX, f64::min);
-    chroma < 70.0 && !(c[1] - c[0] > 10.0 && c[1] - c[2] > 40.0)
+    chroma(c) < 70.0 && !pale_green(c)
+}
+
+/// Fallback paper when no histogram peak qualifies (noisy scans spread paper over many bins,
+/// or strongly yellowed paper): median of the brightest 5% of pixels. Yellowing up to a
+/// chroma of 90 is accepted here, since that is exactly what the correction should remove.
+fn paper_fallback(px: &[[u8; 3]]) -> Option<Rgb> {
+    let mut ls: Vec<(f64, usize)> = px.iter().enumerate().map(|(i, p)| (lum(&[p[0] as f64, p[1] as f64, p[2] as f64]), i)).collect();
+    let k = (px.len() / 20).max(1);
+    let n = ls.len();
+    ls.select_nth_unstable_by(n - k, |a, b| a.0.total_cmp(&b.0));
+    let top = &ls[n - k..];
+    let c = [0, 1, 2].map(|ch| median(top.iter().map(|&(_, i)| px[i][ch] as f64).collect()));
+    let (c, _) = refine(px, c, 20.0);
+    (chroma(&c) < 90.0 && !pale_green(&c)).then_some(c)
 }
 
 fn dist2(a: &Rgb, b: &Rgb) -> f64 {
@@ -124,10 +146,10 @@ pub fn measure(px: &[[u8; 3]]) -> Option<Anchors> {
     let centre = |i: usize| -> Rgb { [((i >> 8) * 16 + 8) as f64, (((i >> 4) & 15) * 16 + 8) as f64, ((i & 15) * 16 + 8) as f64] };
     let peaks: Vec<(Rgb, usize)> = (0..4096).filter(|&i| hist[i] >= min).map(|i| (centre(i), hist[i])).collect();
 
-    // Paper: the brightest paper-like peak.
-    let paper0 = peaks.iter().map(|p| p.0).filter(paper_like).max_by(|a, b| lum(a).total_cmp(&lum(b)))?;
-    let (paper, _) = refine(px, paper0, 20.0);
-    if lum(&paper) < 140.0 || !paper_like(&paper) {
+    // Paper: the brightest paper-like peak, else the bright-pixel fallback.
+    let peak = peaks.iter().map(|p| p.0).filter(paper_like).max_by(|a, b| lum(a).total_cmp(&lum(b))).map(|c| refine(px, c, 20.0).0).filter(paper_like);
+    let paper = peak.or_else(|| paper_fallback(px))?;
+    if lum(&paper) < 140.0 {
         return None;
     }
 
@@ -507,6 +529,21 @@ mod tests {
         let mut v = vec![[206u8, 238, 143]; 9000];
         v.extend(vec![[40u8, 40, 20]; 1000]);
         assert!(measure(&v).is_none());
+    }
+
+    #[test]
+    fn noisy_scan_still_gets_paper() {
+        // grainy scan: paper spread over many histogram bins (no 2% peak), yellowed
+        let mut v = Vec::new();
+        let mut seed = 7u32;
+        for i in 0..20_000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let n = |s: u32, k: u32| ((s >> (8 * k)) % 48) as i32 - 24;
+            let base: [i32; 3] = if i % 10 < 7 { [226, 216, 160] } else if i % 10 < 9 { [150, 120, 90] } else { [40, 35, 25] };
+            v.push([0, 1, 2].map(|c| (base[c] + n(seed, c as u32)).clamp(0, 255) as u8));
+        }
+        let a = measure(&v).expect("fallback paper");
+        assert!(dist2(&a.paper, &[226.0, 216.0, 160.0]) < 400.0, "paper {:?}", a.paper);
     }
 
     #[test]
