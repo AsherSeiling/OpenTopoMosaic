@@ -14,6 +14,7 @@ histopo-catalog.workspace = true
 histopo-select.workspace = true
 histopo-fetch.workspace = true
 histopo-clip.workspace = true
+rayon.workspace = true
 histopo-mosaic.workspace = true
 histopo-qa.workspace = true
 histopo-publish.workspace = true

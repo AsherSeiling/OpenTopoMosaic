@@ -897,6 +897,7 @@ dependencies = [
  "histopo-qa",
  "histopo-report",
  "histopo-select",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",
@@ -928,6 +929,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
+ "tracing",
 ]
 
 [[package]]

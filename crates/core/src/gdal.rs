@@ -5,7 +5,29 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Per-tool totals of every GDAL invocation in this process: (calls, wall seconds summed).
+static TOOL_STATS: Mutex<BTreeMap<String, (u64, f64)>> = Mutex::new(BTreeMap::new());
+
+/// Snapshot of the per-tool totals (calls, seconds). Seconds are summed over parallel calls.
+pub fn tool_stats() -> BTreeMap<String, (u64, f64)> {
+    TOOL_STATS.lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// `after - before` of two `tool_stats` snapshots.
+pub fn tool_stats_delta(before: &BTreeMap<String, (u64, f64)>, after: &BTreeMap<String, (u64, f64)>) -> BTreeMap<String, (u64, f64)> {
+    after
+        .iter()
+        .filter_map(|(k, &(n, s))| {
+            let (n0, s0) = before.get(k).copied().unwrap_or((0, 0.0));
+            (n > n0).then(|| (k.clone(), (n - n0, s - s0)))
+        })
+        .collect()
+}
 
 /// Grid needed for NAD27 -> NAD83 in CONUS (PROJ's preferred operation).
 pub const NADCON_GRID: &str = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
@@ -13,37 +35,53 @@ pub const NADCON_GRID: &str = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
 #[derive(Debug, Clone)]
 pub struct Gdal {
     env: Vec<(String, String)>,
+    /// Directory of the GDAL tools; None = resolve on PATH.
+    bin: Option<PathBuf>,
 }
 
 impl Gdal {
-    /// Find a PROJ_DATA configuration under which NAD27->NAD83 uses the grid.
-    /// Tries, in order: the inherited environment, then GDAL's own proj dir
-    /// combined with any directory that contains the NADCON5 grid.
+    /// Pick the GDAL installation and PROJ_DATA under which NAD27->NAD83 uses the grid.
+    /// Installations: `HISTOPO_GDAL_BIN` if set, else every dir with `gdalinfo` on PATH plus
+    /// the usual prefixes, release builds first (a debug build is several times slower on
+    /// LUT/COG work). Per installation, PROJ_DATA candidates: the inherited environment, then
+    /// its own proj dir combined with any directory that holds the NADCON5 grid.
     pub fn detect() -> Result<Gdal> {
-        let mut candidates: Vec<Option<String>> = vec![std::env::var("PROJ_DATA").ok()];
-        let grid_dirs: Vec<PathBuf> = grid_dir_candidates().into_iter().filter(|d| d.join(NADCON_GRID).exists()).collect();
-        let own = gdal_proj_dirs();
-        for o in &own {
-            for g in &grid_dirs {
-                candidates.push(Some(format!("{}:{}", o.display(), g.display())));
-            }
-        }
-        for g in &grid_dirs {
-            candidates.push(Some(g.display().to_string()));
-        }
-        candidates.dedup();
         let mut last_err = None;
-        for c in candidates {
-            let g = Gdal::with_proj_data(c.as_deref());
-            match g.preflight() {
-                Ok(()) => return Ok(g),
-                Err(e) => last_err = Some(e),
+        for bin in bin_candidates() {
+            let mut candidates: Vec<Option<String>> = vec![std::env::var("PROJ_DATA").ok()];
+            let grid_dirs: Vec<PathBuf> = grid_dir_candidates(bin.as_deref()).into_iter().filter(|d| d.join(NADCON_GRID).exists()).collect();
+            let own = gdal_proj_dirs(bin.as_deref());
+            for o in &own {
+                candidates.push(Some(o.display().to_string()));
+                for g in &grid_dirs {
+                    candidates.push(Some(format!("{}:{}", o.display(), g.display())));
+                }
+            }
+            for g in &grid_dirs {
+                candidates.push(Some(g.display().to_string()));
+            }
+            candidates.dedup();
+            for c in candidates {
+                let mut g = Gdal::with_proj_data(c.as_deref());
+                g.bin = bin.clone();
+                match g.preflight() {
+                    Ok(()) => {
+                        tracing::info!(bin = ?g.bin, proj_data = ?c, "GDAL selected");
+                        return Ok(g);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("no PROJ_DATA candidates")).context(format!(
+        Err(last_err.unwrap_or_else(|| anyhow!("no GDAL installation found")).context(format!(
             "PREFLIGHT FAILED: NAD27->NAD83 grid transform unavailable. Install grids \
              (`brew install proj && projsync --all`, or download {NADCON_GRID}) and/or set PROJ_DATA."
         )))
+    }
+
+    /// The tools directory in use (None = PATH).
+    pub fn bin(&self) -> Option<&Path> {
+        self.bin.as_deref()
     }
 
     pub fn with_proj_data(proj_data: Option<&str>) -> Gdal {
@@ -57,7 +95,7 @@ impl Gdal {
         if let Some(p) = proj_data {
             env.push(("PROJ_DATA".to_string(), p.to_string()));
         }
-        Gdal { env }
+        Gdal { env, bin: None }
     }
 
     pub fn env(&self) -> &[(String, String)] {
@@ -65,7 +103,10 @@ impl Gdal {
     }
 
     pub fn command(&self, tool: &str) -> Command {
-        let mut c = Command::new(tool);
+        let mut c = match &self.bin {
+            Some(b) => Command::new(b.join(tool)),
+            None => Command::new(tool),
+        };
         for (k, v) in &self.env {
             c.env(k, v);
         }
@@ -85,6 +126,7 @@ impl Gdal {
         if stdin.is_some() {
             cmd.stdin(std::process::Stdio::piped());
         }
+        let t0 = Instant::now();
         let mut child = cmd.spawn().with_context(|| format!("spawning {tool} (is GDAL on PATH?)"))?;
         if let Some(input) = stdin {
             child.stdin.take().unwrap().write_all(input.as_bytes())?;
@@ -92,6 +134,21 @@ impl Gdal {
         let out = child.wait_with_output()?;
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let secs = t0.elapsed().as_secs_f64();
+        if let Ok(mut m) = TOOL_STATS.lock() {
+            let e = m.entry(tool.to_string()).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += secs;
+        }
+        tracing::debug!(
+            target: "histopo::gdal",
+            tool,
+            secs = format!("{secs:.3}"),
+            ok = out.status.success(),
+            stdout_bytes = out.stdout.len(),
+            args = %args.iter().map(|a| a.as_ref().to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "),
+            "gdal"
+        );
         if !out.status.success() || stderr.contains("ERROR ") {
             let tail: Vec<&str> = stderr.lines().rev().take(8).collect();
             let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -142,9 +199,37 @@ fn which(tool: &str) -> Option<PathBuf> {
 }
 
 /// PROJ data dirs that belong to the GDAL on PATH (same prefix).
-fn gdal_proj_dirs() -> Vec<PathBuf> {
+/// GDAL tool dirs to try: HISTOPO_GDAL_BIN alone if set; else PATH dirs and common prefixes
+/// that contain gdalinfo, release builds before debug builds (stable otherwise).
+fn bin_candidates() -> Vec<Option<PathBuf>> {
+    if let Ok(b) = std::env::var("HISTOPO_GDAL_BIN") {
+        return vec![Some(PathBuf::from(b))];
+    }
+    let mut dirs: Vec<PathBuf> = std::env::var("PATH").unwrap_or_default().split(':').map(PathBuf::from).collect();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"].map(PathBuf::from));
+    let mut seen = std::collections::HashSet::new();
+    let mut found: Vec<(bool, PathBuf)> = Vec::new();
+    for d in dirs {
+        let exe = d.join("gdalinfo");
+        if !exe.is_file() || !seen.insert(std::fs::canonicalize(&exe).unwrap_or(exe.clone())) {
+            continue;
+        }
+        let debug = Command::new(&exe).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).contains("debug build")).unwrap_or(true);
+        found.push((debug, d));
+    }
+    found.sort_by_key(|(debug, _)| *debug);
+    let mut v: Vec<Option<PathBuf>> = found.into_iter().map(|(_, d)| Some(d)).collect();
+    v.push(None);
+    v
+}
+
+fn gdal_proj_dirs(bin: Option<&Path>) -> Vec<PathBuf> {
     let mut v = Vec::new();
-    if let Some(bin) = which("gdalinfo") {
+    let exe = match bin {
+        Some(b) => Some(b.join("gdalinfo")),
+        None => which("gdalinfo"),
+    };
+    if let Some(bin) = exe {
         if let Some(prefix) = bin.parent().and_then(|p| p.parent()) {
             for sub in ["lib/proj9/share/proj", "share/proj", "lib/proj/share/proj"] {
                 let d = prefix.join(sub);
@@ -157,7 +242,7 @@ fn gdal_proj_dirs() -> Vec<PathBuf> {
     v
 }
 
-fn grid_dir_candidates() -> Vec<PathBuf> {
+fn grid_dir_candidates(bin: Option<&Path>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = ["/opt/homebrew/share/proj", "/usr/local/share/proj", "/opt/local/lib/proj9/share/proj", "/opt/local/share/proj", "/usr/share/proj"]
         .iter()
         .map(PathBuf::from)
@@ -166,7 +251,7 @@ fn grid_dir_candidates() -> Vec<PathBuf> {
         v.push(PathBuf::from(&h).join("Library/Application Support/proj"));
         v.push(PathBuf::from(&h).join(".local/share/proj"));
     }
-    v.extend(gdal_proj_dirs());
+    v.extend(gdal_proj_dirs(bin));
     v
 }
 

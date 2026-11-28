@@ -20,3 +20,10 @@ command that writes RUN_SUMMARY.md). Failure to write it is a warning, never a r
 4. Table of quads used: scan_id, name, state, year, imprint, scale, print, datum, QA status.
 
 Years are always `date_on_map`; imprint year is shown separately.
+
+## Added (2026-11-28)
+- `summary()` JSON drives three outputs: `histopo_<aoi>_report.{pdf,md,json}`, each also
+  copied to `reports/history/report_<UTC stamp>.{pdf,md,json}` (Markdown/JSON for Claude).
+- Page 1 adds processing time: stacked bar per stage, table with GDAL calls, tool seconds,
+  parallelism, top tool, mosaic sub-steps (colour, seams, COG). Page 2 adds a pie of years.
+  The quality page lists seams (residue before/after).

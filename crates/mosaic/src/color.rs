@@ -1,9 +1,12 @@
 //! Colour matching between scans. Each clipped sheet is sampled at low resolution and three
 //! anchor colours are measured: paper (the brightest large colour cluster), ink (the darkest
-//! 1% of pixels) and, when present, the woodland tint (the largest green cluster). Per layer,
+//! 1% of pixels) and, when present, the woodland tint (the largest green cluster) and water
+//! fill (modal cyan/blue colour). Per layer,
 //! targets are the median anchor over all sheets (or fixed values from `[mosaic.color]`), and
-//! each sheet gets a per-channel piecewise-linear curve mapping its anchors onto the targets.
-//! The curve is applied non-destructively as a VRT `<LUT>` on the sheet before gdalbuildvrt.
+//! each sheet gets an affine 3x3+offset colour matrix (ridge least squares, paper weighted
+//! most) mapping its anchors onto the targets. Cross-channel terms correct hue casts such as
+//! yellowed scans, which per-channel curves cannot. The matrix is applied non-destructively as
+//! a VRT derived band on the sheet before gdalbuildvrt.
 
 use anyhow::{Context, Result};
 use histopo_core::{ClippedSheet, Gdal};
@@ -11,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the measurement or curve recipe changes.
-pub const COLOR_VERSION: u32 = 4;
+pub const COLOR_VERSION: u32 = 7;
 
 /// Long side of the sample image (px). Nearest-neighbour, so thin ink lines keep their colour.
 const SAMPLE_PX: u32 = 1536;
@@ -20,6 +23,8 @@ const PEAK_SHARE: f64 = 0.02;
 /// Largest shift (per channel, per anchor) a curve may apply; beyond that the scan is treated
 /// as unusual and the shift is capped.
 const MAX_SHIFT: f64 = 70.0;
+/// Share of opaque pixels that must be water-coloured for a water anchor.
+const WATER_SHARE: f64 = 0.001;
 
 pub type Rgb = [f64; 3];
 
@@ -29,6 +34,9 @@ pub struct Anchors {
     pub ink: Rgb,
     /// Woodland (green) tint, if the sheet has enough of it.
     pub tint: Option<Rgb>,
+    /// Water (light cyan/blue fill), if the sheet has enough of it.
+    #[serde(default)]
+    pub water: Option<Rgb>,
     /// Opaque pixels sampled.
     pub samples: usize,
 }
@@ -37,8 +45,9 @@ pub struct Anchors {
 pub struct SheetColor {
     pub scan_id: u64,
     pub anchors: Option<Anchors>,
-    /// Per channel (r, g, b): the curve as (input, output) points. Empty = unchanged.
-    pub curves: [Vec<(u8, u8)>; 3],
+    /// Affine colour transform applied to the sheet (None = unchanged).
+    #[serde(default)]
+    pub matrix: Option<Matrix>,
     pub note: String,
 }
 
@@ -58,6 +67,11 @@ fn lum(c: &Rgb) -> f64 {
 /// water (blue), pinks/reds, browns and yellowed paper (too little chroma).
 fn woodland(c: &Rgb) -> bool {
     c[1] - c[2] > 40.0 && c[1] >= c[0] - 15.0
+}
+
+/// Water fill: clearly more blue and green than red, and light (not ink or line work).
+fn is_water(c: &Rgb) -> bool {
+    c[2] - c[0] > 20.0 && c[1] - c[0] > 20.0 && lum(c) > 110.0
 }
 
 fn dist2(a: &Rgb, b: &Rgb) -> f64 {
@@ -130,7 +144,27 @@ pub fn measure(px: &[[u8; 3]]) -> Option<Anchors> {
         .filter(|(c, n)| *n >= min && woodland(c) && dist2(c, &paper) > 300.0)
         .map(|(c, _)| c);
 
-    Some(Anchors { paper, ink, tint, samples: px.len() })
+    // Water: modal colour (5-bit bins) of the cyan/blue pixels well above ink.
+    let wet: Vec<&[u8; 3]> = px.iter().filter(|p| is_water(&[p[0] as f64, p[1] as f64, p[2] as f64])).collect();
+    let water = (wet.len() as f64 >= px.len() as f64 * WATER_SHARE).then(|| {
+        let key = |p: &[u8; 3]| ((p[0] as usize >> 3) << 10) | ((p[1] as usize >> 3) << 5) | (p[2] as usize >> 3);
+        let mut h = vec![0usize; 1 << 15];
+        for p in &wet {
+            h[key(p)] += 1;
+        }
+        let mode = (0..h.len()).max_by_key(|&i| h[i]).unwrap_or(0);
+        let mut sum = [0.0; 3];
+        let mut n = 0.0;
+        for p in wet.iter().filter(|p| key(p) == mode) {
+            for c in 0..3 {
+                sum[c] += p[c] as f64;
+            }
+            n += 1.0;
+        }
+        sum.map(|v| v / n)
+    });
+
+    Some(Anchors { paper, ink, tint, water, samples: px.len() })
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -157,49 +191,88 @@ pub fn target(all: &[&Anchors], paper: Option<[u8; 3]>, ink: Option<[u8; 3]>) ->
         paper: fixed(paper).or_else(|| med(&|a| Some(a.paper)))?,
         ink: fixed(ink).or_else(|| med(&|a| Some(a.ink)))?,
         tint: med(&|a| a.tint),
+        water: med(&|a| a.water),
         samples: all.iter().map(|a| a.samples).sum(),
     })
 }
 
-/// Per-channel curve mapping `src` anchors onto `dst` anchors.
-pub fn curves(src: &Anchors, dst: &Anchors) -> [Vec<(u8, u8)>; 3] {
-    [0, 1, 2].map(|c| {
-        let cap = |s: f64, d: f64| s + (d - s).clamp(-MAX_SHIFT, MAX_SHIFT);
-        let (si, di) = (src.ink[c], cap(src.ink[c], dst.ink[c]));
-        let (sp, dp) = (src.paper[c], cap(src.paper[c], dst.paper[c]));
-        if sp - si < 40.0 || dp <= di {
-            return Vec::new(); // degenerate: leave the channel alone
+/// Affine colour transform: `out[c] = m[c][0]*r + m[c][1]*g + m[c][2]*b + m[c][3]`, on 0..255.
+pub type Matrix = [[f64; 4]; 3];
+
+/// Pull of the matrix towards identity (ridge weight, in units of 0..1 colour). Small: the
+/// anchors decide, but with only paper/ink (no tint) the fit stays a near-diagonal gain.
+const RIDGE: f64 = 0.003;
+/// Anchor weights in the fit: paper (white balance) dominates, then woodland, then ink.
+const W_PAPER: f64 = 8.0;
+const W_TINT: f64 = 3.0;
+const W_INK: f64 = 1.0;
+const W_WATER: f64 = 2.0;
+
+fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
+    for i in 0..4 {
+        let p = (i..4).max_by(|&x, &y| a[x][i].abs().total_cmp(&a[y][i].abs()))?;
+        if a[p][i].abs() < 1e-12 {
+            return None;
         }
-        let mut pts: Vec<(f64, f64)> = vec![(0.0, 0.0), (si, di)];
-        if let (Some(st), Some(dt)) = (src.tint, dst.tint) {
-            let (st, dt) = (st[c], cap(st[c], dt[c]));
-            if st > si + 8.0 && st < sp - 8.0 && dt > di + 4.0 && dt < dp - 4.0 {
-                pts.push((st, dt));
-            }
-        }
-        pts.push((sp, dp));
-        pts.push((255.0, (dp + (255.0 - sp)).min(255.0)));
-        let mut out: Vec<(u8, u8)> = Vec::new();
-        for (x, y) in pts {
-            let (x, y) = (x.round().clamp(0.0, 255.0) as u8, y.round().clamp(0.0, 255.0) as u8);
-            match out.last() {
-                Some(&(px, py)) if x <= px => {
-                    // keep x strictly increasing; keep y monotonic
-                    if x == px && y > py {
-                        out.pop();
-                        out.push((x, y));
-                    }
+        a.swap(i, p);
+        b.swap(i, p);
+        for r in 0..4 {
+            if r != i {
+                let f = a[r][i] / a[i][i];
+                for c in i..4 {
+                    a[r][c] -= f * a[i][c];
                 }
-                Some(&(_, py)) => out.push((x, y.max(py))),
-                None => out.push((x, y)),
+                b[r] -= f * b[i];
             }
         }
-        if out.iter().all(|&(x, y)| x == y) {
-            Vec::new()
-        } else {
-            out
+    }
+    Some([0, 1, 2, 3].map(|i| b[i] / a[i][i]))
+}
+
+/// Per-sheet affine colour matrix mapping the sheet's anchors onto the layer targets by
+/// weighted ridge least squares (prior: identity). Unlike per-channel curves it can move hues:
+/// yellowed "file copy" scans have woodland and paper almost equal in red and differ only in
+/// blue, which a cross-channel term fixes. Tint target is blended by `tint_strength` (0..1).
+/// None when the result is (near) identity.
+pub fn matrix(src: &Anchors, dst: &Anchors, tint_strength: f64) -> Option<Matrix> {
+    let mut pts: Vec<(Rgb, Rgb, f64)> = vec![(src.paper, dst.paper, W_PAPER), (src.ink, dst.ink, W_INK)];
+    if let (Some(st), Some(dt)) = (src.tint, dst.tint) {
+        let k = tint_strength.clamp(0.0, 1.0);
+        pts.push((st, [0, 1, 2].map(|c| st[c] + (dt[c] - st[c]) * k), W_TINT));
+    }
+    if let (Some(sw), Some(dw)) = (src.water, dst.water) {
+        pts.push((sw, dw, W_WATER));
+    }
+    let mut m = [[0.0; 4]; 3];
+    for (c, row) in m.iter_mut().enumerate() {
+        let mut a = [[0.0; 4]; 4];
+        let mut b = [0.0; 4];
+        for (s, d, w) in &pts {
+            let x = [s[0] / 255.0, s[1] / 255.0, s[2] / 255.0, 1.0];
+            let y = d[c].clamp(-MAX_SHIFT + s[c], MAX_SHIFT + s[c]) / 255.0;
+            for i in 0..4 {
+                for j in 0..4 {
+                    a[i][j] += w * x[i] * x[j];
+                }
+                b[i] += w * x[i] * y;
+            }
         }
-    })
+        for (i, ai) in a.iter_mut().enumerate() {
+            ai[i] += RIDGE;
+            if i == c {
+                b[i] += RIDGE;
+            }
+        }
+        let w = solve4(a, b)?;
+        *row = [w[0], w[1], w[2], w[3] * 255.0];
+    }
+    let identity = m.iter().enumerate().all(|(c, r)| (0..3).all(|k| (r[k] - if k == c { 1.0 } else { 0.0 }).abs() < 0.002) && r[3].abs() < 0.5);
+    (!identity).then_some(m)
+}
+
+/// Apply a matrix to one colour (clamped to 0..255).
+pub fn apply(m: &Matrix, c: &Rgb) -> Rgb {
+    [0, 1, 2].map(|o| (m[o][0] * c[0] + m[o][1] * c[1] + m[o][2] * c[2] + m[o][3]).clamp(0.0, 255.0))
 }
 
 /// Read a sheet's opaque pixels at sample resolution.
@@ -235,29 +308,35 @@ pub fn sample(gdal: &Gdal, path: &Path, tmp_dir: &Path) -> Result<Vec<[u8; 3]>> 
     Ok((0..n).filter(|&i| nb < 4 || raw[3 * n + i] == 255).map(|i| [raw[i], raw[n + i], raw[2 * n + i]]).collect())
 }
 
-fn lut(curve: &[(u8, u8)]) -> String {
-    curve.iter().map(|(x, y)| format!("{x}:{y}")).collect::<Vec<_>>().join(",")
-}
-
-/// Write a VRT for `sheet` with the curves applied to bands 1-3 (alpha untouched). Returns the
-/// VRT path, or the sheet path itself when no channel changes.
-pub fn write_vrt(gdal: &Gdal, sheet: &ClippedSheet, curves: &[Vec<(u8, u8)>; 3], dir: &Path) -> Result<PathBuf> {
-    if curves.iter().all(|c| c.is_empty()) {
-        return Ok(PathBuf::from(&sheet.path));
-    }
+/// Write a VRT for `sheet` with the colour matrix applied to bands 1-3 (alpha untouched):
+/// each output band is a `sum` pixel function over three scaled sources (Float32 transfer,
+/// rounded and clamped to Byte). Returns the sheet path itself when there is no matrix.
+pub fn write_vrt(gdal: &Gdal, sheet: &ClippedSheet, m: Option<&Matrix>, dir: &Path) -> Result<PathBuf> {
+    let Some(m) = m else { return Ok(PathBuf::from(&sheet.path)) };
     std::fs::create_dir_all(dir)?;
     let vrt = dir.join(format!("{}.vrt", sheet.scan_id));
     let args: Vec<std::ffi::OsString> = vec!["-q".into(), "-of".into(), "VRT".into(), sheet.path.clone().into(), vrt.as_os_str().to_owned()];
     gdal.run("gdal_translate", &args).with_context(|| format!("VRT for sheet {}", sheet.scan_id))?;
     let xml = std::fs::read_to_string(&vrt)?;
     let mut parts: Vec<String> = xml.split("<VRTRasterBand").map(str::to_string).collect();
-    for (b, curve) in curves.iter().enumerate() {
-        let Some(part) = parts.get_mut(b + 1) else { break };
-        if curve.is_empty() {
-            continue;
+    anyhow::ensure!(parts.len() >= 4, "VRT for sheet {} has fewer than 3 bands", sheet.scan_id);
+    let inner = |part: &str| -> Option<String> {
+        let a = part.find("<SimpleSource>")? + "<SimpleSource>".len();
+        let b = part.find("</SimpleSource>")?;
+        Some(part[a..b].to_string())
+    };
+    let srcs: Vec<String> = (1..=3).map(|b| inner(&parts[b])).collect::<Option<_>>().with_context(|| format!("unexpected VRT layout for sheet {}", sheet.scan_id))?;
+    for c in 0..3 {
+        let part = &parts[c + 1];
+        let (a, b) = (part.find("<SimpleSource>").unwrap(), part.find("</SimpleSource>").unwrap() + "</SimpleSource>".len());
+        let mut body = String::from("<PixelFunctionType>sum</PixelFunctionType>\n    <SourceTransferType>Float32</SourceTransferType>\n");
+        for (k, src) in srcs.iter().enumerate() {
+            let off = if k == 0 { m[c][3] } else { 0.0 };
+            body.push_str(&format!("    <ComplexSource>{src}  <ScaleOffset>{off:.6}</ScaleOffset>\n      <ScaleRatio>{:.6}</ScaleRatio>\n    </ComplexSource>\n", m[c][k]));
         }
-        anyhow::ensure!(part.contains("<SimpleSource>"), "unexpected VRT layout for sheet {}", sheet.scan_id);
-        *part = part.replacen("<SimpleSource>", "<ComplexSource>", 1).replacen("</SimpleSource>", &format!("  <LUT>{}</LUT>\n    </ComplexSource>", lut(curve)), 1);
+        let head_end = part.find('>').unwrap();
+        let new = format!("{} subClass=\"VRTDerivedRasterBand\"{}{}{}", &part[..head_end], &part[head_end..a], body, &part[b..]);
+        parts[c + 1] = new;
     }
     std::fs::write(&vrt, parts.join("<VRTRasterBand"))?;
     Ok(vrt)
@@ -288,27 +367,27 @@ mod tests {
     }
 
     #[test]
-    fn curve_maps_anchors_to_target() {
+    fn matrix_maps_anchors_to_target() {
         let a = measure(&synth([235, 225, 200], [40, 35, 30], [190, 220, 170])).unwrap();
         let b = measure(&synth([250, 248, 240], [20, 20, 20], [200, 230, 190])).unwrap();
         let t = target(&[&a, &b], None, None).unwrap();
-        let c = curves(&a, &t);
-        let eval = |curve: &Vec<(u8, u8)>, x: f64| -> f64 {
-            for w in curve.windows(2) {
-                let ((x0, y0), (x1, y1)) = ((w[0].0 as f64, w[0].1 as f64), (w[1].0 as f64, w[1].1 as f64));
-                if x >= x0 && x <= x1 {
-                    return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
-                }
-            }
-            x
-        };
-        for ch in 0..3 {
-            assert!((eval(&c[ch], a.paper[ch]) - t.paper[ch]).abs() <= 1.0, "paper ch{ch}");
-            assert!((eval(&c[ch], a.ink[ch]) - t.ink[ch]).abs() <= 1.0, "ink ch{ch}");
-            assert!(c[ch].windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1), "monotonic ch{ch}");
-        }
+        let m = matrix(&a, &t, 1.0).unwrap();
+        assert!(dist2(&apply(&m, &a.paper), &t.paper) < 4.0, "paper");
+        assert!(dist2(&apply(&m, &a.tint.unwrap()), &t.tint.unwrap()) < 16.0, "tint");
+        assert!(dist2(&apply(&m, &a.ink), &t.ink) < 36.0, "ink");
         // identical sheets: no change
-        assert!(curves(&a, &a).iter().all(|c| c.is_empty()));
+        assert!(matrix(&a, &a, 1.0).is_none());
+    }
+
+    #[test]
+    fn matrix_fixes_yellow_cast() {
+        // Campbell Junction 1950 file copy -> Putnam layer target (measured 2026-11-28).
+        let src = Anchors { paper: [250.0, 249.0, 215.0], ink: [56.0, 46.0, 15.0], tint: Some([244.0, 244.0, 143.0]), water: Some([156.0, 211.0, 195.0]), samples: 1 };
+        let dst = Anchors { paper: [250.0, 251.0, 244.0], ink: [65.0, 54.0, 34.0], tint: Some([224.0, 249.0, 177.0]), water: Some([189.0, 245.0, 243.0]), samples: 1 };
+        let m = matrix(&src, &dst, 1.0).unwrap();
+        for (s, d) in [(src.paper, dst.paper), (src.tint.unwrap(), dst.tint.unwrap()), (src.ink, dst.ink), (src.water.unwrap(), dst.water.unwrap())] {
+            assert!(dist2(&apply(&m, &s), &d) < 25.0, "{s:?} -> {:?} vs {d:?}", apply(&m, &s));
+        }
     }
 
     #[test]

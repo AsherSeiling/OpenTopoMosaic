@@ -195,11 +195,13 @@ fn prune_then_reuse_or_restore() {
     let r2 = run_mosaic(&gdal, &cfg, &layout, &plan, true).unwrap();
     assert_eq!((r2.reused, r2.layers[0].status.as_str()), (1, "reused"));
     assert!(r2.needs_restore.is_empty());
+    assert!(histopo_mosaic::pruned_needed(&cfg, &layout, &plan).is_empty(), "fresh layer needs nothing");
 
     // Layer changes (sheet 2 quarantined): rebuild needed, sheet 1 is pruned -> restore, COG kept.
     let mut q = Quarantine::default();
     q.add(2, "qa", "seam", "bad");
     q.save(&layout).unwrap();
+    assert_eq!(histopo_mosaic::pruned_needed(&cfg, &layout, &plan), vec![1], "stale layer: restore up front");
     let r3 = run_mosaic(&gdal, &cfg, &layout, &plan, true).unwrap();
     assert_eq!(r3.layers[0].status, "needs_restore");
     assert_eq!(r3.needs_restore, vec![1]);

@@ -77,3 +77,13 @@ pub fn run_publish(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> R
 - `#[ignore]` test: if `/Applications/QGIS-final-4_2_3.app` exists, load the project with its
   bundled python (`Contents/MacOS/bin/python3` or similar; find it) using
   `QgsApplication([], False)` + `QgsProject.instance().read(path)` and assert all layers valid.
+
+## Added: shapefiles (`shapes.rs`)
+`write_shapes` (run by the CLI after every mosaic) writes `<aoi>/shapefiles/{frames,quads_all,
+seams}.shp.zip` in EPSG:4269 (GeoJSON -> ogr2ogr ESRI Shapefile .shp.zip).
+- frames (sheets used): scan_id, name, state, year, imprint, scale, grid, print_rel,
+  publisher, datum_cat, datum_file, proj, epoch, band, zoom, res_m, native_m, qa, qa_off_px,
+  woodland, wb_adj (colour matrix applied), paper_r/g/b, editions, yr_first, yr_last,
+  area_km2, url, built.
+- quads_all: every catalog edition in the AOI with a `used` flag.
+- seams: sheet pair, orientation, length, residue before/after/max, gap rows, colour step.

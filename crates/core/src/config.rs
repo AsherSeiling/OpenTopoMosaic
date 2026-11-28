@@ -156,10 +156,17 @@ pub struct MosaicConfig {
     /// Colour matching between scans (paper, ink and woodland tint matched per layer).
     #[serde(default)]
     pub color: ColorConfig,
+    /// Half-width (px) of the core repaired around each printed neatline at sheet seams;
+    /// 0 = measure seams only.
+    #[serde(default = "default_seam_fix_px")]
+    pub seam_fix_px: i64,
+}
+fn default_seam_fix_px() -> i64 {
+    2
 }
 impl Default for MosaicConfig {
     fn default() -> Self {
-        Self { jpeg_quality: 85, prune_clipped: false, color: ColorConfig::default() }
+        Self { jpeg_quality: 85, prune_clipped: false, color: ColorConfig::default(), seam_fix_px: default_seam_fix_px() }
     }
 }
 
@@ -171,10 +178,13 @@ pub struct ColorConfig {
     pub paper: Option<[u8; 3]>,
     /// Fixed ink (black) target; default = median of the layer's sheets.
     pub ink: Option<[u8; 3]>,
+    /// How far the woodland tint is moved towards the layer target (0 = white balance and
+    /// ink only, 1 = full match). Paper (white balance) is always matched fully.
+    pub tint_strength: f64,
 }
 impl Default for ColorConfig {
     fn default() -> Self {
-        Self { enabled: true, paper: None, ink: None }
+        Self { enabled: true, paper: None, ink: None, tint_strength: 1.0 }
     }
 }
 

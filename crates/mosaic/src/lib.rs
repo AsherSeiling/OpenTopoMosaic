@@ -5,15 +5,17 @@ use anyhow::{bail, Context, Result};
 use histopo_core::geom::zoom_res;
 use histopo_core::hash::hash_json;
 use histopo_core::report::{read_json, write_json};
-use histopo_core::{ClippedSheet, Config, Gdal, Layout, Plan, Quarantine};
+use histopo_core::{ClippedSheet, Config, Gdal, Layout, Plan, Quarantine, Sheet};
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub mod color;
+pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
-pub const MOSAIC_VERSION: u32 = 2;
+pub const MOSAIC_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMosaic {
@@ -69,7 +71,7 @@ fn remove_stale(cog: &Path) {
 fn layer_hash(cfg: &Config, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
     let items: Vec<(u64, &str, u8)> = sheets.iter().map(|s| (s.scan_id, s.hash.as_str(), s.zoom)).collect();
     let col = cfg.mosaic.color.enabled.then_some((color::COLOR_VERSION, &cfg.mosaic.color));
-    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, col))
+    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, col, cfg.mosaic.seam_fix_px))
 }
 
 fn common_zoom(sheets: &[ClippedSheet]) -> Result<u8> {
@@ -80,8 +82,56 @@ fn common_zoom(sheets: &[ClippedSheet]) -> Result<u8> {
     Ok(first.zoom)
 }
 
-/// Build one layer from an explicit ordered list of clipped sheets (bottom -> top).
+/// Build one layer from an explicit ordered list of clipped sheets (bottom -> top), without
+/// seam processing (no sheet metadata).
 pub fn build_layer(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> Result<(PathBuf, PathBuf)> {
+    build_layer_with(gdal, cfg, layout, epoch, band, sheets, &BTreeMap::new())
+}
+
+/// Per-layer seam report path.
+pub fn seam_report_path(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
+    layout.report(&format!("seams_{epoch}_{band}"))
+}
+
+fn seam_dir(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
+    layout.vrt_dir().join(format!("seams_{epoch}_{band}"))
+}
+
+/// Measure and repair the seams of a built layer VRT; returns the patch rasters.
+#[allow(clippy::too_many_arguments)]
+fn process_seams(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &str, vrt: &Path, sheets: &[ClippedSheet], meta: &BTreeMap<u64, Sheet>) -> Result<Vec<PathBuf>> {
+    use rayon::prelude::*;
+    let t0 = Instant::now();
+    let dir = seam_dir(layout, epoch, band);
+    let _ = std::fs::remove_dir_all(&dir);
+    let ids: Vec<u64> = sheets.iter().map(|s| s.scan_id).collect();
+    let located = seams::locate(gdal, meta, &ids)?;
+    let info = gdal.info_json(vrt)?;
+    let size = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
+    let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
+    anyhow::ensure!(g.len() == 6, "no geotransform for {}", vrt.display());
+    let gt = [g[0], g[1], g[2], g[3], g[4], g[5]];
+    let results: Vec<seams::Seam> = located
+        .par_iter()
+        .filter_map(|s| match seams::process(gdal, vrt, size, gt, *s, cfg.mosaic.seam_fix_px, &dir) {
+            Ok(r) => {
+                tracing::debug!(a = r.a, b = r.b, orient = %r.orient, residue_before = r.residue_before, residue_after = r.residue_after, gap_rows = r.gap_rows, color_step = r.color_step, line_offset_px = r.line_offset_px, "seam");
+                Some(r)
+            }
+            Err(e) => {
+                tracing::warn!(a = s.0, b = s.1, "seam not processed: {e:#}");
+                None
+            }
+        })
+        .collect();
+    tracing::info!(epoch, band, seams = results.len(), seconds = t0.elapsed().as_secs_f64(), "seams measured and repaired");
+    write_json(&seam_report_path(layout, epoch, band), &results)?;
+    Ok(results.iter().filter_map(|r| r.patch.as_ref().map(PathBuf::from)).collect())
+}
+
+/// As `build_layer`; `meta` (plan sheets) enables seam measurement and repair.
+#[allow(clippy::too_many_arguments)]
+pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: &[ClippedSheet], meta: &BTreeMap<u64, Sheet>) -> Result<(PathBuf, PathBuf)> {
     let zoom = common_zoom(sheets)?;
     let res = zoom_res(zoom);
     let vrt_dir = layout.vrt_dir();
@@ -115,8 +165,21 @@ pub fn build_layer(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band
         .with_context(|| format!("gdalbuildvrt for {epoch}/{band}"))?;
         Ok(())
     };
-    let inputs = color_inputs(gdal, cfg, layout, epoch, band, sheets)?;
+    let tc = Instant::now();
+    let mut inputs = color_inputs(gdal, cfg, layout, epoch, band, sheets)?;
+    let color_s = tc.elapsed().as_secs_f64();
     buildvrt(&inputs.rendered)?;
+    let ts = Instant::now();
+    if !meta.is_empty() {
+        let patches = process_seams(gdal, cfg, layout, epoch, band, &vrt, sheets, meta)?;
+        if !patches.is_empty() {
+            inputs.rendered.extend(patches.iter().cloned());
+            inputs.light.extend(patches);
+            buildvrt(&inputs.rendered)?;
+        }
+    }
+    let seams_s = ts.elapsed().as_secs_f64();
+    let tcog = Instant::now();
 
     let cog = layout.cog_path(epoch, band);
     if let Some(d) = cog.parent() {
@@ -157,6 +220,8 @@ pub fn build_layer(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band
         return Err(e).with_context(|| format!("gdal_translate COG for {epoch}/{band}"));
     }
     std::fs::rename(&tmp, &cog)?;
+    let cog_s = tcog.elapsed().as_secs_f64();
+    write_json(&layout.report(&format!("timing_{epoch}_{band}")), &serde_json::json!({"color_s": color_s, "seams_s": seams_s, "cog_s": cog_s, "sheets": sheets.len()}))?;
     write_json(&cog_sidecar_path(&cog), &CogSidecar { hash: layer_hash(cfg, epoch, band, sheets) })?;
     // The kept layer VRT points at the light LUT VRTs; the rendered temp tifs go.
     if inputs.rendered != inputs.light {
@@ -215,15 +280,15 @@ fn color_inputs(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &
     let mut out = Vec::with_capacity(sheets.len());
     let mut recs = Vec::with_capacity(sheets.len());
     for (s, (anchors, note)) in sheets.iter().zip(measured) {
-        let curves = match (&anchors, &target) {
-            (Some(a), Some(t)) => color::curves(a, t),
-            _ => Default::default(),
+        let matrix = match (&anchors, &target) {
+            (Some(a), Some(t)) => color::matrix(a, t, cfg.mosaic.color.tint_strength),
+            _ => None,
         };
         if !note.is_empty() {
             tracing::warn!(sheet = s.scan_id, "colour matching: {note}");
         }
-        out.push(color::write_vrt(gdal, s, &curves, &dir)?);
-        recs.push(color::SheetColor { scan_id: s.scan_id, anchors, curves, note });
+        out.push(color::write_vrt(gdal, s, matrix.as_ref(), &dir)?);
+        recs.push(color::SheetColor { scan_id: s.scan_id, anchors, matrix, note });
     }
     write_json(&report, &color::LayerColor { epoch: epoch.into(), band: band.into(), target, sheets: recs })?;
     let rendered: Vec<PathBuf> = out
@@ -305,7 +370,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
             rec.status = "needs_restore".into();
         } else {
             tracing::info!(epoch = %pl.epoch, band = %pl.band, sheets = sources.len(), "building mosaic");
-            build_layer(gdal, cfg, layout, &pl.epoch, &pl.band, &sources)?;
+            build_layer_with(gdal, cfg, layout, &pl.epoch, &pl.band, &sources, &plan.sheets)?;
             rec.status = "built".into();
             built += 1;
         }
@@ -319,6 +384,33 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
     needs_restore.dedup();
     remove_unplanned_cogs(layout, plan);
     Ok(MosaicReport { layers, built, reused, seconds: t0.elapsed().as_secs_f64(), needs_restore })
+}
+
+/// Pruned sheets that the next mosaic run will need: layers whose COG is missing or stale
+/// (a sheet without a sidecar, or a changed layer hash). Call before fetch so they are
+/// re-fetched in the same pass instead of a separate restore pass.
+pub fn pruned_needed(cfg: &Config, layout: &Layout, plan: &Plan) -> Vec<u64> {
+    let quarantine = Quarantine::load(layout);
+    let mut out = Vec::new();
+    for pl in plan.layers.iter().filter(|l| l.publish) {
+        let mut sources = Vec::new();
+        let mut complete = true;
+        for &id in pl.sheets.iter().filter(|id| !quarantine.contains(**id)) {
+            match read_json::<ClippedSheet>(&layout.clipped_meta(&pl.band, id)) {
+                Ok(s) => sources.push(s),
+                Err(_) => complete = false,
+            }
+        }
+        let cog = layout.cog_path(&pl.epoch, &pl.band);
+        let stored: Option<CogSidecar> = read_json(&cog_sidecar_path(&cog)).ok();
+        let fresh = complete && cog.exists() && stored.is_some_and(|s| s.hash == layer_hash(cfg, &pl.epoch, &pl.band, &sources));
+        if !fresh {
+            out.extend(sources.iter().filter(|s| s.pruned && !Path::new(&s.path).exists()).map(|s| s.scan_id));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Delete the clipped GeoTIFFs of every sheet used by a built/reused layer, mark their sidecars
@@ -349,6 +441,7 @@ pub fn prune_clipped(layout: &Layout, report: &MosaicReport) -> Result<PruneRepo
         let _ = std::fs::remove_file(layout.vrt_path(&l.epoch, &l.band));
         let _ = std::fs::remove_file(layout.vrt_dir().join(format!("{}_{}.txt", l.epoch, l.band)));
         let _ = std::fs::remove_dir_all(color_dir(layout, &l.epoch, &l.band));
+        let _ = std::fs::remove_dir_all(seam_dir(layout, &l.epoch, &l.band));
     }
     Ok(out)
 }

@@ -71,11 +71,29 @@ Test: prune_then_reuse_or_restore.
   mean-shift refined (r=20); rejected if luminance < 140. Ink = mean of darkest 1%. Tint =
   largest woodland peak (g-b > 40, g >= r-15, away from paper), refined (r=16).
 - `color::target`: channel-wise median of all sheets' anchors (fixed overrides win).
-- `color::curves`: per channel piecewise linear (0,0)-(ink)-(tint)-(paper)-(255, ..);
-  shifts capped at 70; tint point only if strictly between ink and paper; monotonic.
-- Applied as a per-sheet VRT (`vrt/color_<epoch>_<band>/<id>.vrt`, `<ComplexSource><LUT>`
-  on bands 1-3, alpha untouched). For the COG the VRTs are rendered to ZSTD tifs in parallel
-  (deleted after); the kept layer VRT references the LUT VRTs.
+- Water = modal (5-bit bins) colour of pixels with b-r > 20, g-r > 20, lum > 110, if >= 0.1%.
+- `color::matrix` (COLOR_VERSION 7): per-sheet affine 3x3 + offset, weighted ridge least
+  squares (prior identity, ridge 0.003 on 0..1 colour) mapping anchors to targets; weights
+  paper 8, tint 3 (target blended by `tint_strength`, default 1.0), water 2, ink 1; target
+  shifts capped at 70. Cross-channel terms fix hue casts (yellowed 1950 "file copy" scans:
+  woodland and paper equal in red, differ only in blue), which per-channel curves cannot.
+  None when near identity.
+- Applied as a per-sheet VRT (`vrt/color_<epoch>_<band>/<id>.vrt`): bands 1-3 become
+  `VRTDerivedRasterBand`s, PixelFunctionType `sum` over three `ComplexSource`s with
+  ScaleRatio (and ScaleOffset on the first), SourceTransferType Float32, Byte output; alpha
+  untouched. For the COG the VRTs are rendered to ZSTD tifs in parallel (deleted after).
 - Layer hash includes `COLOR_VERSION` and the colour config; MOSAIC_VERSION = 2.
-- Report: `reports/color_<epoch>_<band>.json` (anchors, curves, target per sheet); the PDF
+- Report: `reports/color_<epoch>_<band>.json` (anchors, matrix, target per sheet); the PDF
   report shows sheets adjusted and the targets.
+
+## Added: seams (`seams.rs`, MOSAIC_VERSION 6)
+- `seams::find`: shared neatline edges of adjacent frames (EPSG:3857, vertical/horizontal).
+- Per seam, read a +-24 px strip of the layer VRT; per 256-px segment find the dark line
+  (darkest column within +-4 px, core = dark columns, max +-4); interpolate the core from
+  2 px beyond each side (`mosaic.seam_fix_px`); write a GTiff patch with alpha and put it on
+  top in the gdalbuildvrt list.
+- Measured per seam: residue before/after (mean, worst segment), gap rows, colour step, line
+  offset -> `reports/seams_<epoch>_<band>.json` and the seams shapefile.
+- Timing per layer: `reports/timing_<epoch>_<band>.json` {color_s, seams_s, cog_s}.
+- `pruned_needed()` runs before fetch, so pruned sheets of stale layers are fetched in the
+  same pass (no separate restore pass).

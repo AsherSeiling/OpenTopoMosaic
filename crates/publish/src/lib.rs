@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
+pub mod shapes;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishedLayer {
     pub epoch: String,

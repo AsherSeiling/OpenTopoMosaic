@@ -716,3 +716,83 @@ pub fn run_clip_streaming(
     report.seconds = start.elapsed().as_secs_f64();
     Ok(report)
 }
+
+/// Share of woodland-tint pixels in a scan, measured on the whole sheet at low resolution.
+/// Woodland = clearly greener-than-blue relative to the sheet's own paper colour, so a
+/// yellowed paper cast does not count. Used to pick between scans of the same edition.
+pub fn woodland_share(gdal: &Gdal, url: &str, tmp_dir: &Path) -> Result<f64> {
+    let path = if url.starts_with("http://") || url.starts_with("https://") { format!("/vsicurl/{url}") } else { url.to_string() };
+    let cfgs = ["--config", "GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR", "--config", "GDAL_HTTP_USERAGENT", "histopo/0.1"];
+    let mut a: Vec<&str> = cfgs.to_vec();
+    a.extend(["-json", &path]);
+    let info: serde_json::Value = serde_json::from_str(&gdal.run("gdalinfo", &a)?)?;
+    let (w, h) = (info["size"][0].as_u64().unwrap_or(0), info["size"][1].as_u64().unwrap_or(0));
+    anyhow::ensure!(w > 0 && h > 0, "no size for {url}");
+    let palette = info["bands"][0]["colorInterpretation"].as_str() == Some("Palette");
+    let nb = info["bands"].as_array().map(|b| b.len()).unwrap_or(0);
+    anyhow::ensure!(palette || nb >= 3, "unexpected band layout for {url}");
+    // Whole sheet at ~800 px wide: served from the source's internal overviews when present
+    // (HTMC GeoTIFFs are tiled with overviews), so only a few hundred KB are read.
+    let ow = 800u64.min(w);
+    let oh = (h * ow / w).max(1);
+    std::fs::create_dir_all(tmp_dir)?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let out = tmp_dir.join(format!("wood_{}_{}.bin", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let (ows, ohs) = (ow.to_string(), oh.to_string());
+    // EMPTY_DIR would also hide the local output dir from the ENVI writer (exit 1).
+    let mut args: Vec<&str> = vec!["--config", "CPL_VSIL_CURL_ALLOWED_EXTENSIONS", ".tif", "--config", "GDAL_HTTP_USERAGENT", "histopo/0.1"];
+    // (no -r: default nearest; an explicit "-r nearest" makes this GDAL build exit 1 on /vsicurl/)
+    args.extend(["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-ot", "Byte", "-outsize", &ows, &ohs]);
+    if palette {
+        args.extend(["-expand", "rgb"]);
+    } else {
+        args.extend(["-b", "1", "-b", "2", "-b", "3"]);
+    }
+    let outs = out.display().to_string();
+    args.extend([path.as_str(), outs.as_str()]);
+    gdal.run("gdal_translate", &args)?;
+    let raw = std::fs::read(&out);
+    for ext in ["hdr", "bin.aux.xml"] {
+        let _ = std::fs::remove_file(out.with_extension(ext));
+    }
+    let _ = std::fs::remove_file(&out);
+    let raw = raw?;
+    let n = (ow * oh) as usize;
+    anyhow::ensure!(raw.len() >= 3 * n, "short woodland sample");
+    let px: Vec<[f64; 3]> = (0..n).map(|i| [raw[i] as f64, raw[n + i] as f64, raw[2 * n + i] as f64]).collect();
+    Ok(woodland_share_of(&px))
+}
+
+/// See `woodland_share`. Paper = most common bright colour (16-level bins).
+pub fn woodland_share_of(px: &[[f64; 3]]) -> f64 {
+    if px.is_empty() {
+        return 0.0;
+    }
+    let lum = |c: &[f64; 3]| 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    let mut hist = vec![0usize; 4096];
+    for p in px.iter().filter(|p| lum(p) > 150.0) {
+        hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
+    }
+    let Some((bin, _)) = hist.iter().enumerate().max_by_key(|(_, c)| **c) else { return 0.0 };
+    let paper = [((bin >> 8) * 16 + 8) as f64, (((bin >> 4) & 15) * 16 + 8) as f64, ((bin & 15) * 16 + 8) as f64];
+    let pgb = paper[1] - paper[2];
+    let wood = px.iter().filter(|p| p[1] - p[2] > pgb + 25.0 && p[1] >= p[0] - 15.0 && lum(p) < lum(&paper) - 6.0 && lum(p) > 110.0).count();
+    wood as f64 / px.len() as f64
+}
+
+#[cfg(test)]
+mod woodland_tests {
+    use super::woodland_share_of;
+    #[test]
+    fn woodland_vs_yellowed_paper() {
+        let mut white = vec![[248.0, 246.0, 236.0]; 900];
+        white.extend(vec![[120.0, 80.0, 50.0]; 100]); // brown contours
+        let mut yellowed = vec![[240.0, 235.0, 180.0]; 1000];
+        yellowed.extend(vec![[100.0, 90.0, 60.0]; 50]);
+        let mut green = vec![[248.0, 246.0, 236.0]; 600];
+        green.extend(vec![[210.0, 240.0, 170.0]; 400]);
+        assert!(woodland_share_of(&white) < 0.01);
+        assert!(woodland_share_of(&yellowed) < 0.01);
+        assert!(woodland_share_of(&green) > 0.3);
+    }
+}

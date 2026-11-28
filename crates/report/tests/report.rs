@@ -71,7 +71,12 @@ fn writes_pdf_and_history_copy() {
     assert!(bytes.len() > 2000);
     let pages = bytes.windows(10).filter(|w| w == b"/Type /Pag" || w == b"/Type/Page").count();
     assert!(pages >= 4, "expected >= 4 pages, found markers {pages}");
-    assert_eq!(std::fs::read_dir(layout.report_history_dir()).unwrap().count(), 1);
+    // pdf + md + json, each with a history copy
+    assert_eq!(std::fs::read_dir(layout.report_history_dir()).unwrap().count(), 3);
+    let md = std::fs::read_to_string(path.with_extension("md")).unwrap();
+    assert!(md.contains("## Processing time") && md.contains("## Edition years"));
+    let js: serde_json::Value = serde_json::from_slice(&std::fs::read(path.with_extension("json")).unwrap()).unwrap();
+    assert_eq!(js["years"]["quads"], 3);
     // no plan (e.g. plan stage failed): still a one-page report
     let path2 = write_pdf(&Input { cfg: &cfg, layout: &layout, plan: None, run: &run, available: &[] }).unwrap();
     assert!(std::fs::read(path2).unwrap().starts_with(b"%PDF"));

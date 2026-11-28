@@ -31,11 +31,19 @@ fixed up front (local probes/sidecars, else /vsicurl/ header probes). With
 pass (re-fetch those sheets -> clip -> qa -> mosaic). QA carries pruned sheets' results forward.
 
 Colour matching (`[mosaic.color]`, on by default): each clipped sheet is sampled (nearest,
-1536 px) and paper (brightest large colour cluster), ink (darkest 1%) and woodland tint
-(green..yellow-green cluster) measured; per layer the targets are the channel-wise medians
-(or fixed `paper`/`ink`). Per-sheet curves are VRT `<LUT>`s, rendered to temp tifs in
-parallel for the COG (LUT reads are ~3x slower on the debug GDAL). Report:
-`reports/color_<epoch>_<band>.json`; bump `COLOR_VERSION` when the recipe changes.
+1536 px) and paper (brightest large colour cluster), ink (darkest 1%), woodland tint
+(green..yellow-green cluster) and water (modal cyan) measured; per layer the targets are the
+channel-wise medians (or fixed `paper`/`ink`). Each sheet gets an affine 3x3+offset colour
+matrix (weighted ridge fit, paper first) applied as VRT derived bands (`sum` pixel function),
+rendered to temp tifs in parallel for the COG. Report: `reports/color_<epoch>_<band>.json`;
+bump `COLOR_VERSION` when the recipe changes.
+
+Seams: shared neatline edges are measured and the residual neatline line is interpolated away
+(patches on top in the VRT); `reports/seams_<epoch>_<band>.json`. Duplicate scans of one
+edition: the one with the woodland green plate wins (probe cached in
+`catalog/woodland.json`). Every run writes a debug log `<aoi>/reports/logs/<stamp>_<cmd>.log`
+(every GDAL call with timing), zipped shapefiles `<aoi>/shapefiles/{frames,quads_all,seams}
+.shp.zip`, and the report as PDF + MD + JSON (history in `reports/history/`).
 
 ## Commands
 ```bash
@@ -82,5 +90,6 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
 - Commit after each crate passes `cargo test -p` + clippy `-D warnings`.
 
 ## Machine notes
-GDAL is MacPorts (`/opt/local`), PROJ grids from Homebrew (`/opt/homebrew/share/proj`);
-`Gdal::detect` combines them. QGIS 4.2 is at /Applications/QGIS-final-4_2_3.app.
+`Gdal::detect` prefers a release-build GDAL (Homebrew `/opt/homebrew/bin`, 3.12) over the
+MacPorts debug build (`/opt/local`, ~5-13x slower on LUT/COG); override with
+`HISTOPO_GDAL_BIN`. PROJ grids from Homebrew (`/opt/homebrew/share/proj`). QGIS 4.2 is at /Applications/QGIS-final-4_2_3.app.

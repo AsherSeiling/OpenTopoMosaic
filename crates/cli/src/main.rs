@@ -127,6 +127,8 @@ struct StageRun {
     /// Soft failures (quarantined sheets, failed downloads, QA failures).
     issues: usize,
     note: String,
+    /// GDAL tool -> (calls, seconds summed over parallel calls) during this stage.
+    gdal: std::collections::BTreeMap<String, (u64, f64)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,19 +140,45 @@ struct RunReport {
     stages: Vec<StageRun>,
     exit_code: u8,
     error: Option<String>,
+    /// Detailed log of this run.
+    log: Option<String>,
+}
+
+static LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// This run's detailed log file (debug level, every GDAL command with timing).
+fn log_path() -> Option<&'static PathBuf> {
+    LOG_PATH.get()
 }
 
 fn main() -> ExitCode {
+    use tracing_subscriber::prelude::*;
     let cli = Cli::parse();
     let level = match cli.verbose {
         0 => "histopo=info,warn",
         1 => "info",
         _ => "debug",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()))
+    let console = tracing_subscriber::fmt::layer()
         .with_target(false)
-        .init();
+        .with_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()));
+    // Detailed per-run log under <aoi>/reports/logs/ (trial-run tuning).
+    let file = Config::load(&cli.config).ok().and_then(|cfg| {
+        let dir = Layout::new(cfg.work_dir(), &cfg.aoi.name).reports_dir().join("logs");
+        std::fs::create_dir_all(&dir).ok()?;
+        let cmd = std::env::args().nth(1).unwrap_or_default();
+        let p = dir.join(format!("{}_{}.log", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), cmd.trim_start_matches('-')));
+        let f = std::fs::File::create(&p).ok()?;
+        let _ = LOG_PATH.set(p);
+        Some(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_thread_names(true)
+                .with_writer(std::sync::Mutex::new(f))
+                .with_filter(tracing_subscriber::EnvFilter::new("warn,histopo=debug,histopo_core=debug,histopo_select=debug,histopo_fetch=debug,histopo_clip=debug,histopo_qa=debug,histopo_mosaic=debug,histopo_publish=debug,histopo_report=debug,histopo_catalog=debug")),
+        )
+    });
+    tracing_subscriber::registry().with(console).with(file).init();
     match real_main(cli) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
@@ -216,22 +244,39 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
         let mut i = 0;
         while i < queue.len() {
             let stage = queue[i];
+            // Pruned sheets a stale layer will need: drop their sidecars now so this pass
+            // fetches them (instead of a second restore pass after mosaic).
+            if stage == Stage::Fetch && queue.contains(&Stage::Mosaic) && !restored {
+                if let Ok(plan) = ctx.plan() {
+                    let need = histopo_mosaic::pruned_needed(&ctx.cfg, &ctx.layout, &plan);
+                    if !need.is_empty() {
+                        tracing::info!(sheets = need.len(), "layer will rebuild: restoring pruned sheets in this pass");
+                        for id in &need {
+                            if let Some(band) = plan.sheet_band.get(id) {
+                                let _ = std::fs::remove_file(ctx.layout.clipped_meta(band, *id));
+                            }
+                        }
+                        resume = true;
+                    }
+                }
+            }
             // fetch + clip together: each sheet is clipped as soon as its download lands.
             if stage == Stage::Fetch && queue.get(i + 1) == Some(&Stage::Clip) {
                 let ts = Instant::now();
+            let g0 = histopo_core::gdal::tool_stats();
                 tracing::info!("== stage fetch+clip (pipelined) ==");
                 match stage_fetch_clip(ctx, resume) {
                     Ok(((fi, fnote, fsecs), (ci, cnote))) => {
                         let secs = ts.elapsed().as_secs_f64();
                         println!("[{:>7}] ok   {:>7.1}s  {}", "fetch", fsecs, fnote);
                         println!("[{:>7}] ok   {:>7.1}s  {} (pipelined with fetch; fetch+clip wall)", "clip", secs, cnote);
-                        runs.push(StageRun { stage: Stage::Fetch, seconds: fsecs, ok: true, issues: fi, note: fnote });
-                        runs.push(StageRun { stage: Stage::Clip, seconds: secs, ok: true, issues: ci, note: format!("{cnote} (pipelined with fetch)") });
+                        runs.push(StageRun { stage: Stage::Fetch, seconds: fsecs, ok: true, issues: fi, note: fnote, gdal: Default::default() });
+                        runs.push(StageRun { stage: Stage::Clip, seconds: secs, ok: true, issues: ci, note: format!("{cnote} (pipelined with fetch)"), gdal: histopo_core::gdal::tool_stats_delta(&g0, &histopo_core::gdal::tool_stats()) });
                     }
                     Err(e) => {
                         let secs = ts.elapsed().as_secs_f64();
                         println!("[fetch+clip] FAIL {secs:>7.1}s  {e:#}");
-                        runs.push(StageRun { stage: Stage::Clip, seconds: secs, ok: false, issues: 0, note: format!("{e:#}") });
+                        runs.push(StageRun { stage: Stage::Clip, seconds: secs, ok: false, issues: 0, note: format!("{e:#}"), gdal: histopo_core::gdal::tool_stats_delta(&g0, &histopo_core::gdal::tool_stats()) });
                         error = Some(format!("stage fetch+clip: {e:#}"));
                         break;
                     }
@@ -240,6 +285,7 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                 continue;
             }
             let ts = Instant::now();
+            let g0 = histopo_core::gdal::tool_stats();
             tracing::info!("== stage {} ==", stage.name());
             match run_stage(ctx, stage, resume) {
                 Ok((issues, mut note)) => {
@@ -262,7 +308,20 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                                 note.push_str(&format!("; restoring {} pruned sheets", rep.needs_restore.len()));
                                 queue.splice(i + 1..i + 1, [Stage::Fetch, Stage::Clip, Stage::Qa, Stage::Mosaic]);
                             }
-                        } else if ctx.cfg.mosaic.prune_clipped {
+                        } else {
+                            // Frame / all-quads / seam shapefiles on every mosaic build.
+                            let plan = ctx.plan()?;
+                            let available = available_sheets(ctx, Some(&plan));
+                            let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
+                            match histopo_publish::shapes::write_shapes(ctx.gdal()?, &cfg, &layout, &plan, &available) {
+                                Ok(r) => {
+                                    note.push_str(&format!("; shapefiles: {} frames, {} quads, {} seams", r.frames_features, r.quads_all_features, r.seams_features));
+                                    write_report(&layout, "shapes", &r)?;
+                                }
+                                Err(e) => tracing::warn!("shapefiles not written: {e:#}"),
+                            }
+                        }
+                        if rep.needs_restore.is_empty() && ctx.cfg.mosaic.prune_clipped {
                             let mut pr = histopo_mosaic::prune_clipped(&ctx.layout, &rep)?;
                             let bands: Vec<String> = ctx.cfg.bands.iter().map(|b| b.name.clone()).collect();
                             let orphans = histopo_mosaic::remove_orphans(&ctx.layout, &ctx.plan()?, &bands)?;
@@ -281,7 +340,7 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                     }
                     let secs = ts.elapsed().as_secs_f64();
                     println!("[{:>7}] ok   {:>7.1}s  {}", stage.name(), secs, note);
-                    runs.push(StageRun { stage, seconds: secs, ok: true, issues, note });
+                    runs.push(StageRun { stage, seconds: secs, ok: true, issues, note, gdal: histopo_core::gdal::tool_stats_delta(&g0, &histopo_core::gdal::tool_stats()) });
                     if error.is_some() {
                         break;
                     }
@@ -289,7 +348,7 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                 Err(e) => {
                     let secs = ts.elapsed().as_secs_f64();
                     println!("[{:>7}] FAIL {:>7.1}s  {e:#}", stage.name(), secs);
-                    runs.push(StageRun { stage, seconds: secs, ok: false, issues: 0, note: format!("{e:#}") });
+                    runs.push(StageRun { stage, seconds: secs, ok: false, issues: 0, note: format!("{e:#}"), gdal: histopo_core::gdal::tool_stats_delta(&g0, &histopo_core::gdal::tool_stats()) });
                     error = Some(format!("stage {}: {e:#}", stage.name()));
                     break;
                 }
@@ -314,6 +373,7 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
         stages: runs,
         exit_code: code,
         error: error.clone(),
+        log: log_path().map(|p| p.display().to_string()),
     };
     write_report(&ctx.layout, "run", &report)?;
     let md = summary::render(&ctx.cfg, &ctx.layout, &report_json(&report), t0.elapsed().as_secs_f64());
@@ -330,22 +390,28 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
 }
 
 /// Statistics PDF for this invocation (years used vs. available, stage stats, map, sheet table).
-fn write_report_pdf(ctx: &Ctx, run: &serde_json::Value) -> Result<PathBuf> {
-    let plan = ctx.plan().ok();
-    let mut available = Vec::new();
-    if let Some(p) = plan.as_ref().filter(|p| !p.sheets.is_empty()) {
-        let mut b = histopo_core::Bounds { west: f64::MAX, south: f64::MAX, east: f64::MIN, north: f64::MIN };
-        for s in p.sheets.values() {
-            b.west = b.west.min(s.bounds.west);
-            b.south = b.south.min(s.bounds.south);
-            b.east = b.east.max(s.bounds.east);
-            b.north = b.north.max(s.bounds.north);
-        }
-        match histopo_catalog::Catalog::open(&ctx.layout.catalog_db()).and_then(|c| c.query_bbox(&b)) {
-            Ok(v) => available = v.into_iter().filter(|s| ctx.cfg.band_for_sheet(s.scale, &s.grid_size).is_some()).collect(),
-            Err(e) => tracing::warn!("catalog not readable for the report: {e:#}"),
+/// Catalog sheets in the configured bands within the plan's bbox (for statistics).
+fn available_sheets(ctx: &Ctx, plan: Option<&Plan>) -> Vec<histopo_core::Sheet> {
+    let Some(p) = plan.filter(|p| !p.sheets.is_empty()) else { return Vec::new() };
+    let mut b = histopo_core::Bounds { west: f64::MAX, south: f64::MAX, east: f64::MIN, north: f64::MIN };
+    for s in p.sheets.values() {
+        b.west = b.west.min(s.bounds.west);
+        b.south = b.south.min(s.bounds.south);
+        b.east = b.east.max(s.bounds.east);
+        b.north = b.north.max(s.bounds.north);
+    }
+    match histopo_catalog::Catalog::open(&ctx.layout.catalog_db()).and_then(|c| c.query_bbox(&b)) {
+        Ok(v) => v.into_iter().filter(|s| ctx.cfg.band_for_sheet(s.scale, &s.grid_size).is_some()).collect(),
+        Err(e) => {
+            tracing::warn!("catalog not readable: {e:#}");
+            Vec::new()
         }
     }
+}
+
+fn write_report_pdf(ctx: &Ctx, run: &serde_json::Value) -> Result<PathBuf> {
+    let plan = ctx.plan().ok();
+    let available = available_sheets(ctx, plan.as_ref());
     histopo_report::write_pdf(&histopo_report::Input { cfg: &ctx.cfg, layout: &ctx.layout, plan: plan.as_ref(), run, available: &available })
 }
 
@@ -410,7 +476,41 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     let cat = histopo_catalog::Catalog::open(&layout.catalog_db())?;
     let candidates = cat.query_bbox(&aoi.bbox)?;
     let ov = Overrides::load_or_init(&layout.overrides())?;
-    let (plan, cov) = histopo_select::build_plan(cfg, &aoi, &candidates, &ov)?;
+    // Scans of one edition: always prefer the one with the woodland tint. Shares are measured
+    // once per scan (windowed remote read) and cached for every AOI.
+    let cache_path = layout.catalog_dir().join("woodland.json");
+    let mut woodland: std::collections::HashMap<u64, f64> = read_json(&cache_path).unwrap_or_default();
+    let (mut plan, mut cov) = histopo_select::build_plan_with(cfg, &aoi, &candidates, &ov, &woodland)?;
+    let twins = histopo_select::edition_twins(&plan, &candidates);
+    let todo: Vec<histopo_core::Sheet> = {
+        let mut v: Vec<histopo_core::Sheet> = twins.values().flatten().filter(|s| !woodland.contains_key(&s.scan_id)).cloned().collect();
+        v.sort_by_key(|s| s.scan_id);
+        v.dedup_by_key(|s| s.scan_id);
+        v
+    };
+    if !todo.is_empty() {
+        use rayon::prelude::*;
+        let gdal = Gdal::detect()?;
+        let tmp = layout.reports_dir().join("tmp");
+        let measured: Vec<(u64, Result<f64>)> = todo.par_iter().map(|s| (s.scan_id, histopo_clip::woodland_share(&gdal, &s.geotiff_url, &tmp))).collect();
+        for (id, r) in measured {
+            match r {
+                Ok(v) => {
+                    tracing::debug!(scan_id = id, share = v, "woodland probe");
+                    woodland.insert(id, v);
+                }
+                Err(e) => tracing::warn!(scan_id = id, "woodland probe failed: {e:#}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        write_json(&cache_path, &woodland)?;
+        (plan, cov) = histopo_select::build_plan_with(cfg, &aoi, &candidates, &ov, &woodland)?;
+    }
+    for (sel, group) in &twins {
+        let pick = group.iter().find(|s| plan.sheets.contains_key(&s.scan_id)).map(|s| s.scan_id).unwrap_or(*sel);
+        let shares: Vec<String> = group.iter().map(|s| format!("{}={:.3}", s.scan_id, woodland.get(&s.scan_id).copied().unwrap_or(f64::NAN))).collect();
+        tracing::info!(map = %group[0].map_name, year = ?group[0].date_on_map, picked = pick, "edition twins: woodland shares {}", shares.join(" "));
+    }
     write_json(&layout.plan_json(), &plan)?;
     write_report(layout, "coverage", &cov)?;
     let published: Vec<String> = plan.layers.iter().filter(|l| l.publish).map(|l| format!("{}/{}", l.epoch, l.band)).collect();

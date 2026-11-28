@@ -6,7 +6,7 @@ use histopo_core::config::{EpochConfig, EpochRule};
 use histopo_core::{Config, DecadePolicy, Overrides, Plan, PlannedLayer, Sheet};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub mod aoi;
 
@@ -87,20 +87,26 @@ fn standard_first(a: &Sheet, b: &Sheet) -> Ordering {
     (a.print_release == "Standard").cmp(&(b.print_release == "Standard"))
 }
 
-/// Ordering where Greater means "preferred" under the `latest` rule.
-fn latest_cmp(a: &Sheet, b: &Sheet) -> Ordering {
+/// A scan counts as having the woodland tint at or above this share of sampled pixels.
+pub const WOODLAND_MIN_SHARE: f64 = 0.01;
+
+/// Ordering where Greater means "preferred" under the `latest` rule (scans of one edition:
+/// the one with the woodland tint wins, see `build_plan_with`).
+fn latest_cmp(a: &Sheet, b: &Sheet, wood: &dyn Fn(&Sheet) -> bool) -> Ordering {
     a.date_on_map
         .cmp(&b.date_on_map)
+        .then_with(|| wood(a).cmp(&wood(b)))
         .then_with(|| standard_first(a, b))
         .then_with(|| a.imprint_year.cmp(&b.imprint_year)) // None < Some => None last
         .then_with(|| a.scan_id.cmp(&b.scan_id))
 }
 
 /// Ordering where Greater means "preferred" under the `earliest` rule.
-fn earliest_cmp(a: &Sheet, b: &Sheet) -> Ordering {
+fn earliest_cmp(a: &Sheet, b: &Sheet, wood: &dyn Fn(&Sheet) -> bool) -> Ordering {
     let imp = |s: &Sheet| s.imprint_year.or(s.date_on_map);
     b.date_on_map
         .cmp(&a.date_on_map)
+        .then_with(|| wood(a).cmp(&wood(b)))
         .then_with(|| standard_first(a, b))
         .then_with(|| imp(b).cmp(&imp(a)))
         .then_with(|| b.scan_id.cmp(&a.scan_id))
@@ -115,12 +121,37 @@ fn ratio(n: usize, d: usize) -> f64 {
 }
 
 /// Build the plan. `candidates` = catalog rows intersecting the AOI bbox (any scale).
-pub fn build_plan(
+pub fn build_plan(cfg: &Config, aoi: &aoi::Aoi, candidates: &[Sheet], overrides: &Overrides) -> Result<(Plan, CoverageReport)> {
+    build_plan_with(cfg, aoi, candidates, overrides, &HashMap::new())
+}
+
+/// Scans of one edition (same map, same date_on_map) that tie with a selected sheet, keyed
+/// by the selected scan id (selected one included). Probe these for woodland tint.
+pub fn edition_twins(plan: &Plan, candidates: &[Sheet]) -> BTreeMap<u64, Vec<Sheet>> {
+    let mut out = BTreeMap::new();
+    for s in plan.sheets.values() {
+        let twins: Vec<Sheet> = candidates
+            .iter()
+            .filter(|c| c.map_name == s.map_name && c.state == s.state && c.date_on_map == s.date_on_map && c.scale == s.scale && c.grid_size == s.grid_size && !c.geotiff_url.is_empty())
+            .cloned()
+            .collect();
+        if twins.len() > 1 {
+            out.insert(s.scan_id, twins);
+        }
+    }
+    out
+}
+
+/// As `build_plan`; `woodland` = measured woodland-tint share per scan id. Between scans of
+/// the same edition year the one with the tint (>= WOODLAND_MIN_SHARE) is preferred.
+pub fn build_plan_with(
     cfg: &Config,
     aoi: &aoi::Aoi,
     candidates: &[Sheet],
     overrides: &Overrides,
+    woodland: &HashMap<u64, f64>,
 ) -> Result<(Plan, CoverageReport)> {
+    let wood = |s: &Sheet| woodland.get(&s.scan_id).is_some_and(|&v| v >= WOODLAND_MIN_SHARE);
     let pts = lattice(aoi);
     let mut excluded = Vec::new();
     let mut seen = HashSet::new();
@@ -183,9 +214,11 @@ pub fn build_plan(
             // covering it (forced first, then the epoch rule). Sheets are then ordered by that
             // same preference (bottom -> top), so wherever selected sheets overlap the winner is on top.
             let forced_set: HashSet<u64> = forced.iter().map(|c| c.sheet.scan_id).collect();
-            let rule_cmp: fn(&Sheet, &Sheet) -> Ordering = match epoch.rule {
-                EpochRule::Earliest => earliest_cmp,
-                _ => latest_cmp,
+            let rule_cmp = |a: &Sheet, b: &Sheet| -> Ordering {
+                match epoch.rule {
+                    EpochRule::Earliest => earliest_cmp(a, b, &wood),
+                    _ => latest_cmp(a, b, &wood),
+                }
             };
             let pref = |a: &Cand, b: &Cand| -> Ordering {
                 forced_set.contains(&a.sheet.scan_id).cmp(&forced_set.contains(&b.sheet.scan_id)).then_with(|| rule_cmp(a.sheet, b.sheet))
