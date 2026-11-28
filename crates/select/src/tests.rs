@@ -82,8 +82,9 @@ fn latest_earliest_and_order() {
     let (plan, rep) = build_plan(&cfg("strict"), &aoi(), &grid(), &Overrides::default()).unwrap();
     // latest: 3 (c0), 5 (c1), 6 (c2), 7 (c3); date asc, newest on top
     assert_eq!(ids(&plan, "latest", "24k"), vec![6, 3, 5, 7]);
-    // earliest: 1 (1946), 4 (1946), 6 (1955), 7 (1982); date desc, oldest on top
-    assert_eq!(ids(&plan, "earliest", "24k"), vec![7, 6, 1, 4]);
+    // earliest: 1 (1946), 4 (1946), 6 (1955), 7 (1982); preference order, oldest on top
+    // (1 and 4 tie on date; the lower scan_id is preferred).
+    assert_eq!(ids(&plan, "earliest", "24k"), vec![7, 6, 4, 1]);
     let l = plan.layer("latest", "24k").unwrap();
     assert!(l.publish && (l.coverage - 1.0).abs() < 1e-9 && (l.aoi_coverage - 1.0).abs() < 1e-9);
     assert!(rep.aoi_points > 1000);
@@ -207,4 +208,20 @@ fn fetch_putnam_aoi() {
     assert!(a.bbox.west < -85.0);
     assert!(layout.aoi_geojson().exists());
     aoi::load_or_fetch(&c, &layout).unwrap();
+}
+
+/// One band mixing grids: a big 1982 sheet over the whole AOI plus small 1890s sheets on
+/// half of it (like 30'x60' vs 30'x30' in 100k). Earliest must show the 1890s sheets on top and
+/// keep the 1982 sheet only for the rest; latest must use only the 1982 sheet.
+#[test]
+fn mixed_grids_choose_per_point() {
+    let mut big = sheet(10, 0, Some(1982));
+    big.bounds = Bounds { west: -85.0, south: 36.0, east: -84.9, north: 36.1 };
+    let mut a = sheet(11, 0, Some(1892));
+    a.bounds = Bounds { west: -85.0, south: 36.0, east: -84.95, north: 36.1 };
+    let (plan, _) = build_plan(&cfg("strict"), &aoi(), &[big, a], &Overrides::default()).unwrap();
+    assert_eq!(ids(&plan, "earliest", "24k"), vec![10, 11]);
+    assert_eq!(ids(&plan, "latest", "24k"), vec![10]);
+    let l = plan.layer("earliest", "24k").unwrap();
+    assert!((l.coverage - 1.0).abs() < 1e-9);
 }

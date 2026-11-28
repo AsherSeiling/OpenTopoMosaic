@@ -55,7 +55,7 @@ pub fn run_publish(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> R
   (red 1, green 2, blue 3, no contrast enhancement), resampler bilinear zoomed-in/out.
   Scale visibility: `hasScaleBasedVisibilityFlag="1" minScale="<visible_below>" maxScale="0"`
   when visible_below is Some (QGIS: visible while scale denominator < minScale); else flag "0".
-  So: 250k always; 100k minScale 300000; 62k 150000; 24k 75000.
+  Putnam config: 250k always; 100k minScale 200000; 62k 125000; 24k 50000 (~2x printed scale).
 - Each `<maplayer>` has `<id>` (stable, e.g. `histopo_latest_24k`), `<datasource>`,
   `<layername>`, `<srs>` (3857 spatialrefsys; footprints also 3857), `<provider>`.
 - `<layer-tree-layer id=... name=... providerKey=... source=... checked="Qt::Checked">`.

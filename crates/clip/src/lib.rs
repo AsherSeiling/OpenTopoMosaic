@@ -398,7 +398,7 @@ fn warp_sheet(
         os(&r),
         os("-tap"),
         os("-r"),
-        os(&ctx.cfg.clip.resampling),
+        os(&resampling_for(&ctx.cfg.clip.resampling, ctx.probes.get(&id).and_then(|p| p.native).unwrap_or(0.0), geom::zoom_res(zoom))),
         os("-dstalpha"),
         os("-multi"),
         os("-wo"),
@@ -445,6 +445,19 @@ fn warp_sheet(
     };
     write_json(&ctx.layout.clipped_meta(band, id), &sidecar).map_err(other)?;
     Ok(out_bytes)
+}
+
+/// Resolve `clip.resampling`. "auto": bilinear when the target pixel is close to native
+/// (sharp, no blocky upsampling), average when it is a real downsample (antialiased).
+pub fn resampling_for(configured: &str, native: f64, target: f64) -> String {
+    if configured != "auto" {
+        return configured.to_string();
+    }
+    if native > 0.0 && target / native > 1.2 {
+        "average".into()
+    } else {
+        "bilinear".into()
+    }
 }
 
 fn os(s: &str) -> std::ffi::OsString {

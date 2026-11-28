@@ -189,9 +189,9 @@ fn raster_maplayer_xml(id: &str, name: &str, provider: &str, source: &str, scale
         "<maplayer type=\"raster\" autoRefreshEnabled=\"0\" autoRefreshTime=\"0\" hasScaleBasedVisibilityFlag=\"{flag}\" minScale=\"{min}\" maxScale=\"0\" refreshOnNotifyEnabled=\"0\" refreshOnNotifyMessage=\"\">\
          <id>{id}</id><datasource>{ds}</datasource><layername>{name}</layername>{srs}<provider>{prov}</provider>\
          <noData><noDataList bandNo=\"1\" useSrcNoData=\"0\"/></noData>\
-         <pipe><provider><resampling enabled=\"false\" maxOversampling=\"2\" zoomedInResamplingMethod=\"nearestNeighbour\" zoomedOutResamplingMethod=\"nearestNeighbour\"/></provider>\
+         <pipe><provider><resampling enabled=\"true\" maxOversampling=\"2\" zoomedInResamplingMethod=\"cubic\" zoomedOutResamplingMethod=\"average\"/></provider>\
          {renderer}<brightnesscontrast brightness=\"0\" contrast=\"0\" gamma=\"1\"/><huesaturation colorizeOn=\"0\" colorizeRed=\"255\" colorizeGreen=\"128\" colorizeBlue=\"128\" colorizeStrength=\"100\" grayscaleMode=\"0\" invertColors=\"0\" saturation=\"0\"/>\
-         <rasterresampler zoomedInResampler=\"bilinear\" zoomedOutResampler=\"bilinear\" maxOversampling=\"2\"/></pipe>\
+         <rasterresampler zoomedInResampler=\"cubic\" zoomedOutResampler=\"bilinear\" maxOversampling=\"2\"/></pipe>\
          <blendMode>0</blendMode></maplayer>",
         id = esc(id),
         ds = esc(source),

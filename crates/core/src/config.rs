@@ -129,9 +129,9 @@ impl Default for ClipConfig {
         Self {
             jobs: 4,
             threads_per_job: 2,
-            resampling: "average".into(),
+            resampling: "auto".into(),
             densify: 100,
-            upsample_tolerance: 0.0,
+            upsample_tolerance: 0.10,
         }
     }
 }

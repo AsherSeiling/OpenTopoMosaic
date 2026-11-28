@@ -19,17 +19,17 @@ scales = [250000]
 [[bands]]
 name = "100k"
 scales = [100000, 125000]
-visible_below = 300000
+visible_below = 200000   # ~2x printed scale: labels ~half size, still legible
 
 [[bands]]
 name = "62k"
 scales = [48000, 62500]
-visible_below = 150000
+visible_below = 125000
 
 [[bands]]
 name = "24k"
 scales = [20000, 24000, 25000, 31680]
-visible_below = 75000
+visible_below = 50000
 
 [[epochs]]
 name = "latest"
@@ -63,9 +63,9 @@ timeout_secs = 600
 [clip]
 jobs = 4
 threads_per_job = 2
-resampling = "average"   # ~2x downsample: average = antialiased, 4x faster than cubic (benchmarked)
+resampling = "auto"   # bilinear near 1:1 (sharp, ~= cubic, 9x faster), average when downsampling >1.2x
 densify = 100
-upsample_tolerance = 0.0   # never upsample past native resolution
+upsample_tolerance = 0.10   # allow target pixel up to 10% finer than native: 24k -> z16 (2.39 m vs 2.52 native), 100k -> z14
 
 [mosaic]
 jpeg_quality = 85

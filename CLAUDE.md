@@ -53,7 +53,10 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
   Content-Length.
 - Epochs use `date_on_map`, never imprint year (imprint only breaks ties).
 - Resolution: band zoom level = finest Web-Mercator zoom not finer than the measured native
-  pixel size (`clip.upsample_tolerance`, default 0).
+  pixel size / (1 + `clip.upsample_tolerance`, default 0.10 -> 24k z16). Resampling "auto":
+  bilinear near 1:1, average when downsampling >1.2x.
+- Selection is per AOI lattice point (bands mix grids, e.g. 30'x30' and 30'x60' 100k); layer
+  sheet order = preference order, so the chosen edition is always on top.
 - Stages are idempotent: outputs carry an input hash; `--resume` skips matching outputs.
 - Tests never hit the network (network tests are `#[ignore]`). Tests needing GDAL may assume it.
 - Commit after each crate passes `cargo test -p` + clippy `-D warnings`.

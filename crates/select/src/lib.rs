@@ -106,13 +106,6 @@ fn earliest_cmp(a: &Sheet, b: &Sheet) -> Ordering {
         .then_with(|| b.scan_id.cmp(&a.scan_id))
 }
 
-fn pick_best<'a>(
-    items: impl Iterator<Item = &'a Cand<'a>>,
-    cmp: fn(&Sheet, &Sheet) -> Ordering,
-) -> Option<&'a Cand<'a>> {
-    items.max_by(|a, b| cmp(a.sheet, b.sheet))
-}
-
 fn ratio(n: usize, d: usize) -> f64 {
     if d == 0 {
         0.0
@@ -185,33 +178,42 @@ pub fn build_plan(
                 .filter(|c| forced_ids.contains(&c.sheet.scan_id))
                 .collect();
 
-            let cells: BTreeSet<&str> = band_c.iter().map(|c| c.cell.as_str()).collect();
-            let mut selected: Vec<&Cand> = Vec::new();
-            let mut missing = Vec::new();
-            for cell in cells {
-                let pick = pick_best(forced.iter().copied().filter(|c| c.cell == cell), latest_cmp)
-                    .or_else(|| {
-                        let in_cell = band_c.iter().copied().filter(|c| c.cell == cell);
-                        select_for_epoch(epoch, in_cell)
-                    });
-                match pick {
-                    Some(c) => selected.push(c),
-                    None => missing.push(cell.to_string()),
+            // Bands mix sheet grids (e.g. 30'x30' and 30'x60' in 100k), so the edition is chosen
+            // per AOI lattice point, not per footprint: each point gets the preferred sheet
+            // covering it (forced first, then the epoch rule). Sheets are then ordered by that
+            // same preference (bottom -> top), so wherever selected sheets overlap the winner is on top.
+            let forced_set: HashSet<u64> = forced.iter().map(|c| c.sheet.scan_id).collect();
+            let rule_cmp: fn(&Sheet, &Sheet) -> Ordering = match epoch.rule {
+                EpochRule::Earliest => earliest_cmp,
+                _ => latest_cmp,
+            };
+            let pref = |a: &Cand, b: &Cand| -> Ordering {
+                forced_set.contains(&a.sheet.scan_id).cmp(&forced_set.contains(&b.sheet.scan_id)).then_with(|| rule_cmp(a.sheet, b.sheet))
+            };
+            let pool: Vec<&Cand> = {
+                let mut v: Vec<&Cand> = forced.clone();
+                v.extend(band_c.iter().copied().filter(|c| !forced_set.contains(&c.sheet.scan_id) && in_epoch(epoch, c)));
+                v
+            };
+            let mut winner: Vec<Option<usize>> = vec![None; pts.len()];
+            for (k, c) in pool.iter().enumerate() {
+                for &i in &c.points {
+                    match winner[i] {
+                        Some(w) if pref(pool[w], c) != Ordering::Less => {}
+                        _ => winner[i] = Some(k),
+                    }
                 }
             }
-            // Forced sheets in cells with no dated candidates at all.
-            for f in &forced {
-                if !selected.iter().any(|c| c.cell == f.cell) {
-                    selected.push(f);
-                }
-            }
-
-            selected.sort_by(|a, b| {
-                let da = a.sheet.date_on_map;
-                let db = b.sheet.date_on_map;
-                let o = if epoch.rule == EpochRule::Earliest { db.cmp(&da) } else { da.cmp(&db) };
-                o.then(a.sheet.scan_id.cmp(&b.sheet.scan_id))
-            });
+            let won: BTreeSet<usize> = winner.iter().flatten().copied().collect();
+            let mut selected: Vec<&Cand> = won.into_iter().map(|k| pool[k]).collect();
+            selected.sort_by(|a, b| pref(a, b));
+            let missing: Vec<String> = band_c
+                .iter()
+                .filter(|c| c.points.iter().any(|&i| winner[i].is_none()))
+                .map(|c| c.cell.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
 
             let mut avail = vec![false; pts.len()];
             for c in band_c.iter().chain(forced.iter()) {
@@ -298,20 +300,11 @@ pub fn build_plan(
     Ok((plan, report))
 }
 
-fn select_for_epoch<'a>(
-    epoch: &EpochConfig,
-    items: impl Iterator<Item = &'a Cand<'a>>,
-) -> Option<&'a Cand<'a>> {
+/// Whether a candidate is eligible for this epoch (decade rule filters by date_on_map).
+fn in_epoch(epoch: &EpochConfig, c: &Cand) -> bool {
     match epoch.rule {
-        EpochRule::Latest => pick_best(items, latest_cmp),
-        EpochRule::Earliest => pick_best(items, earliest_cmp),
-        EpochRule::Decade => {
-            let d = epoch.decade?;
-            pick_best(
-                items.filter(|c| c.sheet.date_on_map.is_some_and(|y| y >= d && y <= d + 9)),
-                latest_cmp,
-            )
-        }
+        EpochRule::Latest | EpochRule::Earliest => true,
+        EpochRule::Decade => epoch.decade.is_some_and(|d| c.sheet.date_on_map.is_some_and(|y| y >= d && y <= d + 9)),
     }
 }
 
