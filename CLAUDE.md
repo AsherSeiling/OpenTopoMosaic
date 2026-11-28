@@ -34,15 +34,22 @@ Map types: only line-drawn topos are selected. Catalog `variations` is stored; e
 `exclude_variations` (default OrthophotoQuad, OrthophotoMap, Planimetric) drops aerial-photo
 and contour-less editions, so `latest` falls back to the newest real topo.
 
-Colour matching (`[mosaic.color]`, on by default): each clipped sheet is sampled (nearest,
-1536 px) and paper (brightest near-neutral, non-green cluster), ink (darkest 1%), woodland tint
-(green..yellow-green cluster) and water (modal light cyan) measured; per layer the targets are
-the channel-wise medians (or fixed values). Each sheet gets a per-channel white/black point
-(paper, ink) plus cross-channel terms from a ridge fit over all anchors pulled towards it,
-capped so typical map colours move <= 80 levels beyond the base (tint/water anchors within 35
-of paper are ignored). Applied as VRT derived bands (`sum` pixel function),
-rendered to temp tifs in parallel for the COG. Report: `reports/color_<epoch>_<band>.json`;
+Colour correction (`[mosaic.color]`, on by default; `core::color`) is done in clip, the first
+step after cropping, to a FIXED standard (USGS symbol sheet: paper 255, ink 35/31/32, woodland
+236/245/233 deepened by `tint_strength` 1.5), never relative to other sheets. Each raw scan is
+sampled (centre 70%, nearest, 1536 px); paper (brightest near-neutral cluster, not green, not
+lake cyan), ink (darkest 1%), woodland and water measured. Then: 1. white balance (per-channel
+gains, paper neutral); 2. woodland hue: rank-1 cross-channel step moving the tint to the target
+with paper, ink and water held fixed (shift cap 110, spill cap); 3. brightness curve
+d + k*d^2 (slope 1 at paper, ink -> standard black). Steps 1-2 = derived-band VRT, step 3 = LUT
+VRT, both read by the clip gdalwarp. Sheets without a usable woodland/paper are left as
+measured (step skipped or unchanged). Sidecar `color` + `reports/color_<epoch>_<band>.json`;
 bump `COLOR_VERSION` when the recipe changes.
+
+Distortion (`clip.distortion`, default on; `core::distortion`): the printed neatline is
+detected on the full-res scan (24 samples/edge) and a GCP polynomial (order 2, or 1 with 3
+edges) maps it onto the true neatline before the warp; skipped under 0.75 px deviation or with a
+`shift` override. Sidecar `distortion` (mean/max px, edges found).
 
 Seams: shared neatline edges are measured and the residual neatline line is interpolated away
 (patches on top in the VRT); `reports/seams_<epoch>_<band>.json`. Duplicate scans of one

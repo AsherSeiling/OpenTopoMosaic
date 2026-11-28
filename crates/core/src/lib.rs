@@ -1,7 +1,9 @@
 //! Shared contract for all histopo crates: config, data model, path layout,
 //! GDAL runner + PROJ preflight, reports, overrides, hashing, geometry helpers.
 
+pub mod color;
 pub mod config;
+pub mod distortion;
 pub mod gdal;
 pub mod geom;
 pub mod hash;

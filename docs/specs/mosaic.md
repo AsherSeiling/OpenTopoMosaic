@@ -129,3 +129,7 @@ VRT (-addalpha) over the block COGs; seams between sheets of different blocks ar
 on it and their patches (3 bands + internal mask) are listed on top. Reports
 `reports/seams_<e>_<b>.json`, `reports/combine.json`; publish merges frames/quads_all/seams
 shapefiles and footprints and writes one .qgs.
+
+## Colour (v8)
+Mosaic no longer colour-matches: sheets arrive corrected from clip. `color_inputs` only writes
+`reports/color_<epoch>_<band>.json` from the sidecars.

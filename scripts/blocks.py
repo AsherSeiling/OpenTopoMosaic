@@ -4,11 +4,12 @@
 Each block is an ordinary histopo AOI (its aoi.geojson = the block's cells, shrunk slightly so
 neighbouring cells are not selected), built with pruning on, so peak disk stays at about one
 block of intermediates. Blocks run nearest-first from --start, so a run cut short (disk budget,
-time) still leaves a contiguous area. Colour targets are fixed (taken from --color-from), so the
-blocks match. A frozen copy of the binary is used, so rebuilding histopo mid-run is safe.
+time) still leaves a contiguous area. Every sheet is colour-corrected to the same fixed USGS
+standard in clip, so blocks match without shared targets. A frozen copy of the binary is
+used, so rebuilding histopo mid-run is safe.
 
   scripts/blocks.py --state Tennessee --name tn --template configs/putnam.toml \\
-      --color-from ~/histopo-work/putnam/reports/color_latest_24k.json --budget-gb 19
+      --budget-gb 34
 """
 import argparse, json, math, os, re, shutil, sqlite3, subprocess, sys, time
 
@@ -16,12 +17,12 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--state", required=True)
 ap.add_argument("--name", required=True, help="prefix for block AOI names; combined AOI = <name>")
 ap.add_argument("--template", required=True)
-ap.add_argument("--color-from", required=True, help="colour report whose target is used for every block")
+ap.add_argument("--color-from", help="ignored (colour is corrected to the fixed USGS standard in clip)")
 ap.add_argument("--work", default="~/histopo-work")
 ap.add_argument("--block-w", type=float, default=1.0, help="block width (deg)")
 ap.add_argument("--block-h", type=float, default=0.5, help="block height (deg)")
 ap.add_argument("--start", default="-85.5,36.15", help="lon,lat to build outward from")
-ap.add_argument("--budget-gb", type=float, default=19.0, help="max total size of this area's dirs")
+ap.add_argument("--budget-gb", type=float, default=34.0, help="max total size of this area's dirs")
 ap.add_argument("--min-free-gb", type=float, default=6.0)
 ap.add_argument("--peak-mb-per-sheet", type=float, default=180.0)
 ap.add_argument("--bin", default="target/release/histopo")
@@ -73,8 +74,6 @@ for w, s in cells:
 x0, y0 = map(float, a.start.split(","))
 order = sorted(blocks, key=lambda k: math.hypot(k[0] + a.block_w / 2 - x0, (k[1] + a.block_h / 2 - y0) * 1.2))
 
-target = json.load(open(os.path.expanduser(a.color_from)))["target"]
-rgb = lambda v: "[" + ", ".join(str(int(round(x))) for x in v) + "]"
 template = open(a.template).read()
 
 
@@ -82,10 +81,6 @@ def make_config(aoi, geoid="00"):
     t = re.sub(r'(?m)^name = ".*"$', f'name = "{aoi}"', template, count=1)
     t = re.sub(r'(?m)^geoid = ".*"$', f'geoid = "{geoid}"', t, count=1)
     t = re.sub(r"(?m)^prune_clipped = .*$", "prune_clipped = true", t)
-    t = re.sub(r"(?m)^# paper = .*$", "", t)
-    t = re.sub(r"(?m)^# ink = .*$", "", t)
-    t = t.replace("[mosaic.color]\n", "[mosaic.color]\n" + "".join(
-        f"{k} = {rgb(target[k])}\n" for k in ("paper", "ink", "tint", "water") if target.get(k)), 1)
     p = os.path.join(cfg_dir, f"{aoi}.toml")
     open(p, "w").write(t)
     return p

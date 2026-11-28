@@ -164,4 +164,10 @@ pub struct ClippedSheet {
     /// The GeoTIFF at `path` was deleted after mosaicking (mosaic.prune_clipped).
     #[serde(default)]
     pub pruned: bool,
+    /// Colour correction applied in the clip warp (anchors measured on the raw scan).
+    #[serde(default)]
+    pub color: Option<crate::color::SheetColor>,
+    /// Distortion correction applied in the clip warp (neatline-fitted GCP polynomial).
+    #[serde(default)]
+    pub distortion: Option<crate::distortion::Correction>,
 }

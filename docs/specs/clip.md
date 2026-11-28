@@ -115,3 +115,9 @@ band_res.json, else the band waits for all its downloads. band_res.json reports 
 the median of all natives (warns if they disagree). `resampling = "auto"`: bilinear when
 target/native ≤ 1.2, else average. A sidecar with `pruned: true` and a matching hash is reusable
 (no source needed). Tests: streaming_arrivals, pruned_sidecar_is_reused.
+
+## Colour and distortion (v2)
+Before the warp: distortion correction (neatline GCPs -> `-order N` polynomial) and colour
+correction to the fixed USGS standard (white balance -> woodland hue -> brightness curve) as
+VRTs over the source. See `crates/core/src/{color,distortion}.rs`; both recorded in the sidecar
+and in the clip input hash (versions + standard).

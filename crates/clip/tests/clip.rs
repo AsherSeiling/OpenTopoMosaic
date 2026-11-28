@@ -73,11 +73,11 @@ fn probe_fixture() {
 fn hash_changes_with_shift() {
     let s = sheet(1, -85.75, "NAD27");
     let c = cfg(false);
-    let a = input_hash(&s, "24k", &c.clip, None);
-    let b = input_hash(&s, "24k", &c.clip, Some(Shift { scan_id: 1, dx: 1.0, dy: 0.0 }));
+    let a = input_hash(&s, "24k", &c, None);
+    let b = input_hash(&s, "24k", &c, Some(Shift { scan_id: 1, dx: 1.0, dy: 0.0 }));
     assert_ne!(a, b);
-    assert_eq!(a, input_hash(&s, "24k", &c.clip, None));
-    assert_ne!(a, input_hash(&s, "62k", &c.clip, None));
+    assert_eq!(a, input_hash(&s, "24k", &c, None));
+    assert_ne!(a, input_hash(&s, "62k", &c, None));
 }
 
 #[test]

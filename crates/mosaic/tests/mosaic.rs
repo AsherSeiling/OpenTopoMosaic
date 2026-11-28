@@ -54,6 +54,8 @@ fn clip_fixture(gdal: &Gdal, layout: &Layout, id: u64, fixture: &str, b: Bounds)
         seconds: 0.0,
         raw_bytes: 0,
         pruned: false,
+        color: None,
+        distortion: None,
     };
     write_json(&layout.clipped_meta("24k", id), &cs).unwrap();
     cs

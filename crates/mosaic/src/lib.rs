@@ -5,19 +5,18 @@ use anyhow::{bail, Context, Result};
 use histopo_core::geom::zoom_res;
 use histopo_core::hash::hash_json;
 use histopo_core::report::{read_json, write_json};
-use histopo_core::{ClippedSheet, Config, Gdal, Layout, Plan, Quarantine, Sheet};
+use histopo_core::{color, ClippedSheet, Config, Gdal, Layout, Plan, Quarantine, Sheet};
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub mod color;
 pub mod combine;
 pub mod grid;
 pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
-pub const MOSAIC_VERSION: u32 = 7;
+pub const MOSAIC_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMosaic {
@@ -72,9 +71,8 @@ fn remove_stale(cog: &Path) {
 
 fn layer_hash(cfg: &Config, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
     let items: Vec<(u64, &str, u8)> = sheets.iter().map(|s| (s.scan_id, s.hash.as_str(), s.zoom)).collect();
-    let col = cfg.mosaic.color.enabled.then_some((color::COLOR_VERSION, &cfg.mosaic.color));
     let grid = cfg.mosaic.remove_grid.then_some(grid::GRID_VERSION);
-    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, col, cfg.mosaic.seam_fix_px, grid))
+    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, cfg.mosaic.seam_fix_px, grid))
 }
 
 fn common_zoom(sheets: &[ClippedSheet]) -> Result<u8> {
@@ -204,7 +202,7 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
         Ok(())
     };
     let tc = Instant::now();
-    let mut inputs = color_inputs(gdal, cfg, layout, epoch, band, sheets)?;
+    let mut inputs = color_inputs(cfg, layout, epoch, band, sheets)?;
     let color_s = tc.elapsed().as_secs_f64();
     let tg = Instant::now();
     if cfg.mosaic.remove_grid && !meta.is_empty() {
@@ -287,70 +285,29 @@ fn color_dir(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
     layout.vrt_dir().join(format!("color_{epoch}_{band}"))
 }
 
-/// gdalbuildvrt inputs per sheet, in sheet order.
+/// gdalbuildvrt inputs per sheet, in sheet order (the clipped sheets are already
+/// colour-corrected; grid and seam patches are appended).
 struct Inputs {
-    /// For building the COG: colour-matched sheets rendered to temporary tifs (in parallel; a
-    /// per-pixel VRT LUT read is ~3x slower than a plain tif read).
     rendered: Vec<PathBuf>,
-    /// For the kept layer VRT: the sheet, or its LUT VRT.
     light: Vec<PathBuf>,
 }
 
-/// Colour-match the sheets when enabled. Writes reports/color_<epoch>_<band>.json.
-fn color_inputs(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> Result<Inputs> {
-    use rayon::prelude::*;
-    let dir = color_dir(layout, epoch, band);
-    let _ = std::fs::remove_dir_all(&dir);
+/// Collect the per-sheet colour corrections (applied in clip) into
+/// reports/color_<epoch>_<band>.json.
+fn color_inputs(cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> Result<Inputs> {
+    let _ = std::fs::remove_dir_all(color_dir(layout, epoch, band)); // pre-v11 colour VRTs
     let report = color_report_path(layout, epoch, band);
-    if !cfg.mosaic.color.enabled {
+    if cfg.mosaic.color.enabled {
+        let recs: Vec<color::SheetColor> = sheets
+            .iter()
+            .map(|s| s.color.clone().unwrap_or(color::SheetColor { scan_id: s.scan_id, anchors: None, matrix: None, curve: None, note: "clipped without colour correction".into() }))
+            .collect();
+        write_json(&report, &color::LayerColor { epoch: epoch.into(), band: band.into(), standard: color::Standard::from_config(&cfg.mosaic.color), sheets: recs })?;
+    } else {
         let _ = std::fs::remove_file(&report);
-        let plain: Vec<PathBuf> = sheets.iter().map(|s| PathBuf::from(&s.path)).collect();
-        return Ok(Inputs { rendered: plain.clone(), light: plain });
     }
-    let t0 = Instant::now();
-    let tmp = dir.join("samples");
-    let measured: Vec<(Option<color::Anchors>, String)> = sheets
-        .par_iter()
-        .map(|s| match color::sample(gdal, Path::new(&s.path), &tmp) {
-            Ok(px) => match color::measure(&px) {
-                Some(a) => (Some(a), String::new()),
-                None => (None, "no plausible paper colour; left unchanged".into()),
-            },
-            Err(e) => (None, format!("sampling failed: {e:#}; left unchanged")),
-        })
-        .collect();
-    let _ = std::fs::remove_dir_all(&tmp);
-    let all: Vec<&color::Anchors> = measured.iter().filter_map(|m| m.0.as_ref()).collect();
-    let target = color::target(&all, &cfg.mosaic.color);
-    let mut out = Vec::with_capacity(sheets.len());
-    let mut recs = Vec::with_capacity(sheets.len());
-    for (s, (anchors, note)) in sheets.iter().zip(measured) {
-        let matrix = match (&anchors, &target) {
-            (Some(a), Some(t)) => color::matrix(a, t, cfg.mosaic.color.tint_strength),
-            _ => None,
-        };
-        if !note.is_empty() {
-            tracing::warn!(sheet = s.scan_id, "colour matching: {note}");
-        }
-        out.push(color::write_vrt(gdal, s, matrix.as_ref(), &dir)?);
-        recs.push(color::SheetColor { scan_id: s.scan_id, anchors, matrix, note });
-    }
-    write_json(&report, &color::LayerColor { epoch: epoch.into(), band: band.into(), target, sheets: recs })?;
-    let rendered: Vec<PathBuf> = out
-        .par_iter()
-        .map(|p| -> Result<PathBuf> {
-            if p.extension().and_then(|e| e.to_str()) != Some("vrt") {
-                return Ok(p.clone());
-            }
-            let tif = p.with_extension("tif");
-            let args: Vec<std::ffi::OsString> =
-                ["-q", "-co", "COMPRESS=ZSTD", "-co", "TILED=YES", "-co", "BIGTIFF=IF_SAFER"].iter().map(Into::into).chain([p.as_os_str().to_owned(), tif.as_os_str().to_owned()]).collect();
-            gdal.run("gdal_translate", &args).with_context(|| format!("rendering {}", p.display()))?;
-            Ok(tif)
-        })
-        .collect::<Result<_>>()?;
-    tracing::info!(epoch, band, seconds = t0.elapsed().as_secs_f64(), "colour matching measured and applied");
-    Ok(Inputs { rendered, light: out })
+    let plain: Vec<PathBuf> = sheets.iter().map(|s| PathBuf::from(&s.path)).collect();
+    Ok(Inputs { rendered: plain.clone(), light: plain })
 }
 
 pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resume: bool) -> Result<MosaicReport> {

@@ -142,6 +142,9 @@ pub struct ClipConfig {
     /// Allowed upsampling past native resolution when choosing the web zoom level
     /// (0.0 = never upsample; 0.10 = allow target pixel up to 10% finer than native).
     pub upsample_tolerance: f64,
+    /// Correct scan distortion from the printed neatline (GCP polynomial in the warp).
+    #[serde(default = "default_true")]
+    pub distortion: bool,
 }
 impl Default for ClipConfig {
     fn default() -> Self {
@@ -151,6 +154,7 @@ impl Default for ClipConfig {
             resampling: "auto".into(),
             densify: 100,
             upsample_tolerance: 0.10,
+            distortion: true,
         }
     }
 }
@@ -188,23 +192,24 @@ impl Default for MosaicConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ColorConfig {
+    /// Correct every sheet to the fixed standard (applied in the clip stage, first step after
+    /// cropping): white balance from paper, then black/white levels from ink and paper.
     pub enabled: bool,
-    /// Fixed paper colour target; default = median paper colour of the layer's sheets.
+    /// Standard paper colour; default = USGS symbol sheet white (255,255,255).
     pub paper: Option<[u8; 3]>,
-    /// Fixed ink (black) target; default = median of the layer's sheets.
+    /// Standard line-work black; default = USGS symbol sheet black (35,31,32).
     pub ink: Option<[u8; 3]>,
-    /// Fixed woodland tint target; default = median of the layer's sheets.
+    /// Woodland target; default = the symbol sheet's woodland deepened by `tint_strength`.
     pub tint: Option<[u8; 3]>,
-    /// Fixed water fill target; default = median of the layer's sheets. Fix all four targets
-    /// when an area is built as several blocks, so the blocks match each other.
+    /// Ignored (kept so older configs still parse).
     pub water: Option<[u8; 3]>,
-    /// How far the woodland tint is moved towards the layer target (0 = white balance and
-    /// ink only, 1 = full match). Paper (white balance) is always matched fully.
+    /// Depth of the woodland target relative to the symbol sheet's pale tint (which is lighter
+    /// than the printed 1950s-90s woodland); 0 turns the woodland step off.
     pub tint_strength: f64,
 }
 impl Default for ColorConfig {
     fn default() -> Self {
-        Self { enabled: true, paper: None, ink: None, tint: None, water: None, tint_strength: 1.0 }
+        Self { enabled: true, paper: None, ink: None, tint: None, water: None, tint_strength: 1.5 }
     }
 }
 

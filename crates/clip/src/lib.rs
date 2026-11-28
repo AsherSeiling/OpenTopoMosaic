@@ -3,8 +3,7 @@
 //! with alpha. See docs/specs/clip.md.
 
 use anyhow::{anyhow, bail, Context, Result};
-use histopo_core::config::ClipConfig;
-use histopo_core::geom;
+use histopo_core::{color, distortion, geom};
 use histopo_core::hash::hash_json;
 use histopo_core::overrides::Shift;
 use histopo_core::report::{read_json, write_json};
@@ -16,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Bump when the clip algorithm changes in a way that invalidates earlier outputs.
-pub const CLIP_VERSION: u32 = 1;
+pub const CLIP_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BandRes {
@@ -118,8 +117,11 @@ pub fn probe_native_res(gdal: &Gdal, src: &Path, sheet: &Sheet) -> Result<(f64, 
 }
 
 /// Hash of everything that determines the output except the zoom.
-pub fn input_hash(sheet: &Sheet, band: &str, cfg: &ClipConfig, shift: Option<Shift>) -> String {
-    hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, cfg.densify, &cfg.resampling, shift))
+pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>) -> String {
+    let c = &cfg.clip;
+    let color = cfg.mosaic.color.enabled.then(|| (color::COLOR_VERSION, color::Standard::from_config(&cfg.mosaic.color), color::woodland_target(&cfg.mosaic.color)));
+    let dist = (c.distortion && shift.is_none()).then_some(distortion::DISTORTION_VERSION);
+    hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, color, dist))
 }
 
 fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
@@ -128,7 +130,7 @@ fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
 
 fn sidecar_reusable(layout: &Layout, sheet: &Sheet, band: &str, cfg: &Config, ov: &Overrides, zoom: Option<u8>) -> Option<ClippedSheet> {
     let sc = read_sidecar(layout, band, sheet.scan_id)?;
-    let hash = input_hash(sheet, band, &cfg.clip, ov.shift_for(sheet.scan_id));
+    let hash = input_hash(sheet, band, cfg, ov.shift_for(sheet.scan_id));
     if sc.hash != hash || !(sc.pruned || layout.clipped_path(band, sheet.scan_id).exists()) {
         return None;
     }
@@ -379,6 +381,7 @@ fn warp_sheet(
             .map_err(|e| other(e.context("palette expand")))?;
         input = vrt;
     }
+    let src_rgb = input.clone();
     if let Some(sh) = ctx.overrides.shift_for(id) {
         let gt: Vec<f64> = info.get("geoTransform").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
         let size: Vec<f64> = info.get("size").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
@@ -411,12 +414,65 @@ fn warp_sheet(
         input = vrt;
     }
 
+    // Distortion correction: neatline-fitted GCPs replace the file's geotransform (skipped when
+    // a manual shift override is set).
+    let mut order = 0u8;
+    let mut dist_rec = None;
+    if ctx.cfg.clip.distortion && ctx.overrides.shift_for(id).is_none() {
+        let vrt = scratch.join(format!("{id}_gcp.vrt"));
+        scratch_files.push(vrt.clone());
+        let in_info = if input.as_path() == src { info.clone() } else { ctx.gdal.info_json(&input).map_err(other)? };
+        match distortion::correct(ctx.gdal, &input, &in_info, &sheet.bounds, datum, &vrt) {
+            Ok((rec, path)) => {
+                if let Some(p) = path {
+                    order = rec.order;
+                    input = p;
+                }
+                dist_rec = Some(rec);
+            }
+            Err(e) => tracing::warn!(sheet = id, "distortion check failed, georeferencing kept: {e:#}"),
+        }
+    }
+    // Colour correction to the fixed standard (first step after cropping, inside this warp).
+    let mut color_rec = None;
+    if ctx.cfg.mosaic.color.enabled {
+        let std = color::Standard::from_config(&ctx.cfg.mosaic.color);
+        let mut px = Vec::new();
+        let (anchors, note) = match color::sample_window(ctx.gdal, src_rgb.as_path(), 0.7, &scratch.join(format!("{id}_sample"))) {
+            Ok(p) => {
+                px = p;
+                match color::measure(&px) {
+                    Some(a) => (Some(a), String::new()),
+                    None => (None, "no plausible paper colour; left unchanged".into()),
+                }
+            }
+            Err(e) => (None, format!("sampling failed: {e:#}; left unchanged")),
+        };
+        let _ = std::fs::remove_dir_all(scratch.join(format!("{id}_sample")));
+        let corr = anchors.as_ref().and_then(|a| color::fix(a, &std, color::woodland_target(&ctx.cfg.mosaic.color), &px));
+        if let Some(c) = &corr {
+            let vrt = scratch.join(format!("{id}_color.vrt"));
+            scratch_files.push(vrt.clone());
+            scratch_files.push(vrt.with_extension("lin.vrt"));
+            input = color::write_vrt(ctx.gdal, &input, Some(c), &vrt).map_err(other)?;
+        }
+        let (matrix, curve) = (corr.map(|c| c.matrix), corr.and_then(|c| c.curve));
+        let note = match corr.and_then(|c| c.tint_scale) {
+            Some(t) if note.is_empty() => format!("woodland step x{t:.2}"),
+            _ => note,
+        };
+        if !note.is_empty() && !note.starts_with("woodland") {
+            tracing::warn!(sheet = id, "colour: {note}");
+        }
+        color_rec = Some(color::SheetColor { scan_id: id, anchors, matrix, curve, note });
+    }
+
     let dir = ctx.layout.clipped_dir(band);
     std::fs::create_dir_all(&dir).map_err(|e| other(e.into()))?;
     let final_path = ctx.layout.clipped_path(band, id);
     let tmp = dir.join(format!("{id}.tmp.tif"));
     let r = format!("{:.12}", geom::zoom_res(zoom));
-    let args: Vec<std::ffi::OsString> = vec![
+    let mut args: Vec<std::ffi::OsString> = vec![
         os("-overwrite"),
         os("-q"),
         os("-of"),
@@ -447,6 +503,9 @@ fn warp_sheet(
         input.as_os_str().into(),
         tmp.as_os_str().into(),
     ];
+    if order > 0 {
+        args.splice(0..0, [os("-order"), os(&order.to_string())]);
+    }
     ctx.gdal.run("gdalwarp", &args).map_err(WarpError::Warp)?;
     std::fs::rename(&tmp, &final_path).map_err(|e| other(e.into()))?;
 
@@ -464,7 +523,7 @@ fn warp_sheet(
         scan_id: id,
         band: band.to_string(),
         path: abs.to_string_lossy().into_owned(),
-        hash: input_hash(sheet, band, &ctx.cfg.clip, ctx.overrides.shift_for(id)),
+        hash: input_hash(sheet, band, ctx.cfg, ctx.overrides.shift_for(id)),
         zoom,
         res: geom::zoom_res(zoom),
         native_res_3857: native,
@@ -475,6 +534,8 @@ fn warp_sheet(
         seconds: start.elapsed().as_secs_f64(),
         raw_bytes,
         pruned: false,
+        color: color_rec,
+        distortion: dist_rec,
     };
     write_json(&ctx.layout.clipped_meta(band, id), &sidecar).map_err(other)?;
     Ok(out_bytes)
