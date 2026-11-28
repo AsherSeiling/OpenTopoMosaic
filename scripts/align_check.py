@@ -2,17 +2,17 @@
 """Measure each sheet's horizontal alignment against modern references (backlog 12, 13.2).
 
 Per sheet of a built AOI (measurement only; the mosaic is not changed):
-  * DEM:  contours derived from USGS 3DEP (exportImage, 20 ft interval) vs the scan's brown
+  * DEM:  contours derived from USGS 3DEP (exportImage at ~10 m, 20 ft interval) vs the scan's brown
           contour lines.
   * NHD:  USGS NHD large-scale flowlines vs the scan's blue line work.
 Masks are blurred and cross-correlated (FFT) within +-SEARCH px; the peak gives the shift of
-the scan relative to the reference (east/north metres on the ground) and a quality score
-(peak z-score; < 4 = unreliable). Output: <aoi>/reports/alignment.json (+ .csv), joinable to
+the scan relative to the reference (east/north metres on the ground) and the normalised
+correlation r at that shift (r < 0.15 or no interior peak = unreliable). Output: <aoi>/reports/alignment.json (+ .csv), joinable to
 the frames shapefile by scan_id.
 
   scripts/align_check.py --config configs/putnam.toml [--raster path/to/mosaic.tif|vrt]
 """
-import argparse, json, math, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request
+import argparse, json, math, os, re, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 import numpy as np
 
 UA = {"User-Agent": "histopo/0.1"}
@@ -42,10 +42,17 @@ def merc(lon, lat):
     return lon * 20037508.342789244 / 180, math.log(math.tan((90 + lat) * math.pi / 360)) * 6378137
 
 
-def http(url, params, out=None):
+def http(url, params, out=None, tries=4):
     req = urllib.request.Request(url + "?" + urllib.parse.urlencode(params), headers=UA)
-    with urllib.request.urlopen(req, timeout=120) as r:
-        data = r.read()
+    for t in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=180) as r:
+                data = r.read()
+            break
+        except Exception:
+            if t == tries - 1:
+                raise
+            time.sleep(10 * (t + 1))
     if out:
         open(out, "wb").write(data)
     return data
@@ -81,8 +88,8 @@ def xcorr(scan, ref):
         return 0.0 if d == 0 else 0.5 * (m1 - p1) / d
     dy = iy - SEARCH + sub(win[iy - 1, ix], win[iy, ix], win[iy + 1, ix])
     dx = ix - SEARCH + sub(win[iy, ix - 1], win[iy, ix], win[iy, ix + 1])
-    z = (win[iy, ix] - win.mean()) / (win.std() + 1e-9)
-    return dx, dy, z
+    ncc = win[iy, ix] / (a.std() * b.std() * a.size)  # Pearson r at the best shift
+    return dx, dy, ncc
 
 
 rows = []
@@ -110,10 +117,10 @@ for sid in ids:
         rec["blue_px"], rec["brown_px"] = int(blue.sum()), int(brown.sum())
         # DEM contours
         dem = os.path.join(tmp, f"{sid}_dem.tif")
-        http(DEM_URL, {"bbox": f"{x0},{y0},{x1},{y1}", "bboxSR": 3857, "imageSR": 3857, "size": f"{w},{h}", "format": "tiff",
+        http(DEM_URL, {"bbox": f"{x0},{y0},{x1},{y1}", "bboxSR": 3857, "imageSR": 3857, "size": f"{w // 2},{h // 2}", "format": "tiff",
                        "pixelType": "F32", "interpolation": "RSP_BilinearInterpolation", "f": "image"}, dem)
         demb = dem + ".bin"
-        subprocess.run([f"{BIN}/gdal_translate", "-q", "-of", "ENVI", "-ot", "Float32", "-outsize", str(w), str(h), dem, demb], check=True)
+        subprocess.run([f"{BIN}/gdal_translate", "-q", "-of", "ENVI", "-ot", "Float32", "-r", "bilinear", "-outsize", str(w), str(h), dem, demb], check=True)
         z = np.fromfile(demb, np.float32).reshape(h, w)
         k = np.floor(z / CI)
         cont = np.zeros_like(z, bool)
@@ -121,7 +128,7 @@ for sid in ids:
         cont[:-1, :] |= k[:-1, :] != k[1:, :]
         res = xcorr(brown, cont) if brown.sum() > 500 else None
         if res:
-            rec.update(dem_dx_m=round(res[0] * ground, 1), dem_dy_m=round(-res[1] * ground, 1), dem_q=round(float(res[2]), 1))
+            rec.update(dem_dx_m=round(res[0] * ground, 1), dem_dy_m=round(-res[1] * ground, 1), dem_r=round(float(res[2]), 3))
         # NHD flowlines
         gj = os.path.join(tmp, f"{sid}_nhd.geojson")
         http(NHD_URL, {"geometry": f"{x0},{y0},{x1},{y1}", "geometryType": "esriGeometryEnvelope", "inSR": 3857, "outSR": 3857,
@@ -134,7 +141,7 @@ for sid in ids:
         rec["nhd_px"] = int(nhd.sum())
         res = xcorr(blue, nhd) if blue.sum() > 300 and nhd.sum() > 300 else None
         if res:
-            rec.update(nhd_dx_m=round(res[0] * ground, 1), nhd_dy_m=round(-res[1] * ground, 1), nhd_q=round(float(res[2]), 1))
+            rec.update(nhd_dx_m=round(res[0] * ground, 1), nhd_dy_m=round(-res[1] * ground, 1), nhd_r=round(float(res[2]), 3))
     except Exception as e:  # keep going; record why
         rec["error"] = str(e)[:200]
     for f in os.listdir(tmp):
@@ -145,10 +152,10 @@ os.rmdir(tmp)
 
 out = os.path.join(adir, "reports", "alignment.json")
 json.dump(rows, open(out, "w"), indent=1)
-keys = ["scan_id", "name", "year", "dem_dx_m", "dem_dy_m", "dem_q", "nhd_dx_m", "nhd_dy_m", "nhd_q", "blue_px", "brown_px", "nhd_px", "error"]
+keys = ["scan_id", "name", "year", "dem_dx_m", "dem_dy_m", "dem_r", "nhd_dx_m", "nhd_dy_m", "nhd_r", "blue_px", "brown_px", "nhd_px", "error"]
 with open(out.replace(".json", ".csv"), "w") as f:
     f.write(",".join(keys) + "\n")
     for r in rows:
         f.write(",".join(str(r.get(k, "")) for k in keys) + "\n")
-good = [r for r in rows if r.get("dem_q", 0) >= 4 or r.get("nhd_q", 0) >= 4]
+good = [r for r in rows if r.get("dem_r", 0) >= 0.15 or r.get("nhd_r", 0) >= 0.15]
 print(f"{len(rows)} sheets, {len(good)} with a reliable match -> {out}")
