@@ -39,21 +39,6 @@ rule = "latest"
 name = "earliest"
 rule = "earliest"
 
-[[epochs]]
-name = "1940s"
-rule = "decade"
-decade = 1940
-
-[[epochs]]
-name = "1950s"
-rule = "decade"
-decade = 1950
-
-[[epochs]]
-name = "1980s"
-rule = "decade"
-decade = 1980
-
 [fetch]
 concurrency = 16
 keep_downloads = false
