@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the measurement or curve recipe changes.
-pub const COLOR_VERSION: u32 = 16;
+pub const COLOR_VERSION: u32 = 17;
 
 /// Long side of the sample image (px). Nearest-neighbour, so thin ink lines keep their colour.
 const SAMPLE_PX: u32 = 1536;
@@ -251,8 +251,6 @@ const WB_GAIN: (f64, f64) = (0.7, 1.5);
 const STRETCH: (f64, f64) = (0.8, 2.0);
 /// Smallest paper-ink luminance spread for which the curve is set (else white balance only).
 const MIN_SPREAD: f64 = 60.0;
-/// Darkest-1% luminance above which a sheet is treated as having no black line work.
-const MAX_INK_LUM: f64 = 150.0;
 /// Largest per-channel move of the woodland tint towards the standard (levels).
 const MAX_TINT_SHIFT: f64 = 110.0;
 /// The 99th percentile move of any sampled colour by the tint step may be at most this
@@ -345,9 +343,8 @@ pub fn fix(a: &Anchors, std: &Standard, woodland: Option<Rgb>, px: &[[u8; 3]]) -
     let lk = lum(&ink_b);
     let (w, b) = (lum(&std.paper), lum(&std.ink));
     let spread = lp - lk;
-    // "Ink" this light means the darkest 1% is not black line work (faint or unusual print):
-    // the standard black does not apply, so no curve, only paper -> white.
-    let curve = if spread >= MIN_SPREAD && lk <= MAX_INK_LUM {
+    // a faint print (no real black) is darkened at most 2x (STRETCH), not forced to black
+    let curve = if spread >= MIN_SPREAD {
         // d + k d^2 = w - b at d = spread; keep the curve monotonic (k > -1/(2*spread))
         let target = (w - b).clamp(STRETCH.0 * spread, STRETCH.1 * spread);
         let k = ((target - spread) / (spread * spread)).max(-0.45 / spread);
@@ -620,11 +617,12 @@ mod tests {
     }
 
     #[test]
-    fn faint_sheet_gets_no_black_point() {
+    fn faint_sheet_is_not_forced_to_black() {
         // Alpine (9476025): darkest 1% at ~180, no real black ink
         let a = Anchors { paper: [251.0, 250.0, 242.0], ink: [178.0, 184.0, 158.0], tint: None, water: None, samples: 1 };
         let c = fix(&a, &USGS_STANDARD, None, &[]).unwrap();
-        assert!(c.apply(&a.ink)[1] > 170.0, "{:?}", c.apply(&a.ink));
+        let k = lum(&c.apply(&a.ink));
+        assert!(k > 100.0 && k < 150.0, "{:?}", c.apply(&a.ink));
         assert!(c.apply(&a.paper).iter().all(|v| *v > 253.0));
     }
 
