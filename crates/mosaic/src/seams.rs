@@ -196,12 +196,12 @@ fn jog(s: &Strip, centre: usize) -> (f64, usize, f64) {
         let mut scores = Vec::new();
         for k in -JOG_MAX..=JOG_MAX {
             let (mut sab, mut saa, mut sbb, mut n) = (0.0, 0.0, 0.0, 0usize);
-            for r in start..end {
+            for (r, &x) in a.iter().enumerate().take(end).skip(start) {
                 let rb = r as i64 + k;
                 if rb < 0 || rb as usize >= s.h {
                     continue;
                 }
-                let (x, y) = (a[r], b[rb as usize]);
+                let y = b[rb as usize];
                 if x.is_finite() && y.is_finite() {
                     sab += x * y;
                     saa += x * x;
