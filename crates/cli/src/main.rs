@@ -256,7 +256,7 @@ fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
     let block_layouts: Vec<Layout> = blocks.iter().map(|(l, _)| l.clone()).collect();
     let pr = histopo_publish::publish_combined(&gdal, &ctx.cfg, &ctx.layout, &layers, &block_layouts)?;
     write_report(&ctx.layout, "combine", &serde_json::json!({"blocks": blocks.len(), "layers": done, "qgs": pr.qgs, "seconds": t0.elapsed().as_secs_f64()}))?;
-    println!("[combine] {} footprints, QGIS project {} ({:.1}s)", pr.footprint_features, pr.qgs, t0.elapsed().as_secs_f64());
+    println!("[combine] footprints from {} blocks, QGIS project {} ({:.1}s)", pr.footprint_features, pr.qgs, t0.elapsed().as_secs_f64());
     Ok(0)
 }
 

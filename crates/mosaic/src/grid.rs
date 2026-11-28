@@ -181,9 +181,12 @@ fn interp(poly: &[(f64, f64)], t: f64) -> Option<f64> {
 fn contrast(s: &Strip, rows: &[(usize, f64)], d: i64) -> Option<f64> {
     let (mut core, mut side, mut n) = (0.0, 0.0, 0usize);
     for &(r, x) in rows {
-        let c = (x.round() as i64 + d) as usize;
-        let lo = c.checked_sub(8)?;
-        if c + 8 >= s.w || !(lo..=c + 8).all(|k| s.opaque(r, k)) {
+        let c = x.round() as i64 + d;
+        if c < 8 || c + 8 >= s.w as i64 {
+            continue; // track near or past the strip edge
+        }
+        let c = c as usize;
+        if !(c - 8..=c + 8).all(|k| s.opaque(r, k)) {
             continue;
         }
         let core_l = s.lum(r, c);
@@ -575,6 +578,16 @@ mod tests {
         let s = strip_with_line(60, 300, 33, [60, 150, 200]);
         let track: Vec<(usize, f64)> = (0..300).map(|r| (r, 33.0)).collect();
         assert_eq!(repair(&s, &track).1, 0);
+    }
+
+    #[test]
+    fn track_outside_strip_is_skipped() {
+        let s = strip_with_line(60, 300, 33, [40, 40, 40]);
+        let rows: Vec<(usize, f64)> = (0..300).map(|r| (r, -20.0 + r as f64 * 0.01)).collect();
+        assert!(contrast(&s, &rows, -14).is_none());
+        let far: Vec<(usize, f64)> = (0..300).map(|r| (r, 80.0)).collect();
+        assert!(contrast(&s, &far, 14).is_none());
+        assert_eq!(repair(&s, &far).1, 0);
     }
 
     #[test]

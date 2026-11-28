@@ -240,21 +240,29 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
 
         // CRS checks.
         let cat = sheet.catalog_datum();
+        let mut return_datum: Option<Datum> = None;
         let file_datum = match &probe.datum {
             None => {
                 quarantine = Some(("no_crs".to_string(), "source GeoTIFF has no CRS".to_string()));
                 None
             }
             Some(d) => {
+                let wgs84 = matches!(d, Datum::Other(w) if w.to_ascii_uppercase().contains("WGS"));
                 if matches!(cat, Datum::Other(_)) {
                     quarantine = Some(("crs".to_string(), format!("catalog datum '{}' is not NAD27/NAD83", sheet.datum)));
+                } else if wgs84 {
+                    // Some HTMC files are re-georeferenced in WGS 84. The neatline stays in the
+                    // map datum (cutline in EPSG:4267/4269, reprojected by gdalwarp with the
+                    // NADCON5 grid); QA's footprint-offset check verifies the result.
+                    tracing::warn!(sheet = id, "file georeferenced in WGS 84; cutline from catalog datum {}", datum_name(&cat));
+                    return_datum = Some(cat.clone());
                 } else if *d != cat {
                     quarantine = Some((
                         "crs".to_string(),
                         format!("file {}, catalog {} (datum string '{}')", datum_name(d), datum_name(&cat), sheet.datum),
                     ));
                 }
-                Some(d.clone())
+                Some(return_datum.take().unwrap_or_else(|| d.clone()))
             }
         };
         if quarantine.is_some() {
