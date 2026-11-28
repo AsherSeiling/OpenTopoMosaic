@@ -97,3 +97,17 @@ Test: prune_then_reuse_or_restore.
 - Timing per layer: `reports/timing_<epoch>_<band>.json` {color_s, seams_s, cog_s}.
 - `pruned_needed()` runs before fetch, so pruned sheets of stale layers are fetched in the
   same pass (no separate restore pass).
+
+## Added: grid-line removal (`grid.rs`, GRID_VERSION 3, `mosaic.remove_grid`, default on)
+- Expected 1000 m UTM lines per sheet (map datum, zone of sheet centre: NAD27 -> 267zz,
+  NAD83 -> 269zz), one gdaltransform call per sheet, as pixel polylines.
+- Per line: read only a strip along it; per 256-px segment pick the offset (+-14 px) with the
+  most contrast (track pixel vs 4..8 px each side); hit if >= 10; line found if >= 60% of
+  segments hit at a steady offset (median +-2); sheet treated only if >= 50% of its lines are
+  found (Putnam: 2 of 16 sheets, 0 false positives).
+- Repair: line pixels = darker copy of the background colour (black ink over woodland reads
+  dark green; tolerance 45/channel), core <= +-2 px plus one fringe px; filled from 2 px beyond
+  each side, edge-directed (slanted pairs whose ends are matching feature pixels win), so
+  oblique contours/roads cross intact; other colours on the line are never touched.
+- Patches (alpha where replaced) sit on top of their sheet in the layer VRT, before seams.
+  Report `reports/grid_<epoch>_<band>.json` (lines expected/found, contrast before/after).

@@ -461,7 +461,7 @@ pub fn summary(inp: &Input) -> Value {
     for l in inp.plan.map(|p| p.layers.iter().filter(|l| l.publish).collect::<Vec<_>>()).unwrap_or_default() {
         let tm = load(&format!("timing_{}_{}", l.epoch, l.band));
         if !tm.is_null() {
-            substeps.push(serde_json::json!({"layer": format!("{}/{}", l.epoch, l.band), "colour_s": tm["color_s"], "seams_s": tm["seams_s"], "cog_s": tm["cog_s"]}));
+            substeps.push(serde_json::json!({"layer": format!("{}/{}", l.epoch, l.band), "colour_s": tm["color_s"], "grid_s": tm["grid_s"], "seams_s": tm["seams_s"], "cog_s": tm["cog_s"]}));
         }
         let c = load(&format!("color_{}_{}", l.epoch, l.band));
         if let Some(sh) = c["sheets"].as_array() {
@@ -555,7 +555,7 @@ pub fn markdown(r: &Value) -> String {
         );
     }
     for sstep in r["mosaic_substeps"].as_array().into_iter().flatten() {
-        let _ = writeln!(m, "\nMosaic {}: colour {}, seams {}, COG {}", s(&sstep["layer"]), hms(f(&sstep["colour_s"])), hms(f(&sstep["seams_s"])), hms(f(&sstep["cog_s"])));
+        let _ = writeln!(m, "\nMosaic {}: colour {}, grid lines {}, seams {}, COG {}", s(&sstep["layer"]), hms(f(&sstep["colour_s"])), hms(f(&sstep["grid_s"])), hms(f(&sstep["seams_s"])), hms(f(&sstep["cog_s"])));
     }
     if !y.is_null() {
         let _ = writeln!(m, "\n## Edition years\n\n| year | quads |\n|---|---|");
@@ -649,7 +649,7 @@ pub fn write_pdf(inp: &Input) -> Result<PathBuf> {
         .collect();
     d.table(&["stage", "", "wall", "share", "GDAL calls", "tool time", "parallel", "top GDAL tool"], &[18.0, 9.0, 18.0, 14.0, 20.0, 18.0, 16.0, 67.0], &rows, 7.5);
     for st in r["mosaic_substeps"].as_array().into_iter().flatten() {
-        d.line(&format!("Mosaic {}: colour matching {}, seam repair {}, COG write {}.", s(&st["layer"]), hms(f(&st["colour_s"])), hms(f(&st["seams_s"])), hms(f(&st["cog_s"]))), 8.0, false);
+        d.line(&format!("Mosaic {}: colour matching {}, grid lines {}, seam repair {}, COG write {}.", s(&st["layer"]), hms(f(&st["colour_s"])), hms(f(&st["grid_s"])), hms(f(&st["seams_s"])), hms(f(&st["cog_s"]))), 8.0, false);
     }
     d.line("Tool time sums parallel GDAL calls; parallel = tool time / wall time.", 7.0, false);
     d.heading("Stage notes");

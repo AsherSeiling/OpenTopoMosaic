@@ -178,7 +178,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 /// Layer target: channel-wise median of every sheet's anchors, with fixed overrides.
-pub fn target(all: &[&Anchors], paper: Option<[u8; 3]>, ink: Option<[u8; 3]>) -> Option<Anchors> {
+pub fn target(all: &[&Anchors], cfg: &histopo_core::config::ColorConfig) -> Option<Anchors> {
     if all.is_empty() {
         return None;
     }
@@ -188,10 +188,10 @@ pub fn target(all: &[&Anchors], paper: Option<[u8; 3]>, ink: Option<[u8; 3]>) ->
     };
     let fixed = |o: Option<[u8; 3]>| o.map(|c| c.map(|v| v as f64));
     Some(Anchors {
-        paper: fixed(paper).or_else(|| med(&|a| Some(a.paper)))?,
-        ink: fixed(ink).or_else(|| med(&|a| Some(a.ink)))?,
-        tint: med(&|a| a.tint),
-        water: med(&|a| a.water),
+        paper: fixed(cfg.paper).or_else(|| med(&|a| Some(a.paper)))?,
+        ink: fixed(cfg.ink).or_else(|| med(&|a| Some(a.ink)))?,
+        tint: fixed(cfg.tint).or_else(|| med(&|a| a.tint)),
+        water: fixed(cfg.water).or_else(|| med(&|a| a.water)),
         samples: all.iter().map(|a| a.samples).sum(),
     })
 }
@@ -370,7 +370,7 @@ mod tests {
     fn matrix_maps_anchors_to_target() {
         let a = measure(&synth([235, 225, 200], [40, 35, 30], [190, 220, 170])).unwrap();
         let b = measure(&synth([250, 248, 240], [20, 20, 20], [200, 230, 190])).unwrap();
-        let t = target(&[&a, &b], None, None).unwrap();
+        let t = target(&[&a, &b], &Default::default()).unwrap();
         let m = matrix(&a, &t, 1.0).unwrap();
         assert!(dist2(&apply(&m, &a.paper), &t.paper) < 4.0, "paper");
         assert!(dist2(&apply(&m, &a.tint.unwrap()), &t.tint.unwrap()) < 16.0, "tint");

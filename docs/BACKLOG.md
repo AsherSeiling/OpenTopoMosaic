@@ -61,7 +61,7 @@ Requests logged 2026-11-28 (user, after colour-matching build). Status: open unl
       or more scans of one edition exist, choose the one that has the green woodland plate.
 
 ## Grid lines (logged 2026-11-28)
-11. **Remove grid lines very efficiently**: the printed grids on the quads, such as the
+11. **[done 2026-11-28]** **Remove grid lines very efficiently**: the printed grids on the quads, such as the
     1000 m UTM / 10,000 ft state-plane ticks, full grid lines on later editions, and red
     land-survey lines.
     - Ideas:

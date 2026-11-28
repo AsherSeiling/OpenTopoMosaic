@@ -160,13 +160,19 @@ pub struct MosaicConfig {
     /// 0 = measure seams only.
     #[serde(default = "default_seam_fix_px")]
     pub seam_fix_px: i64,
+    /// Find and remove printed 1000 m UTM grid lines (later reprints) before mosaicking.
+    #[serde(default = "default_true")]
+    pub remove_grid: bool,
 }
 fn default_seam_fix_px() -> i64 {
     2
 }
+fn default_true() -> bool {
+    true
+}
 impl Default for MosaicConfig {
     fn default() -> Self {
-        Self { jpeg_quality: 85, prune_clipped: false, color: ColorConfig::default(), seam_fix_px: default_seam_fix_px() }
+        Self { jpeg_quality: 85, prune_clipped: false, color: ColorConfig::default(), seam_fix_px: default_seam_fix_px(), remove_grid: true }
     }
 }
 
@@ -178,13 +184,18 @@ pub struct ColorConfig {
     pub paper: Option<[u8; 3]>,
     /// Fixed ink (black) target; default = median of the layer's sheets.
     pub ink: Option<[u8; 3]>,
+    /// Fixed woodland tint target; default = median of the layer's sheets.
+    pub tint: Option<[u8; 3]>,
+    /// Fixed water fill target; default = median of the layer's sheets. Fix all four targets
+    /// when an area is built as several blocks, so the blocks match each other.
+    pub water: Option<[u8; 3]>,
     /// How far the woodland tint is moved towards the layer target (0 = white balance and
     /// ink only, 1 = full match). Paper (white balance) is always matched fully.
     pub tint_strength: f64,
 }
 impl Default for ColorConfig {
     fn default() -> Self {
-        Self { enabled: true, paper: None, ink: None, tint_strength: 1.0 }
+        Self { enabled: true, paper: None, ink: None, tint: None, water: None, tint_strength: 1.0 }
     }
 }
 

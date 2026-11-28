@@ -38,7 +38,7 @@ upsample_tolerance = 0.10   # allow target pixel up to 10% finer than native: 24
 
 [mosaic]
 jpeg_quality = 85
-prune_clipped = true    # delete clipped intermediates after mosaic (~28-110 MB/quad); --resume re-fetches only if a layer must rebuild
+prune_clipped = false   # keep clipped sheets during Putnam trials so colour/seam changes rerun only the mosaic (~1.3 GB); turn on for big AOIs
 
 [qa]
 white_threshold = 235

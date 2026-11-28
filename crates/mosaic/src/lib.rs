@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub mod color;
+pub mod grid;
 pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
@@ -71,7 +72,8 @@ fn remove_stale(cog: &Path) {
 fn layer_hash(cfg: &Config, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
     let items: Vec<(u64, &str, u8)> = sheets.iter().map(|s| (s.scan_id, s.hash.as_str(), s.zoom)).collect();
     let col = cfg.mosaic.color.enabled.then_some((color::COLOR_VERSION, &cfg.mosaic.color));
-    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, col, cfg.mosaic.seam_fix_px))
+    let grid = cfg.mosaic.remove_grid.then_some(grid::GRID_VERSION);
+    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, col, cfg.mosaic.seam_fix_px, grid))
 }
 
 fn common_zoom(sheets: &[ClippedSheet]) -> Result<u8> {
@@ -95,6 +97,41 @@ pub fn seam_report_path(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
 
 fn seam_dir(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
     layout.vrt_dir().join(format!("seams_{epoch}_{band}"))
+}
+
+/// Per-layer grid-line report path.
+pub fn grid_report_path(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
+    layout.report(&format!("grid_{epoch}_{band}"))
+}
+
+/// Find and remove printed grid lines on each (colour-matched) sheet; returns patch rasters.
+#[allow(clippy::too_many_arguments)]
+fn process_grid(gdal: &Gdal, layout: &Layout, epoch: &str, band: &str, srcs: &[PathBuf], sheets: &[ClippedSheet], meta: &BTreeMap<u64, Sheet>) -> Result<Vec<PathBuf>> {
+    use rayon::prelude::*;
+    let t0 = Instant::now();
+    let dir = layout.vrt_dir().join(format!("grid_{epoch}_{band}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let results: Vec<grid::SheetGrid> = sheets
+        .par_iter()
+        .zip(srcs.par_iter())
+        .filter_map(|(cs, src)| {
+            let sheet = meta.get(&cs.scan_id)?;
+            match grid::process(gdal, src, cs, sheet, &dir) {
+                Ok(r) => {
+                    tracing::debug!(sheet = r.scan_id, lines_expected = r.lines_expected, lines_found = r.lines_found, removed = r.removed, fixed_px = r.fixed_px, "grid");
+                    Some(r)
+                }
+                Err(e) => {
+                    tracing::warn!(sheet = cs.scan_id, "grid lines not processed: {e:#}");
+                    None
+                }
+            }
+        })
+        .collect();
+    let removed = results.iter().filter(|r| r.removed).count();
+    tracing::info!(epoch, band, sheets = results.len(), removed, seconds = t0.elapsed().as_secs_f64(), "grid lines checked");
+    write_json(&grid_report_path(layout, epoch, band), &results)?;
+    Ok(results.iter().flat_map(|r| r.lines.iter().filter_map(|l| l.patch.as_ref().map(PathBuf::from))).collect())
 }
 
 /// Measure and repair the seams of a built layer VRT; returns the patch rasters.
@@ -168,6 +205,13 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
     let tc = Instant::now();
     let mut inputs = color_inputs(gdal, cfg, layout, epoch, band, sheets)?;
     let color_s = tc.elapsed().as_secs_f64();
+    let tg = Instant::now();
+    if cfg.mosaic.remove_grid && !meta.is_empty() {
+        let patches = process_grid(gdal, layout, epoch, band, &inputs.rendered, sheets, meta)?;
+        inputs.rendered.extend(patches.iter().cloned());
+        inputs.light.extend(patches);
+    }
+    let grid_s = tg.elapsed().as_secs_f64();
     buildvrt(&inputs.rendered)?;
     let ts = Instant::now();
     if !meta.is_empty() {
@@ -221,7 +265,7 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
     }
     std::fs::rename(&tmp, &cog)?;
     let cog_s = tcog.elapsed().as_secs_f64();
-    write_json(&layout.report(&format!("timing_{epoch}_{band}")), &serde_json::json!({"color_s": color_s, "seams_s": seams_s, "cog_s": cog_s, "sheets": sheets.len()}))?;
+    write_json(&layout.report(&format!("timing_{epoch}_{band}")), &serde_json::json!({"color_s": color_s, "grid_s": grid_s, "seams_s": seams_s, "cog_s": cog_s, "sheets": sheets.len()}))?;
     write_json(&cog_sidecar_path(&cog), &CogSidecar { hash: layer_hash(cfg, epoch, band, sheets) })?;
     // The kept layer VRT points at the light LUT VRTs; the rendered temp tifs go.
     if inputs.rendered != inputs.light {
@@ -276,7 +320,7 @@ fn color_inputs(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &
         .collect();
     let _ = std::fs::remove_dir_all(&tmp);
     let all: Vec<&color::Anchors> = measured.iter().filter_map(|m| m.0.as_ref()).collect();
-    let target = color::target(&all, cfg.mosaic.color.paper, cfg.mosaic.color.ink);
+    let target = color::target(&all, &cfg.mosaic.color);
     let mut out = Vec::with_capacity(sheets.len());
     let mut recs = Vec::with_capacity(sheets.len());
     for (s, (anchors, note)) in sheets.iter().zip(measured) {
@@ -442,6 +486,7 @@ pub fn prune_clipped(layout: &Layout, report: &MosaicReport) -> Result<PruneRepo
         let _ = std::fs::remove_file(layout.vrt_dir().join(format!("{}_{}.txt", l.epoch, l.band)));
         let _ = std::fs::remove_dir_all(color_dir(layout, &l.epoch, &l.band));
         let _ = std::fs::remove_dir_all(seam_dir(layout, &l.epoch, &l.band));
+        let _ = std::fs::remove_dir_all(layout.vrt_dir().join(format!("grid_{}_{}", l.epoch, l.band)));
     }
     Ok(out)
 }
