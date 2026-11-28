@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the measurement or curve recipe changes.
-pub const COLOR_VERSION: u32 = 15;
+pub const COLOR_VERSION: u32 = 16;
 
 /// Long side of the sample image (px). Nearest-neighbour, so thin ink lines keep their colour.
 const SAMPLE_PX: u32 = 1536;
@@ -91,6 +91,12 @@ fn lum(c: &Rgb) -> f64 {
 /// water (blue), pinks/reds, browns and yellowed paper (too little chroma).
 fn woodland(c: &Rgb) -> bool {
     c[1] - c[2] > 40.0 && c[1] >= c[0] - 15.0
+}
+
+/// Any woodland shade after white balance: green clearly above blue and not below red
+/// (looser than `woodland`, which picks the anchor peak).
+fn woodland_like(c: &Rgb) -> bool {
+    c[1] - c[2] > 20.0 && c[1] >= c[0] - 5.0 && lum(c) > 120.0
 }
 
 /// Water fill: clearly more blue and green than red, and light (not ink, line work or dark
@@ -245,6 +251,8 @@ const WB_GAIN: (f64, f64) = (0.7, 1.5);
 const STRETCH: (f64, f64) = (0.8, 2.0);
 /// Smallest paper-ink luminance spread for which the curve is set (else white balance only).
 const MIN_SPREAD: f64 = 60.0;
+/// Darkest-1% luminance above which a sheet is treated as having no black line work.
+const MAX_INK_LUM: f64 = 150.0;
 /// Largest per-channel move of the woodland tint towards the standard (levels).
 const MAX_TINT_SHIFT: f64 = 110.0;
 /// The 99th percentile move of any sampled colour by the tint step may be at most this
@@ -337,7 +345,9 @@ pub fn fix(a: &Anchors, std: &Standard, woodland: Option<Rgb>, px: &[[u8; 3]]) -
     let lk = lum(&ink_b);
     let (w, b) = (lum(&std.paper), lum(&std.ink));
     let spread = lp - lk;
-    let curve = if spread >= MIN_SPREAD {
+    // "Ink" this light means the darkest 1% is not black line work (faint or unusual print):
+    // the standard black does not apply, so no curve, only paper -> white.
+    let curve = if spread >= MIN_SPREAD && lk <= MAX_INK_LUM {
         // d + k d^2 = w - b at d = spread; keep the curve monotonic (k > -1/(2*spread))
         let target = (w - b).clamp(STRETCH.0 * spread, STRETCH.1 * spread);
         let k = ((target - spread) / (spread * spread)).max(-0.45 / spread);
@@ -383,11 +393,13 @@ pub fn fix(a: &Anchors, std: &Standard, woodland: Option<Rgb>, px: &[[u8; 3]]) -
             if ok {
                 // cap the spill onto other colours (99th percentile of the sampled pixels)
                 let tint_move = r.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1.0);
+                // woodland-coloured pixels (any depth) are meant to move: only other colours count
                 let mut moves: Vec<f64> = px
                     .iter()
                     .step_by((px.len() / 20_000).max(1))
-                    .map(|p| {
-                        let x = wb(&[p[0] as f64, p[1] as f64, p[2] as f64]);
+                    .map(|p| wb(&[p[0] as f64, p[1] as f64, p[2] as f64]))
+                    .filter(|x| !woodland_like(x))
+                    .map(|x| {
                         (0..3).map(|c| (delta[c][0] * x[0] + delta[c][1] * x[1] + delta[c][2] * x[2] + delta[c][3]).abs()).fold(0.0, f64::max)
                     })
                     .collect();
@@ -605,6 +617,15 @@ mod tests {
         let with = fix(&a, &USGS_STANDARD, Some(USGS_WOODLAND), &px).unwrap().apply(&a.water.unwrap());
         let without = fix(&a, &USGS_STANDARD, None, &px).unwrap().apply(&a.water.unwrap());
         assert!(dist2(&with, &without) < 4.0, "water {with:?} vs {without:?}");
+    }
+
+    #[test]
+    fn faint_sheet_gets_no_black_point() {
+        // Alpine (9476025): darkest 1% at ~180, no real black ink
+        let a = Anchors { paper: [251.0, 250.0, 242.0], ink: [178.0, 184.0, 158.0], tint: None, water: None, samples: 1 };
+        let c = fix(&a, &USGS_STANDARD, None, &[]).unwrap();
+        assert!(c.apply(&a.ink)[1] > 170.0, "{:?}", c.apply(&a.ink));
+        assert!(c.apply(&a.paper).iter().all(|v| *v > 253.0));
     }
 
     #[test]
