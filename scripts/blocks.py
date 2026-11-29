@@ -19,6 +19,7 @@ ap.add_argument("--name", required=True, help="prefix for block AOI names; combi
 ap.add_argument("--template", required=True)
 ap.add_argument("--color-from", help="ignored (colour is corrected to the fixed USGS standard in clip)")
 ap.add_argument("--work", default="~/histopo-work")
+ap.add_argument("--region", help="state boundary GeoJSON (default <work>/regions/<state>.geojson); cells overlapping it are included")
 ap.add_argument("--block-w", type=float, default=1.0, help="block width (deg)")
 ap.add_argument("--block-h", type=float, default=0.5, help="block height (deg)")
 ap.add_argument("--start", default="-85.5,36.15", help="lon,lat to build outward from")
@@ -65,11 +66,45 @@ def free_bytes():
     return shutil.disk_usage(work).free
 
 
-# cells of the state (catalog primary state), 7.5' grid
+# cells of the state, 7.5' grid: every cell filed under the state (catalog primary state) plus
+# every cell that overlaps the state boundary, whichever state it is filed under (border quads
+# are often named for and filed under the neighbouring state).
 db = sqlite3.connect(os.path.join(work, "catalog", "htmc.sqlite"))
-cells = sorted({(round(w * 8) / 8, round(s * 8) / 8) for w, s in db.execute(
-    "select west, south from sheets where state = ? and grid_size like '7.5%'", (a.state,))})
+cells = {(round(w * 8) / 8, round(s * 8) / 8) for w, s in db.execute(
+    "select west, south from sheets where state = ? and grid_size like '7.5%'", (a.state,))}
+n_primary = len(cells)
+region = os.path.expanduser(a.region) if a.region else os.path.join(work, "regions", a.state.lower().replace(" ", "_") + ".geojson")
+if os.path.exists(region):
+    g = json.load(open(region))
+    geoms = [f["geometry"] for f in g["features"]] if "features" in g else [g]
+    rings = [poly[0] for gm in geoms for poly in (gm["coordinates"] if gm["type"] == "MultiPolygon" else [gm["coordinates"]])]
+
+    def inside(x, y):
+        c = False
+        for r in rings:
+            for i in range(len(r) - 1):
+                (x1, y1), (x2, y2) = r[i], r[i + 1]
+                if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+                    c = not c
+        return c
+
+    verts = [p for r in rings for p in r]
+    xs, ys = [p[0] for p in verts], [p[1] for p in verts]
+
+    def overlaps(w, s, n=8):
+        if any(inside(w + (i + 0.5) / n * 0.125, s + (j + 0.5) / n * 0.125) for i in range(n) for j in range(n)):
+            return True
+        return any(w < x < w + 0.125 and s < y < s + 0.125 for x, y in verts)  # sliver: boundary vertex in the cell
+
+    border = {(round(w * 8) / 8, round(s * 8) / 8) for (w, s) in db.execute(
+        "select west, south from sheets where grid_size like '7.5%' and west > ? and west < ? and south > ? and south < ?",
+        (min(xs) - 0.2, max(xs) + 0.2, min(ys) - 0.2, max(ys) + 0.2))}
+    cells |= {c for c in border - cells if overlaps(*c)}
+else:
+    log(f"no boundary file {region}: using cells filed under {a.state} only")
+cells = sorted(cells)
 log(f"{a.state}: {len(cells)} cells")
+log(f"  ({n_primary} filed under {a.state}, {len(cells) - n_primary} border cells filed under neighbouring states)")
 
 blocks = {}
 for w, s in cells:
