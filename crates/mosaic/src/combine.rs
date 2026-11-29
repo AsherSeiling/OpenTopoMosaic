@@ -30,7 +30,7 @@ fn buildvrt(gdal: &Gdal, list: &Path, inputs: &[PathBuf], out: &Path) -> Result<
 }
 
 /// Combine the (epoch, band) layer of every block. `blocks` = (layout, plan) per block.
-pub fn combine_layer(gdal: &Gdal, fix_px: i64, out: &Layout, epoch: &str, band: &str, blocks: &[(Layout, Plan)]) -> Result<CombinedLayer> {
+pub fn combine_layer(gdal: &Gdal, fix_px: i64, jpeg_quality: u8, out: &Layout, epoch: &str, band: &str, blocks: &[(Layout, Plan)]) -> Result<CombinedLayer> {
     use rayon::prelude::*;
     let mut cogs = Vec::new();
     let mut block_of: BTreeMap<u64, usize> = BTreeMap::new();
@@ -101,6 +101,108 @@ pub fn combine_layer(gdal: &Gdal, fix_px: i64, out: &Layout, epoch: &str, band: 
         buildvrt(gdal, &list, &all, &vrt)?;
     }
     write_json(&out.report(&format!("seams_{epoch}_{band}")), &results)?;
+    let mut inputs = cogs.clone();
+    inputs.extend(patches.iter().cloned());
+    build_overviews(gdal, &vrt, &inputs, jpeg_quality)?;
     tracing::info!(epoch, band, blocks = cogs.len(), cross_seams = results.len(), "blocks combined");
     Ok(CombinedLayer { epoch: epoch.into(), band: band.into(), blocks: cogs.len(), sheets: ids.len(), cross_seams: results.len(), vrt: vrt.display().to_string(), bytes })
+}
+
+/// Bump when the overview recipe changes so `combine` rebuilds the external overviews.
+pub const OVR_VERSION: u32 = 1;
+
+/// Overview levels (factors of 2) until the longer side is at most 256 px.
+pub fn overview_levels(w: i64, h: i64) -> Vec<i64> {
+    let mut v = Vec::new();
+    let mut f = 2;
+    while w.max(h) / (f / 2) > 256 {
+        v.push(f);
+        f *= 2;
+    }
+    v
+}
+
+/// External overviews (`<vrt>.ovr`) built from the final combined VRT, i.e. after the
+/// cross-block seam patches are layered on top, so zoomed-out views show the repaired seams
+/// instead of each block COG's own (pre-repair) internal overviews. Average resampling, JPEG at
+/// the COG quality. Skipped when the VRT text and every input's size/mtime are unchanged.
+fn build_overviews(gdal: &Gdal, vrt: &Path, inputs: &[PathBuf], jpeg_quality: u8) -> Result<()> {
+    let stamp_of = |p: &Path| -> (String, u64, u64) {
+        let m = std::fs::metadata(p).ok();
+        let len = m.as_ref().map_or(0, |m| m.len());
+        let t = m
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        (p.display().to_string(), len, t)
+    };
+    let text = std::fs::read_to_string(vrt)?;
+    let stamps: Vec<_> = inputs.iter().map(|p| stamp_of(p)).collect();
+    let hash = histopo_core::hash::hash_json(&(OVR_VERSION, jpeg_quality, &text, &stamps));
+    let ovr = PathBuf::from(format!("{}.ovr", vrt.display()));
+    let hash_path = PathBuf::from(format!("{}.ovr.hash", vrt.display()));
+    if ovr.exists() && std::fs::read_to_string(&hash_path).is_ok_and(|h| h.trim() == hash) {
+        tracing::info!(vrt = %vrt.display(), "overviews up to date");
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&ovr);
+    let _ = std::fs::remove_file(&hash_path);
+    let info = gdal.info_json(vrt)?;
+    let (w, h) = (
+        info["size"][0].as_i64().unwrap_or(0),
+        info["size"][1].as_i64().unwrap_or(0),
+    );
+    let levels = overview_levels(w, h);
+    if levels.is_empty() {
+        return Ok(());
+    }
+    let q = jpeg_quality.to_string();
+    let mut args: Vec<std::ffi::OsString> = [
+        "-q",
+        "-ro",
+        "-r",
+        "average",
+        "--config",
+        "COMPRESS_OVERVIEW",
+        "JPEG",
+        "--config",
+        "JPEG_QUALITY_OVERVIEW",
+        &q,
+        "--config",
+        "INTERLEAVE_OVERVIEW",
+        "PIXEL",
+        "--config",
+        "BIGTIFF_OVERVIEW",
+        "IF_SAFER",
+        "--config",
+        "GDAL_NUM_THREADS",
+        "ALL_CPUS",
+        "--config",
+        "GDAL_CACHEMAX",
+        "2048",
+    ]
+    .iter()
+    .map(Into::into)
+    .collect();
+    args.push(vrt.as_os_str().to_owned());
+    args.extend(levels.iter().map(|l| l.to_string().into()));
+    if let Err(e) = gdal.run("gdaladdo", &args) {
+        let _ = std::fs::remove_file(&ovr);
+        return Err(e).with_context(|| format!("gdaladdo {}", vrt.display()));
+    }
+    std::fs::write(&hash_path, hash)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod ovr_tests {
+    use super::overview_levels;
+
+    #[test]
+    fn levels_stop_at_256() {
+        assert_eq!(overview_levels(256, 100), Vec::<i64>::new());
+        assert_eq!(overview_levels(1024, 512), vec![2, 4]);
+        // Tennessee: 402176 px wide -> down to 196 px (factor 2048)
+        assert_eq!(*overview_levels(402176, 108032).last().unwrap(), 2048);
+    }
 }

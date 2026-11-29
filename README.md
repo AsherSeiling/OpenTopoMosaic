@@ -232,7 +232,7 @@ or replaced on its own. The CLI pipelines **fetch and clip** (a bounded channel;
   **real line-drawn topo**, not a 2000s photo-image map.
 - **Epochs:** `latest` (currently the only one built), `earliest`, `decade`, or `series` (latest
   edition within a `from`/`to` year window, nearest edition where a cell has none; see
-  `configs/tn_series.toml`). Epochs always use
+  `configs/tn_1950s.toml`). Epochs always use
   **`date_on_map`**; the imprint year only breaks ties between reprints.
 - **Duplicate scans** of one edition: the scan with the **woodland green plate** wins (a cheap
   probe of the overview, cached in `catalog/woodland.json`). This avoids black-and-white or
@@ -665,9 +665,9 @@ cargo build --release
   duplicate-content QA checks now catch this automatically: exclusions are kept in
   `<work>/catalog/content_check.json` (shared by every AOI) and the next edition is used. A scan
   whose title cannot be read and whose map lies outside every area built can still slip through.
-- **Block edges at small scales:** at whole-state zoom levels a faint line can show along block
-  boundaries, because the block COG overviews predate the cross-block seam repair. Full
-  resolution and regional zooms are clean.
+- **Block edges at small scales:** fixed. `combine` now builds external overviews
+  (`<vrt>.ovr`, average, JPEG at the COG quality) from the final seam-repaired VRT, so zoomed-out
+  views no longer use each block COG's own pre-repair overviews. Delete the `.ovr` to fall back.
 - **Platform:** developed and tested on macOS. Linux should work with GDAL + PROJ grids
   installed.
 

@@ -30,6 +30,7 @@ at the time of writing and finishes around 17:30 on 2026-11-28. Check that
 | `~/histopo-work/tn/histopo_latest_24k_tn.vrt` | **The statewide mosaic.** GDAL VRT, EPSG:3857, 402176 × 108032 px, RGB plus mask. References the 32 block COGs below. |
 | `~/histopo-work/tn_w*_*/histopo_latest_24k_tn_w*.tif` | 32 block COGs (1° × 0.5° each), about 12.2 GB total. Cloud Optimized GeoTIFF, GoogleMapsCompatible tiling, JPEG q85, internal mask, overviews. |
 | `~/histopo-work/tn/vrt/` | Cross-block seam patches referenced by the VRT. The VRT needs them. |
+| `~/histopo-work/tn/histopo_latest_24k_tn.vrt.ovr` | Overviews of the seam-repaired VRT (built by `combine` from the next build on). Tile from the VRT so they are used. |
 | `~/histopo-work/tn/footprints.gpkg` | 703 quad footprints (EPSG:3857, layer `footprints`). |
 | `~/histopo-work/tn/shapefiles/frames.shp.zip` | Richer per-quad frame attributes (see below). |
 | `~/histopo-work/tn/shapefiles/quads_all.shp.zip`, `seams.shp.zip` | Every candidate edition per cell, and seam lines. |

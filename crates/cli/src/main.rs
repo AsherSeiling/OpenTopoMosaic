@@ -248,7 +248,7 @@ fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
     let mut layers = Vec::new();
     let mut done = Vec::new();
     for (epoch, band) in &keys {
-        let r = histopo_mosaic::combine::combine_layer(&gdal, fix_px, &ctx.layout, epoch, band, &blocks)?;
+        let r = histopo_mosaic::combine::combine_layer(&gdal, fix_px, ctx.cfg.mosaic.jpeg_quality, &ctx.layout, epoch, band, &blocks)?;
         println!("[combine] {epoch}/{band}: {} blocks, {} sheets, {} cross-block seams repaired, {:.1} GB of COGs -> {}", r.blocks, r.sheets, r.cross_seams, r.bytes as f64 / 1e9, r.vrt);
         layers.push(histopo_publish::PublishedLayer { epoch: epoch.clone(), band: band.clone(), path: r.vrt.clone(), visible_below: ctx.cfg.band(band).and_then(|b| b.visible_below) });
         done.push(r);
