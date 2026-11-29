@@ -126,6 +126,13 @@ fn variants(name: &str) -> Vec<String> {
 }
 
 /// Judge OCR text of a scan's title/corner against the catalog `name`.
+/// Consonant skeleton of a compacted name (vowels and Y dropped): catalog spellings that differ
+/// only in vowels ("Colemen Gap" / "COLEMAN GAP" / "COLMAN GAP") share it, while different quads
+/// one consonant apart (Clifton / Clinton) do not.
+fn skeleton(s: &str) -> String {
+    s.chars().filter(|c| !"AEIOUY".contains(*c)).collect()
+}
+
 pub fn judge(name: &str, text: &str) -> (Verdict, String) {
     let t = compact(text);
     if variants(name).iter().any(|v| v.len() >= 2 && t.contains(v.as_str())) {
@@ -137,6 +144,11 @@ pub fn judge(name: &str, text: &str) -> (Verdict, String) {
         let cand = u[..i].trim().trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
         let c = compact(&cand);
         if c.len() >= 3 && t.matches(c.as_str()).count() >= 2 {
+            // a spelling variant of the catalog name (e.g. catalog "Colemen Gap", map title
+            // "COLEMAN GAP") is the same quad, not a different one
+            if variants(name).iter().any(|v| skeleton(v).len() >= 4 && skeleton(v) == skeleton(&c)) {
+                return (Verdict::Match, cand);
+            }
             return (Verdict::Mismatch, cand);
         }
     }
@@ -337,6 +349,11 @@ mod tests {
         let t = "UNITED STATES\nCLINTON QUADRANGLE\nTENNESSEE-ANDERSON CO.\n(NORRIS 137-NE)\nCLINTON, TENN.\nN3600-W8407.5/7.5\n";
         assert_eq!(judge("Clifton", t), (Verdict::Mismatch, "CLINTON".into()));
         assert_eq!(judge("Clinton", t).0, Verdict::Match);
+        // catalog misspelling: vowel-only differences are the same quad
+        let c = "COLEMAN GAP QUADRANGLE\nTENNESSEE\nCOLEMAN GAP, TENN.";
+        assert_eq!(judge("Colemen Gap", c).0, Verdict::Match);
+        assert_eq!(judge("Colemen Gap", "COLMAN GAP QUADRANGLE\nCOLMAN GAP").0, Verdict::Match);
+        assert_eq!(judge("Cedar Creek", "CEDAR GROVE QUADRANGLE\nCEDAR GROVE, TENN.").0, Verdict::Mismatch);
         // spacing / abbreviations
         assert_eq!(judge("Mc Cloud", "McCLOUD QUADRANGLE\nMcCLOUD, TENN.").0, Verdict::Match);
         assert_eq!(judge("Mount Guyot", "MT. GUYOT QUADRANGLE").0, Verdict::Match);

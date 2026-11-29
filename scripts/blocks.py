@@ -28,6 +28,7 @@ ap.add_argument("--prune", action="store_true", help="delete clipped sheets afte
 ap.add_argument("--peak-mb-per-sheet", type=float, default=180.0)
 ap.add_argument("--bin", default="target/release/histopo")
 ap.add_argument("--dry-run", action="store_true")
+ap.add_argument("--plan-only", action="store_true", help="only run `histopo plan` per block (selection catalog, no downloads or build) and skip combine")
 a = ap.parse_args()
 
 work = os.path.expanduser(a.work)
@@ -118,7 +119,8 @@ for i, key in enumerate(order):
         continue
     log(f"block {i + 1}/{len(order)} {aoi}: {len(cs)} cells (area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB)")
     t0 = time.time()
-    r = subprocess.run([binary, "run", "--config", cfg, "--resume"], capture_output=True, text=True)
+    cmd = [binary, "plan", "--config", cfg] if a.plan_only else [binary, "run", "--config", cfg, "--resume"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
     tail = [l for l in r.stdout.splitlines() if l.startswith("[")]
     log(f"  exit {r.returncode} in {time.time() - t0:.0f}s")
     for l in tail:
@@ -129,7 +131,7 @@ for i, key in enumerate(order):
     configs.append(cfg)
     done.append(aoi)
 
-if configs and not a.dry_run:
+if configs and not a.dry_run and not a.plan_only:
     combined = make_config(a.name, "47")
     log(f"combining {len(configs)} blocks -> {a.name}")
     r = subprocess.run([binary, "combine", "--config", combined, "--blocks", *configs], capture_output=True, text=True)

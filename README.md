@@ -179,6 +179,12 @@ python3 scripts/blocks.py --state Tennessee --name tn --template configs/putnam.
 - `--min-free-gb` (default 50) stops before a block would leave less free space on the work
   volume; `--budget-gb` optionally caps the area's total size (default 0 = no cap). Both checks
   run before every block.
+- `--plan-only` runs only the selection per block (no downloads). `scripts/merge_plans.py` then
+  merges the block plans into one catalog (`<work>/<name>/catalog_<epoch>.{csv,json,md}`), e.g.
+  `--name tn50s --epoch 1950s --from 1950 --to 1959 --compare tn` for the 1950s series
+  (template `configs/tn_1950s.toml`).
+- `scripts/progress.py --name <name> [--pid N] [--open]` shows a live progress bar for a block
+  build (percent, time left, current block and stage, blocks completed).
 - The work directory can live on another drive: make `~/histopo-work` a symlink to it (or pass
   `--work`). `blocks.py` stops with a clear message if the drive is not mounted.
 - `--start lon,lat` builds outward from a point, so you see results near it first.

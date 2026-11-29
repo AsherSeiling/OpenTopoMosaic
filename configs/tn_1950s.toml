@@ -1,0 +1,61 @@
+# histopo — Tennessee 1950s template (AOI below is replaced per block by scripts/blocks.py)
+# Use a separate block prefix (e.g. --name tn50s) so the latest-edition blocks are untouched.
+work_dir = "~/histopo-work"
+
+[aoi]
+name = "putnam"
+geoid = "47141"
+
+[catalog]
+bulk_url = "https://thor-f5.er.usgs.gov/ngtoc/metadata/misc/topomaps_all.zip"
+tnm_api_url = "https://tnmaccess.nationalmap.gov/api/v1/products"
+max_age_days = 30
+
+# Goal: seamless 7.5' x 7.5' (1:24,000-class) quads, latest edition per cell, visible at every
+# scale (no zoom-out cutoff; COG overviews serve small scales). Year availability per region:
+# scripts/years.py -- no single year/decade is complete in Putnam/UC/TN/CONUS, so latest only.
+[[bands]]
+name = "24k"
+scales = [20000, 21120, 24000, 25000, 30000, 31680]
+grid_sizes = ["7.5 X 7.5 Minute"]
+# map types never used (default): aerial-photo editions and planimetric (no contours)
+# exclude_variations = ["OrthophotoQuad", "OrthophotoMap", "Planimetric"]
+
+# Most common map series in Tennessee: the 1950s survey (409 of 703 7.5' cells; index in
+# <work>/tn/series/editions_index.json). Latest edition within the window per cell; cells
+# without one get the edition closest in age (older or newer; an equal-distance tie goes to
+# the newer one).
+[[epochs]]
+name = "1950s"
+rule = "series"
+from = 1950
+to = 1959
+
+[fetch]
+concurrency = 16
+keep_downloads = true    # raw scans kept: colour + distortion are computed from them, so rebuilds skip the download
+retries = 4
+timeout_secs = 600
+max_pending = 32        # fetch+clip pipelined: at most this many raw files waiting for clip
+
+[clip]
+jobs = 4
+threads_per_job = 2
+resampling = "auto"   # bilinear near 1:1 (sharp, ~= cubic, 9x faster), average when downsampling >1.2x
+densify = 100
+upsample_tolerance = 0.10   # allow target pixel up to 10% finer than native: 24k -> z16 (2.39 m vs 2.52 native), 100k -> z14
+
+[mosaic]
+jpeg_quality = 85
+prune_clipped = false   # keep clipped sheets during Putnam trials so colour/seam changes rerun only the mosaic (~1.3 GB); turn on for big AOIs
+
+[qa]
+white_threshold = 235
+collar_max_px = 1
+offset_max_px = 2.0
+seam_max_px = 1
+
+[mosaic.color]
+enabled = true     # correct every sheet to the USGS symbol-sheet standard in clip (white balance, then levels)
+# paper = [255, 255, 255]   # standard paper white (default: USGS symbol sheet)
+# ink = [35, 31, 32]        # standard line-work black (default: USGS symbol sheet)

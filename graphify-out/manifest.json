@@ -372,9 +372,9 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1795991077.233947,
-    "seen": 1795991078.726072,
-    "ast_hash": "1e5da9c47b8f719431abb448bcbee5da",
+    "mtime": 1795991384.3664534,
+    "seen": 1795991385.705247,
+    "ast_hash": "6e0f2287369861599b27d723346490bf",
     "semantic_hash": ""
   },
   "docs/website_handoff.md": {
@@ -384,15 +384,21 @@
     "semantic_hash": ""
   },
   "crates/core/src/content.rs": {
-    "mtime": 1795991021.7993178,
-    "seen": 1795991078.725773,
-    "ast_hash": "2ef59b32504ff71982741168cdb6ea60",
+    "mtime": 1795991293.2015002,
+    "seen": 1795991385.704523,
+    "ast_hash": "9b660e0bcabc3b93c061190dfe5d4841",
     "semantic_hash": ""
   },
   "scripts/merge_plans.py": {
     "mtime": 1795990280.1180909,
     "seen": 1795991078.725991,
     "ast_hash": "d8e01d67d416a67ab590cd82cd7dd1a2",
+    "semantic_hash": ""
+  },
+  "scripts/progress.py": {
+    "mtime": 1795991189.611373,
+    "seen": 1795991385.705173,
+    "ast_hash": "781a27cca29339c6c90655e444b7a558",
     "semantic_hash": ""
   }
 }
