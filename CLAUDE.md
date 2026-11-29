@@ -59,6 +59,12 @@ edition: the one with the woodland green plate wins (probe cached in
 (every GDAL call with timing), zipped shapefiles `<aoi>/shapefiles/{frames,quads_all,seams}
 .shp.zip`, and the report as PDF + MD + JSON (history in `reports/history/`).
 
+Content checks (`core::content`): plan OCRs each pick's title block (tesseract, else macOS Vision
+helper in `catalog/bin/`) and excludes scans titled as another quad (e.g. TN_Clifton_148996 =
+Clinton); after QA, fingerprints (48x60 high-pass) are compared across everything built and
+duplicates whose title isn't confirmed are excluded + one re-plan pass. Store:
+`catalog/content_check.json`, `catalog/fingerprints.json`; report `reports/content.json`.
+
 Grid lines: printed 1000 m UTM grids (later reprints) are found from the known grid geometry
 (strip reads only, 4 probe lines first) and filled edge-directed (`grid.rs`,
 `mosaic.remove_grid`). Seams also report the feature jog across each edge (`jog_px`).

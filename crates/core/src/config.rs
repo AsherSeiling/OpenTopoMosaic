@@ -230,10 +230,17 @@ pub struct QaConfig {
     pub offset_max_px: f64,
     /// Fail if gaps or overlaps between neighbouring sheets exceed this many px.
     pub seam_max_px: u32,
+    /// Read each selected scan's title block (OCR) and exclude scans titled as another quad.
+    #[serde(default = "default_true")]
+    pub title_check: bool,
+    /// Compare every clipped sheet with every other one built (shared fingerprint store) and
+    /// exclude scans that duplicate another quad's map.
+    #[serde(default = "default_true")]
+    pub duplicate_check: bool,
 }
 impl Default for QaConfig {
     fn default() -> Self {
-        Self { white_threshold: 235, collar_max_px: 1, offset_max_px: 2.0, seam_max_px: 1 }
+        Self { white_threshold: 235, collar_max_px: 1, offset_max_px: 2.0, seam_max_px: 1, title_check: true, duplicate_check: true }
     }
 }
 

@@ -30,9 +30,9 @@
     "semantic_hash": ""
   },
   "crates/cli/src/main.rs": {
-    "mtime": 1795856500.3744373,
-    "seen": 1795882935.999417,
-    "ast_hash": "09452c9df3b3c297de93bcf563c2867b",
+    "mtime": 1795911526.2814457,
+    "seen": 1795911660.50368,
+    "ast_hash": "26471591afa8d9d0d05333768c07a40e",
     "semantic_hash": ""
   },
   "crates/cli/src/summary.rs": {
@@ -66,9 +66,9 @@
     "semantic_hash": ""
   },
   "crates/core/src/config.rs": {
-    "mtime": 1795908445.380864,
-    "seen": 1795910058.106297,
-    "ast_hash": "4c51cb33921bb4abbb41bfdc8459168d",
+    "mtime": 1795911473.765139,
+    "seen": 1795911660.503786,
+    "ast_hash": "14bdb906462f9fd030c20bc4341ac21b",
     "semantic_hash": ""
   },
   "crates/core/src/gdal.rs": {
@@ -90,9 +90,9 @@
     "semantic_hash": ""
   },
   "crates/core/src/lib.rs": {
-    "mtime": 1795892939.8565652,
-    "seen": 1795894500.241187,
-    "ast_hash": "ab7f882920af09a8272e8f2a06473616",
+    "mtime": 1795911431.162439,
+    "seen": 1795911660.503859,
+    "ast_hash": "94e155bbae950bb9a62b3e3b3e8458dd",
     "semantic_hash": ""
   },
   "crates/core/src/model.rs": {
@@ -300,9 +300,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1795902191.9747348,
-    "seen": 1795902194.2106419,
-    "ast_hash": "5da791e54768ec753f8fd21d54bee831",
+    "mtime": 1795911611.6532247,
+    "seen": 1795911660.5044138,
+    "ast_hash": "0554ca9617bc164c42faec54ae09f4ed",
     "semantic_hash": ""
   },
   "docs/BACKLOG.md": {
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "docs/specs/qa.md": {
-    "mtime": 1795819489.8161957,
-    "seen": 1795882935.999462,
-    "ast_hash": "b4a0889925444ed2bec15065bc4c0e59",
+    "mtime": 1795911611.679219,
+    "seen": 1795911660.504508,
+    "ast_hash": "73ce3a90ceff0be8dc5eb07b0ba9956d",
     "semantic_hash": ""
   },
   "docs/specs/report.md": {
@@ -372,15 +372,21 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1795910056.643986,
-    "seen": 1795910058.1069682,
-    "ast_hash": "3f875689b51d6516c0df95ad69137205",
+    "mtime": 1795911611.652615,
+    "seen": 1795911660.504415,
+    "ast_hash": "092cbc8ce7b67e6f7ca6b60195a56bc6",
     "semantic_hash": ""
   },
   "docs/website_handoff.md": {
     "mtime": 1795906414.8364806,
     "seen": 1795907772.689996,
     "ast_hash": "bb332abda3b0fc0bd19f004d77a82bad",
+    "semantic_hash": ""
+  },
+  "crates/core/src/content.rs": {
+    "mtime": 1795911473.7654524,
+    "seen": 1795911660.503788,
+    "ast_hash": "2ef59b32504ff71982741168cdb6ea60",
     "semantic_hash": ""
   }
 }

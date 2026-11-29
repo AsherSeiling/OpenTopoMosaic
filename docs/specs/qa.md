@@ -102,3 +102,16 @@ Failed sheet (not in qa_accept) → Quarantine.add(id, "qa", <first failing chec
   sheet_a_shifted (georef +300 m in x, i.e. ~4 px at z11) → collar on W > 1 → fails "collar",
   run_qa quarantines it, thumbnail exists, qa.json written. With qa_accept → accepted_override,
   not quarantined.
+
+### Content checks (2026-11-28)
+- Title block (plan stage, `qa.title_check`): OCR of the top-right title (x 45-100%, y 0-5.5%)
+  and bottom-right corner label (x 55-100%, y 91.5-100%) of the raw scan (local download, else
+  windowed /vsicurl/ read). Match = catalog name (MOUNT/MT, SAINT/ST, FORT/FT, MOUNTAIN/MTN
+  variants) in the text; Mismatch = a different "<NAME> QUADRANGLE" read at least twice;
+  else Uncertain (kept). Mismatches go to `catalog/content_check.json` `excluded` and the plan is
+  rebuilt (up to 5 rounds). Verdicts cached per scan (`TITLE_VERSION`).
+- Duplicate content (after QA, `qa.duplicate_check`): 48x60 grey, minus 7x7 box blur, 4 px
+  margin dropped, i8; Pearson >= 0.5 against any stored fingerprint of another cell is a pair.
+  Tennessee: copied map 0.865, best different-quad pair 0.152. The scan whose title is not
+  `Match` is excluded (if exactly one is confirmed), then one Plan/Fetch/Clip/QA pass; otherwise
+  counted for review (exit 1). Pruned sheets are fingerprinted from the layer COG window.

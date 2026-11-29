@@ -281,6 +281,7 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
         let mut queue: Vec<Stage> = stages.to_vec();
         let mut resume = resume;
         let mut restored = false;
+        let mut replanned = false;
         let mut i = 0;
         while i < queue.len() {
             let stage = queue[i];
@@ -328,7 +329,22 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
             let g0 = histopo_core::gdal::tool_stats();
             tracing::info!("== stage {} ==", stage.name());
             match run_stage(ctx, stage, resume) {
-                Ok((issues, mut note)) => {
+                Ok((mut issues, mut note)) => {
+                    if stage == Stage::Qa && ctx.cfg.qa.duplicate_check {
+                        match duplicate_check(ctx) {
+                            Ok(d) => {
+                                note.push_str(&format!("; duplicates: {} fingerprinted, {} pairs, {} excluded, {} for review", d.fingerprinted, d.pairs.len(), d.excluded.len(), d.review));
+                                issues += d.review;
+                                if d.replan && !replanned {
+                                    replanned = true;
+                                    resume = true;
+                                    note.push_str("; re-planning without the excluded scans");
+                                    queue.splice(i + 1..i + 1, [Stage::Plan, Stage::Fetch, Stage::Clip, Stage::Qa]);
+                                }
+                            }
+                            Err(e) => tracing::warn!("duplicate check failed: {e:#}"),
+                        }
+                    }
                     if stage == Stage::Mosaic {
                         let rep: histopo_mosaic::MosaicReport = read_json(&ctx.layout.report("mosaic"))?;
                         if !rep.needs_restore.is_empty() {
@@ -515,7 +531,15 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     }
     let cat = histopo_catalog::Catalog::open(&layout.catalog_db())?;
     let candidates = cat.query_bbox(&aoi.bbox)?;
-    let ov = Overrides::load_or_init(&layout.overrides())?;
+    let mut ov = Overrides::load_or_init(&layout.overrides())?;
+    // Scans found to be another quad (title / duplicate checks, shared by every AOI).
+    let mut store = histopo_core::content::ContentStore::load(layout);
+    for (id, why) in &store.excluded {
+        if candidates.iter().any(|c| c.scan_id == *id) {
+            tracing::info!(scan_id = id, "excluded by content check: {why}");
+        }
+        ov.blacklist.push(*id);
+    }
     // Scans of one edition: always prefer the one with the woodland tint. Shares are measured
     // once per scan (windowed remote read) and cached for every AOI.
     let cache_path = layout.catalog_dir().join("woodland.json");
@@ -551,6 +575,59 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
         let shares: Vec<String> = group.iter().map(|s| format!("{}={:.3}", s.scan_id, woodland.get(&s.scan_id).copied().unwrap_or(f64::NAN))).collect();
         tracing::info!(map = %group[0].map_name, year = ?group[0].date_on_map, picked = pick, "edition twins: woodland shares {}", shares.join(" "));
     }
+    let mut title_note = String::new();
+    if cfg.qa.title_check {
+        match histopo_core::content::ocr_backend(layout) {
+            Some(ocr) => {
+                use rayon::prelude::*;
+                let gdal = Gdal::detect()?;
+                let tmp = layout.reports_dir().join("tmp_title");
+                let mut tried = std::collections::HashSet::new();
+                let (mut read, mut mismatched) = (0usize, 0usize);
+                for _round in 0..5 {
+                    let todo: Vec<histopo_core::Sheet> = plan.sheets.values().filter(|s| store.title(s.scan_id).is_none() && !tried.contains(&s.scan_id)).cloned().collect();
+                    if todo.is_empty() {
+                        break;
+                    }
+                    let res: Vec<(u64, String, Result<histopo_core::content::TitleCheck>)> = todo
+                        .par_iter()
+                        .map(|s| {
+                            let local = layout.download_path(s.scan_id);
+                            let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
+                            (s.scan_id, s.map_name.clone(), histopo_core::content::title_check(&gdal, &ocr, &src, &s.map_name, &tmp))
+                        })
+                        .collect();
+                    let mut new_excl = 0;
+                    for (id, name, r) in res {
+                        tried.insert(id);
+                        match r {
+                            Ok(t) => {
+                                read += 1;
+                                if t.verdict == histopo_core::content::Verdict::Mismatch {
+                                    let why = format!("title reads \"{} QUADRANGLE\", catalog says {name}", t.read);
+                                    tracing::warn!(scan_id = id, "{why}: excluded, next edition used");
+                                    store.excluded.insert(id, why);
+                                    ov.blacklist.push(id);
+                                    new_excl += 1;
+                                }
+                                store.titles.insert(id, t);
+                            }
+                            Err(e) => tracing::warn!(scan_id = id, "title check failed: {e:#}"),
+                        }
+                    }
+                    store.save(layout)?;
+                    mismatched += new_excl;
+                    if new_excl == 0 {
+                        break;
+                    }
+                    (plan, cov) = histopo_select::build_plan_with(cfg, &aoi, &candidates, &ov, &woodland)?;
+                }
+                let _ = std::fs::remove_dir_all(&tmp);
+                title_note = format!("; titles: {read} read ({}), {mismatched} mismatched", ocr.name());
+            }
+            None => tracing::warn!("title check skipped: no OCR backend (install tesseract)"),
+        }
+    }
     write_json(&layout.plan_json(), &plan)?;
     write_report(layout, "coverage", &cov)?;
     let published: Vec<String> = plan.layers.iter().filter(|l| l.publish).map(|l| format!("{}/{}", l.epoch, l.band)).collect();
@@ -569,13 +646,125 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     Ok((
         0,
         format!(
-            "{} candidates -> {} sheets, {}/{} layers published",
+            "{} candidates -> {} sheets, {}/{} layers published{title_note}",
             candidates.len(),
             plan.sheets.len(),
             published.len(),
             plan.layers.len()
         ),
     ))
+}
+
+#[derive(Serialize, Default)]
+struct DupPair {
+    a: u64,
+    a_name: String,
+    b: u64,
+    b_name: String,
+    similarity: f64,
+    action: String,
+}
+
+#[derive(Serialize, Default)]
+struct DupReport {
+    fingerprinted: usize,
+    pairs: Vec<DupPair>,
+    excluded: Vec<u64>,
+    review: usize,
+    #[serde(skip)]
+    replan: bool,
+}
+
+/// Fingerprint this plan's sheets (clip, or the layer COG window once pruned), compare them with
+/// every fingerprint in the shared store, and exclude the scan of a duplicate pair whose title
+/// does not confirm its own name. Writes reports/content.json.
+fn duplicate_check(ctx: &mut Ctx) -> Result<DupReport> {
+    use histopo_core::content::{self, Verdict};
+    use rayon::prelude::*;
+    let plan = ctx.plan()?;
+    let layout = ctx.layout.clone();
+    let gdal = ctx.gdal()?.clone();
+    let mut store = content::ContentStore::load(&layout);
+    let tmp = layout.reports_dir().join("tmp_fp");
+    let todo: Vec<&histopo_core::Sheet> = plan.sheets.values().filter(|s| !store.fingerprints.contains_key(&s.scan_id)).collect();
+    let layers: Vec<(String, String)> = plan.layers.iter().filter(|l| l.publish).map(|l| (l.epoch.clone(), l.band.clone())).collect();
+    let made: Vec<(u64, Result<Vec<i8>>)> = todo
+        .par_iter()
+        .map(|s| {
+            let band = plan.sheet_band.get(&s.scan_id).cloned().unwrap_or_default();
+            let clip = layout.clipped_path(&band, s.scan_id);
+            let r = if clip.is_file() {
+                content::fingerprint(&gdal, &clip, None, &tmp)
+            } else {
+                // pruned: the sheet's window of a layer mosaic that contains it
+                let cog = layers.iter().filter(|(_, b)| *b == band).map(|(e, b)| layout.cog_path(e, b)).find(|p| p.is_file());
+                match cog {
+                    Some(c) => content::fingerprint(&gdal, &c, Some(&s.bounds), &tmp),
+                    None => Err(anyhow::anyhow!("no clip or mosaic to fingerprint")),
+                }
+            };
+            (s.scan_id, r)
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut rep = DupReport::default();
+    for (id, r) in made {
+        match r {
+            Ok(v) => {
+                let s = &plan.sheets[&id];
+                store.fingerprints.insert(id, content::Fingerprint { cell: s.cell_key(), name: s.map_name.clone(), v: content::encode(&v) });
+                rep.fingerprinted += 1;
+            }
+            Err(e) => tracing::warn!(scan_id = id, "fingerprint failed: {e:#}"),
+        }
+    }
+    let all: Vec<(u64, String, String, Vec<i8>)> = store.fingerprints.iter().map(|(id, f)| (*id, f.cell.clone(), f.name.clone(), content::decode(&f.v))).collect();
+    let confirmed = |id: u64| store.title(id).is_some_and(|t| t.verdict == Verdict::Match);
+    let mut new_excl: Vec<(u64, String)> = Vec::new();
+    for s in plan.sheets.values() {
+        let Some(me) = all.iter().find(|x| x.0 == s.scan_id) else { continue };
+        for other in all.iter().filter(|x| x.0 != me.0 && x.1 != me.1) {
+            if other.0 < me.0 && plan.sheets.contains_key(&other.0) {
+                continue; // pair already seen from the other side
+            }
+            let sim = content::similarity(&me.3, &other.3);
+            if sim < content::DUP_THRESHOLD {
+                continue;
+            }
+            let (ca, cb) = (confirmed(me.0), confirmed(other.0));
+            let victim = match (ca, cb) {
+                (true, false) => Some(other),
+                (false, true) => Some(me),
+                _ => None,
+            };
+            let action = match victim {
+                Some(v) => {
+                    let keep = if v.0 == me.0 { other } else { me };
+                    new_excl.push((v.0, format!("duplicate of {} ({}), similarity {sim:.2}; title not confirmed", keep.2, keep.0)));
+                    format!("excluded {}", v.0)
+                }
+                None => {
+                    rep.review += 1;
+                    "review: titles do not tell which scan is wrong".into()
+                }
+            };
+            tracing::warn!(a = me.0, b = other.0, sim, "duplicate content: {} vs {}: {action}", me.2, other.2);
+            rep.pairs.push(DupPair { a: me.0, a_name: me.2.clone(), b: other.0, b_name: other.2.clone(), similarity: sim, action });
+        }
+    }
+    for (id, why) in new_excl {
+        if store.excluded.insert(id, why).is_none() {
+            rep.excluded.push(id);
+            if plan.sheets.contains_key(&id) {
+                rep.replan = true;
+            } else {
+                tracing::warn!(scan_id = id, "excluded scan belongs to another AOI: re-run that AOI to replace it");
+            }
+        }
+    }
+    store.save(&layout)?;
+    write_report(&layout, "content", &rep)?;
+    Ok(rep)
 }
 
 fn fetch_jobs(layout: &Layout, plan: &Plan, need: &[u64]) -> Vec<histopo_fetch::FetchJob> {

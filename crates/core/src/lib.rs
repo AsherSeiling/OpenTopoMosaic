@@ -3,6 +3,7 @@
 
 pub mod color;
 pub mod config;
+pub mod content;
 pub mod distortion;
 pub mod gdal;
 pub mod geom;

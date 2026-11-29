@@ -284,6 +284,8 @@ any region, so only `latest` is built. The engine still supports more epochs and
 | CRS mismatch | File datum disagrees with the catalog. |
 | Seams | Gap/overlap in px along every shared edge (`seam_max_px`). |
 | Coverage | Share of the AOI covered per layer vs the publish policy. |
+| **Title block** (plan stage) | The scan is titled as a different quad. The title block and corner label are read by OCR (tesseract if installed, else macOS Vision via a Swift helper compiled on first use). Excluded only when a different "<NAME> QUADRANGLE" is read twice; unreadable titles never exclude. Selection then falls back to the next edition. |
+| **Duplicate content** (after QA) | The sheet's image matches another quad's sheet anywhere ever built (48×60 high-pass fingerprint, shared store, threshold 0.5; different quads score ≤ 0.15, a copied map ≥ 0.8). The scan whose title does not confirm its name is excluded and the AOI is re-planned once; ambiguous pairs are reported for review. |
 
 Failing sheets go to `reports/quarantine.json` with PNG thumbnails in `reports/quarantine/`.
 They are left out of the mosaic unless accepted in `overrides.toml`. QA results of pruned
@@ -495,6 +497,8 @@ white_threshold = 235
 collar_max_px = 1
 offset_max_px = 2.0
 seam_max_px = 1
+# title_check = true                 # OCR the title block, exclude scans titled as another quad
+# duplicate_check = true             # exclude scans whose image duplicates another quad's
 ```
 
 ---
@@ -652,9 +656,10 @@ cargo build --release
 - **Scope:** only the 24k band and the `latest` epoch have been built at scale. The engine
   supports other bands and epochs (see `years.py` for why they're not complete yet).
 - **USGS source errors:** the HTMC occasionally files a scan under the wrong quad. In Tennessee,
-  `TN_Clifton_148996_1968` actually contains the Clinton quadrangle. Such scans are excluded with
-  `blacklist` in that block's `overrides.toml`, and the next edition is used. A statewide check
-  (correlating every sheet's image against every other sheet) found no other duplicates.
+  `TN_Clifton_148996_1968` actually contains the Clinton quadrangle. The title-block and
+  duplicate-content QA checks now catch this automatically: exclusions are kept in
+  `<work>/catalog/content_check.json` (shared by every AOI) and the next edition is used. A scan
+  whose title cannot be read and whose map lies outside every area built can still slip through.
 - **Block edges at small scales:** at whole-state zoom levels a faint line can show along block
   boundaries, because the block COG overviews predate the cross-block seam repair. Full
   resolution and regional zooms are clean.
