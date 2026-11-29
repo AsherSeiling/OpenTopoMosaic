@@ -264,9 +264,9 @@
     "semantic_hash": ""
   },
   "scripts/blocks.py": {
-    "mtime": 1795909364.4747028,
-    "seen": 1795910058.106865,
-    "ast_hash": "dc13102083609a372582554c3875590c",
+    "mtime": 1795921561.2838552,
+    "seen": 1795921583.602797,
+    "ast_hash": "a5b06d7033c0ff7172e96c63d33c10d1",
     "semantic_hash": ""
   },
   "scripts/make_fixtures.sh": {
@@ -300,9 +300,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1795911611.6532247,
-    "seen": 1795911660.5044138,
-    "ast_hash": "0554ca9617bc164c42faec54ae09f4ed",
+    "mtime": 1795921582.1364064,
+    "seen": 1795921583.60288,
+    "ast_hash": "b429cedc0a545f29620cdf578583cea7",
     "semantic_hash": ""
   },
   "docs/BACKLOG.md": {
@@ -372,9 +372,9 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1795911611.652615,
-    "seen": 1795911660.504415,
-    "ast_hash": "092cbc8ce7b67e6f7ca6b60195a56bc6",
+    "mtime": 1795921582.135898,
+    "seen": 1795921583.602881,
+    "ast_hash": "414c0b7b5347b2e075187efb3ab5de7e",
     "semantic_hash": ""
   },
   "docs/website_handoff.md": {

@@ -22,14 +22,17 @@ ap.add_argument("--work", default="~/histopo-work")
 ap.add_argument("--block-w", type=float, default=1.0, help="block width (deg)")
 ap.add_argument("--block-h", type=float, default=0.5, help="block height (deg)")
 ap.add_argument("--start", default="-85.5,36.15", help="lon,lat to build outward from")
-ap.add_argument("--budget-gb", type=float, default=34.0, help="max total size of this area's dirs")
-ap.add_argument("--min-free-gb", type=float, default=6.0)
+ap.add_argument("--budget-gb", type=float, default=0.0, help="max total size of this area's dirs (0 = no limit)")
+ap.add_argument("--min-free-gb", type=float, default=50.0, help="stop before a block would leave less free space on the work volume")
+ap.add_argument("--prune", action="store_true", help="delete clipped sheets after each block's mosaic (for areas whose clips do not fit, e.g. CONUS at ~80 MB/quad); default keeps them so colour/seam changes only re-run the mosaic")
 ap.add_argument("--peak-mb-per-sheet", type=float, default=180.0)
 ap.add_argument("--bin", default="target/release/histopo")
 ap.add_argument("--dry-run", action="store_true")
 a = ap.parse_args()
 
 work = os.path.expanduser(a.work)
+if not os.path.isdir(work):
+    sys.exit(f"work dir {work} not found (external drive not mounted?)")
 cfg_dir = os.path.join(work, f"{a.name}_configs")
 os.makedirs(cfg_dir, exist_ok=True)
 log_path = os.path.join(work, f"{a.name}_blocks.log")
@@ -80,7 +83,7 @@ template = open(a.template).read()
 def make_config(aoi, geoid="00"):
     t = re.sub(r'(?m)^name = ".*"$', f'name = "{aoi}"', template, count=1)
     t = re.sub(r'(?m)^geoid = ".*"$', f'geoid = "{geoid}"', t, count=1)
-    t = re.sub(r"(?m)^prune_clipped = .*$", "prune_clipped = true", t)
+    t = re.sub(r"(?m)^prune_clipped = .*$", f"prune_clipped = {'true' if a.prune else 'false'}", t)
     p = os.path.join(cfg_dir, f"{aoi}.toml")
     open(p, "w").write(t)
     return p
@@ -106,7 +109,7 @@ for i, key in enumerate(order):
                "geometry": {"type": "MultiPolygon", "coordinates": feats}}]}, open(os.path.join(d, "aoi.geojson"), "w"))
     need = len(cs) * a.peak_mb_per_sheet * 1e6
     used, free = area_bytes(), free_bytes()
-    if used + need > a.budget_gb * 1e9 or free - need < a.min_free_gb * 1e9:
+    if (a.budget_gb > 0 and used + need > a.budget_gb * 1e9) or free - need < a.min_free_gb * 1e9:
         log(f"STOP before block {i + 1}/{len(order)} {aoi}: area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB, block needs ~{need / 1e9:.1f} GB")
         break
     if a.dry_run:

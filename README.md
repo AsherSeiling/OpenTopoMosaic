@@ -169,13 +169,18 @@ until its mosaic is written. `scripts/blocks.py` splits the state into **1° × 
 intermediates are deleted after its COG is written. Finally it runs `histopo combine`:
 
 ```bash
-python3 scripts/blocks.py --state Tennessee --name tn --template configs/putnam.toml --budget-gb 34
+python3 scripts/blocks.py --state Tennessee --name tn --template configs/putnam.toml
 ```
 
-- One config per block is generated from the template into `<work>/tn_configs/`, with pruning
-  on and the fixed colour standard.
-- `--budget-gb` caps the total size of the area's directories and `--min-free-gb` (default 6)
-  stops before the disk fills. Both checks run before every block.
+- One config per block is generated from the template into `<work>/tn_configs/`.
+- Clipped sheets are **kept** by default (about 80 MB per quad, about 56 GB for Tennessee), so a
+  later colour or seam change only re-runs the mosaic. Add `--prune` to delete them after each
+  block's mosaic when they won't fit (CONUS would need about 4.2 TB).
+- `--min-free-gb` (default 50) stops before a block would leave less free space on the work
+  volume; `--budget-gb` optionally caps the area's total size (default 0 = no cap). Both checks
+  run before every block.
+- The work directory can live on another drive: make `~/histopo-work` a symlink to it (or pass
+  `--work`). `blocks.py` stops with a clear message if the drive is not mounted.
 - `--start lon,lat` builds outward from a point, so you see results near it first.
 - `--dry-run` prints the block plan.
 - The binary is frozen into `<work>/tn_bin/` so you can keep developing while a build runs.

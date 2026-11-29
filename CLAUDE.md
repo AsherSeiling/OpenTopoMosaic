@@ -120,6 +120,8 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
 - Commit after each crate passes `cargo test -p` + clippy `-D warnings`.
 
 ## Machine notes
+`~/histopo-work` is a symlink to an external APFS drive (moved 2026-11-28; ~1.8 TB free): mount
+it before running. With that space, `blocks.py` keeps clipped sheets by default (`--prune` to drop them).
 `Gdal::detect` prefers a release-build GDAL (Homebrew `/opt/homebrew/bin`, 3.12) over the
 MacPorts debug build (`/opt/local`, ~5-13x slower on LUT/COG); override with
 `HISTOPO_GDAL_BIN`. PROJ grids from Homebrew (`/opt/homebrew/share/proj`). QGIS 4.2 is at /Applications/QGIS-final-4_2_3.app.

@@ -1,7 +1,7 @@
 # Graph Report - TΝ Μosaic  (2026-11-28)
 
 ## Corpus Check
-- 66 files · ~72,129 words
+- 66 files · ~72,305 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 12 file(s) not represented in the graph (top: .tif 4, (none) 2, .toml 2)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `8175152d`
+- Built from commit: `a4c51cac`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -229,6 +229,6 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `fetch/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.07472613458528951 - nodes in this community are weakly interconnected._
 - **Why does `Config` connect `Gdal` to `fetch/src/lib.rs`, `main.rs`, `catalog/src/lib.rs`, `report/src/lib.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `qa/src/lib.rs`, `Sheet`, `tests.rs`, `config.rs`, `ColorConfig`, `result`?**
-  _High betweenness centrality (0.084) - this node is a cross-community bridge._
+  _High betweenness centrality (0.083) - this node is a cross-community bridge._
 - **Should `seams.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.12310606060606061 - nodes in this community are weakly interconnected._
