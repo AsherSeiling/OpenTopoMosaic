@@ -71,8 +71,9 @@ The mosaic is huge (12 GB of COGs), so the site has to serve tiles, not the raw 
   the HTTP user agent is `histopo/0.1`.
 - Never trade quality for speed or size without saying so (e.g. note when tiles are
   recompressed or a zoom level is dropped).
-- Disk is tight: about 11–28 GB free on a 460 GB volume. Check `df -h ~` before writing large
-  tile sets, and ask before deleting anything in `~/histopo-work`.
+- `~/histopo-work` is a symlink to an external drive (about 1.9 TB free), which must be mounted
+  to read the mosaic. Write large tile sets there, not to the internal disk (about 40 GB free).
+  Ask before deleting anything in `~/histopo-work`.
 - GDAL: use the Homebrew build (`/opt/homebrew/bin`, 3.12), not MacPorts (`/opt/local`, much
   slower).
 - Commits: only after `cargo test --workspace` and
