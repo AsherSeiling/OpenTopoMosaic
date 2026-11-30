@@ -145,9 +145,12 @@ class GuiTests(unittest.TestCase):
             self.assertTrue((self.work / "my_test_area" / "aoi.geojson").is_file())
             self.assertTrue((self.work / "my_test_area" / "editions_dataset.csv").is_file())
             self.assertTrue((self.work / "my_test_area" / "editions_dataset.json").is_file())
+            pdf_saved = self.work / "my_test_area" / "reports" / "pdf" / "editions_dataset_report.pdf"
+            self.assertTrue(pdf_saved.is_file())
+            self.assertTrue(pdf_saved.read_bytes().startswith(b"%PDF-1.4"))
             self.assertIn("blacklist = [103]", (self.work / "my_test_area" / "overrides.toml").read_text())
 
-            # /api/dataset CSV download
+            # /api/dataset CSV + PDF download
             ds_req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/dataset",
                 data=json.dumps({**payload, "format": "csv"}).encode(),
@@ -157,6 +160,17 @@ class GuiTests(unittest.TestCase):
             with urllib.request.urlopen(ds_req) as resp:
                 csv_txt = resp.read().decode()
                 self.assertIn("y1954_imp1983", csv_txt)
+
+            pdf_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/dataset",
+                data=json.dumps({**payload, "format": "pdf"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(pdf_req) as resp:
+                pdf_bytes = resp.read()
+                self.assertTrue(pdf_bytes.startswith(b"%PDF-1.4"))
+                self.assertIn(b"%%EOF", pdf_bytes)
         finally:
             srv.shutdown()
             srv.server_close()

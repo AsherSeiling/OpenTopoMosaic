@@ -2,6 +2,7 @@
 //!
 //! Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard failure.
 
+mod clean;
 mod summary;
 
 use anyhow::{bail, Context, Result};
@@ -57,6 +58,24 @@ enum Cmd {
     Publish {
         #[arg(long, value_enum, default_value = "qgis")]
         target: Target,
+    },
+    /// Reclaim wasted disk space and tidy legacy layouts in work_dir.
+    Clean {
+        /// Deduplicate legacy <aoi>/downloads/ into shared <work>/cache/downloads/.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        dedupe_downloads: bool,
+        /// Also scan every AOI directory under work_dir for legacy downloads/.
+        #[arg(long)]
+        all_aois: bool,
+        /// Delete clipped TIFF intermediates of already-built layers (preserves sidecar hashes).
+        #[arg(long)]
+        prune_clipped: bool,
+        /// Remove large external `.vrt.ovr` (+ `.hash`) pyramids when a `.vrt` exists.
+        #[arg(long)]
+        drop_ovr: bool,
+        /// Show what would be cleaned without deleting or moving files.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -173,7 +192,7 @@ fn main() -> ExitCode {
         .with_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()));
     // Detailed per-run log under <aoi>/reports/logs/ (trial-run tuning).
     let file = Config::load(&cli.config).ok().and_then(|cfg| {
-        let dir = Layout::new(cfg.work_dir(), &cfg.aoi.name).reports_dir().join("logs");
+        let dir = Layout::from_config(&cfg).reports_dir().join("logs");
         std::fs::create_dir_all(&dir).ok()?;
         let cmd = std::env::args().nth(1).unwrap_or_default();
         let p = dir.join(format!("{}_{}.log", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), cmd.trim_start_matches('-')));
@@ -199,7 +218,7 @@ fn main() -> ExitCode {
 
 fn real_main(cli: Cli) -> Result<u8> {
     let cfg = Config::load(&cli.config)?;
-    let layout = Layout::new(cfg.work_dir(), &cfg.aoi.name);
+    let layout = Layout::from_config(&cfg);
     std::fs::create_dir_all(layout.reports_dir())?;
     let mut ctx = Ctx { cfg, layout, gdal: None, clip_excluded: Vec::new() };
     match cli.cmd {
@@ -207,6 +226,14 @@ fn real_main(cli: Cli) -> Result<u8> {
             let bbox = histopo_select::aoi::load_or_fetch(&ctx.cfg, &ctx.layout).ok().map(|a| a.bbox);
             let r = histopo_catalog::sync(&ctx.cfg, &ctx.layout, force, bbox)?;
             write_report(&ctx.layout, "catalog", &r)?;
+            match histopo_report::tools::write_catalog_pdf(&ctx.layout, &report_json(&r)) {
+                Ok(ps) => {
+                    if let Some(p) = ps.first() {
+                        println!("report:  {}", p.display());
+                    }
+                }
+                Err(e) => tracing::warn!("catalog PDF report not written: {e:#}"),
+            }
             println!(
                 "catalog: source={} rows={} skipped={} schema_ok={} ({:.1}s)",
                 r.source, r.rows_inserted, r.rows_skipped, r.schema_ok, r.seconds
@@ -227,6 +254,20 @@ fn real_main(cli: Cli) -> Result<u8> {
         Cmd::Qa => run_stages(&mut ctx, &[Stage::Qa], false, &cli.config),
         Cmd::Publish { target: Target::Qgis } => run_stages(&mut ctx, &[Stage::Publish], false, &cli.config),
         Cmd::Combine { blocks } => combine(&mut ctx, &blocks),
+        Cmd::Clean { dedupe_downloads, all_aois, prune_clipped, drop_ovr, dry_run } => {
+            let rep = clean::run(&ctx.cfg, &ctx.layout, dedupe_downloads, all_aois, prune_clipped, drop_ovr, dry_run)?;
+            println!(
+                "[clean{}] downloads_moved={} duplicates_removed={} clipped_pruned={} ovr_removed={} tmp_removed={} reclaimed={:.1} MB",
+                if rep.dry_run { " (dry-run)" } else { "" },
+                rep.downloads_moved, rep.duplicates_removed, rep.clipped_removed, rep.ovr_removed, rep.tmp_removed,
+                rep.reclaimed_bytes as f64 / 1e6,
+            );
+            match histopo_report::tools::write_clean_pdf(&ctx.layout, &report_json(&rep)) {
+                Ok(p) => println!("report:  {}", p.display()),
+                Err(e) => tracing::warn!("clean PDF report not written: {e:#}"),
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -235,7 +276,7 @@ fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
     let mut blocks: Vec<(Layout, Plan)> = Vec::new();
     for c in block_cfgs {
         let cfg = Config::load(c)?;
-        let layout = Layout::new(cfg.work_dir(), &cfg.aoi.name);
+        let layout = Layout::from_config(&cfg);
         match histopo_core::report::read_json::<Plan>(&layout.plan_json()) {
             Ok(plan) => blocks.push((layout, plan)),
             Err(e) => tracing::warn!(config = %c.display(), "block skipped (no plan): {e:#}"),
@@ -257,7 +298,11 @@ fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
     }
     let block_layouts: Vec<Layout> = blocks.iter().map(|(l, _)| l.clone()).collect();
     let pr = histopo_publish::publish_combined(&gdal, &ctx.cfg, &ctx.layout, &layers, &block_layouts)?;
-    write_report(&ctx.layout, "combine", &serde_json::json!({"blocks": blocks.len(), "layers": done, "qgs": pr.qgs, "seconds": t0.elapsed().as_secs_f64()}))?;
+    let comb_rep = serde_json::json!({"blocks": blocks.len(), "layers": done, "qgs": pr.qgs, "seconds": t0.elapsed().as_secs_f64()});
+    write_report(&ctx.layout, "combine", &comb_rep)?;
+    if let Err(e) = histopo_report::tools::write_combine_pdf(&ctx.cfg, &ctx.layout, &comb_rep) {
+        tracing::warn!("combine PDF report not written: {e:#}");
+    }
     println!("[combine] footprints from {} blocks, QGIS project {} ({:.1}s)", pr.footprint_features, pr.qgs, t0.elapsed().as_secs_f64());
     Ok(0)
 }
@@ -508,6 +553,9 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
             let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
             let r = histopo_clip::run_clip(ctx.gdal()?, &cfg, &layout, &plan, &ov, resume)?;
             write_report(&layout, "clip", &r)?;
+            if let Err(e) = histopo_report::tools::write_clip_pdf(&layout, &report_json(&r)) {
+                tracing::warn!("clip PDF report not written: {e:#}");
+            }
             Ok((r.errors + r.missing, clip_note(&r)))
         }
         Stage::Qa => {
@@ -515,6 +563,10 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
             let ov = ctx.overrides()?;
             let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
             let r = histopo_qa::run_qa(ctx.gdal()?, &cfg, &layout, &plan, &ov)?;
+            let q = Quarantine::load(&layout);
+            if let Err(e) = histopo_report::tools::write_qa_pdf(&layout, &report_json(&r), &q) {
+                tracing::warn!("qa PDF report not written: {e:#}");
+            }
             Ok((
                 r.seams_failed,
                 format!(
@@ -528,6 +580,9 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
             let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
             let r = histopo_mosaic::run_mosaic(ctx.gdal()?, &cfg, &layout, &plan, resume)?;
             write_report(&layout, "mosaic", &r)?;
+            if let Err(e) = histopo_report::tools::write_mosaic_pdf(&cfg, &layout, &report_json(&r)) {
+                tracing::warn!("mosaic PDF report not written: {e:#}");
+            }
             let n_pub = r.layers.iter().filter(|l| l.status == "built" || l.status == "reused").count();
             Ok((0, format!("layers={} built={} reused={}", n_pub, r.built, r.reused)))
         }
@@ -536,6 +591,9 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
             let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
             let r = histopo_publish::run_publish(ctx.gdal()?, &cfg, &layout, &plan)?;
             write_report(&layout, "publish", &r)?;
+            if let Err(e) = histopo_report::tools::write_publish_pdf(&cfg, &layout, &report_json(&r)) {
+                tracing::warn!("publish PDF report not written: {e:#}");
+            }
             if r.layers.is_empty() {
                 bail!("publish: no COGs found — run the mosaic stage first");
             }
@@ -579,7 +637,14 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
         use rayon::prelude::*;
         let gdal = Gdal::detect()?;
         let tmp = layout.reports_dir().join("tmp");
-        let measured: Vec<(u64, Result<f64>)> = todo.par_iter().map(|s| (s.scan_id, histopo_clip::woodland_share(&gdal, &s.geotiff_url, &tmp))).collect();
+        let measured: Vec<(u64, Result<f64>)> = todo
+            .par_iter()
+            .map(|s| {
+                let local = layout.existing_download_path(s.scan_id);
+                let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
+                (s.scan_id, histopo_clip::woodland_share(&gdal, &src, &tmp))
+            })
+            .collect();
         for (id, r) in measured {
             match r {
                 Ok(v) => {
@@ -615,7 +680,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
                     let res: Vec<(u64, String, Result<histopo_core::content::TitleCheck>)> = todo
                         .par_iter()
                         .map(|s| {
-                            let local = layout.download_path(s.scan_id);
+                            let local = layout.existing_download_path(s.scan_id);
                             let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
                             (s.scan_id, s.map_name.clone(), histopo_core::content::title_check(&gdal, &ocr, &src, &s.map_name, &tmp))
                         })
@@ -666,6 +731,9 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
         "plan",
         &PlanSummary { candidates: candidates.len(), sheets: plan.sheets.len(), layers_total: plan.layers.len(), layers_published: &published },
     )?;
+    if let Err(e) = histopo_report::tools::write_plan_pdf(cfg, layout, &plan, &report_json(&cov), &candidates) {
+        tracing::warn!("plan PDF report not written: {e:#}");
+    }
     Ok((
         0,
         format!(
@@ -831,6 +899,9 @@ fn stage_fetch_clip(ctx: &mut Ctx, resume: bool) -> Result<((usize, String, f64)
     let clip = histopo_clip::run_clip_streaming(gdal, &cfg, &layout, &plan, &ov, resume, Some(arrivals));
     let (fr, fsecs) = fetcher.join().map_err(|_| anyhow::anyhow!("fetch thread panicked"))?;
     write_report(&layout, "fetch", &fr)?;
+    if let Err(e) = histopo_report::tools::write_fetch_pdf(&layout, &report_json(&fr)) {
+        tracing::warn!("fetch PDF report not written: {e:#}");
+    }
     // Clip saved the quarantine; add download failures afterwards.
     let mut q = Quarantine::load(&layout);
     q.clear_stage("fetch");
@@ -840,6 +911,9 @@ fn stage_fetch_clip(ctx: &mut Ctx, resume: bool) -> Result<((usize, String, f64)
     q.save(&layout)?;
     let clip = clip?;
     write_report(&layout, "clip", &clip)?;
+    if let Err(e) = histopo_report::tools::write_clip_pdf(&layout, &report_json(&clip)) {
+        tracing::warn!("clip PDF report not written: {e:#}");
+    }
     Ok(((0, fetch_note(&fr), fsecs), (clip.errors + clip.missing, clip_note(&clip))))
 }
 
@@ -858,5 +932,8 @@ fn stage_fetch(ctx: &mut Ctx, resume: bool) -> Result<(usize, String)> {
     }
     q.save(layout)?;
     write_report(layout, "fetch", &r)?;
+    if let Err(e) = histopo_report::tools::write_fetch_pdf(layout, &report_json(&r)) {
+        tracing::warn!("fetch PDF report not written: {e:#}");
+    }
     Ok((0, fetch_note(&r))) // failures are counted via quarantine
 }

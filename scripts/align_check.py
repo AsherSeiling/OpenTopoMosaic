@@ -15,6 +15,9 @@ the frames shapefile by scan_id.
 import argparse, json, math, os, re, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pdf_report import PdfReport  # noqa: E402
+
 UA = {"User-Agent": "histopo/0.1"}
 DEM_URL = "https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer/exportImage"
 NHD_URL = "https://hydro.nationalmap.gov/arcgis/rest/services/nhd/MapServer/6/query"
@@ -158,4 +161,23 @@ with open(out.replace(".json", ".csv"), "w") as f:
     for r in rows:
         f.write(",".join(str(r.get(k, "")) for k in keys) + "\n")
 good = [r for r in rows if r.get("dem_r", 0) >= 0.15 or r.get("nhd_r", 0) >= 0.15]
-print(f"{len(rows)} sheets, {len(good)} with a reliable match -> {out}")
+rep = PdfReport(
+    f"align_check.py report: {aoi}",
+    f"Raster: {raster} | 3DEP contour & NHD flowline cross-correlation",
+    tool="align_check.py",
+)
+rep.facts([
+    ("AOI", aoi),
+    ("sheets measured", len(rows)),
+    ("reliable matches", len(good)),
+    ("raster", os.path.basename(raster)),
+])
+rep.heading("Per-sheet alignment offsets (metres)")
+rep.table(
+    ["scan_id", "map_name", "year", "dem_dx", "dem_dy", "dem_r", "nhd_dx", "nhd_dy", "nhd_r"],
+    [1.1, 2.0, 0.7, 0.9, 0.9, 0.8, 0.9, 0.9, 0.8],
+    [[r.get("scan_id"), r.get("name"), r.get("year") or "-", r.get("dem_dx_m", "-"), r.get("dem_dy_m", "-"),
+      r.get("dem_r", "-"), r.get("nhd_dx_m", "-"), r.get("nhd_dy_m", "-"), r.get("nhd_r", "-")] for r in rows[:80]],
+)
+pdf_out = rep.save(os.path.join(adir, "reports", "pdf", "align_check_report.pdf"))
+print(f"{len(rows)} sheets, {len(good)} with a reliable match -> {out} (+ {pdf_out})")

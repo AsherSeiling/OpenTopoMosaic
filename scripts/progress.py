@@ -18,7 +18,9 @@ ap.add_argument("--open", action="store_true", help="open <work>/<name> in Finde
 ap.add_argument("--combine-share", type=float, default=0.08, help="share of the total time given to combine")
 a = ap.parse_args()
 work = os.path.expanduser(a.work)
-log_path = os.path.join(work, f"{a.name}_blocks.log")
+log_new = os.path.join(work, "blocks", a.name, "logs", "blocks.log")
+log_old = os.path.join(work, f"{a.name}_blocks.log")
+log_path = log_new if os.path.exists(log_new) or not os.path.exists(log_old) else log_old
 STAGES = ["plan", "fetch", "clip", "qa", "mosaic", "publish"]
 STAGE_W = {"plan": 0.03, "fetch": 0.05, "clip": 0.62, "qa": 0.1, "mosaic": 0.17, "publish": 0.03}
 
@@ -76,7 +78,8 @@ def parse():
 
 def block_detail(aoi, cells):
     """(stage, fraction of the block done, detail text) from the block's newest run log."""
-    d = os.path.join(work, aoi)
+    nested = os.path.join(work, "blocks", a.name, "aois", aoi)
+    d = nested if os.path.isdir(nested) else os.path.join(work, aoi)
     logs = sorted(glob.glob(os.path.join(d, "reports", "logs", "*_run.log")), key=os.path.getmtime)
     stage = "plan"
     if logs:
@@ -87,7 +90,8 @@ def block_detail(aoi, cells):
         except OSError:
             pass
     clipped = len(glob.glob(os.path.join(d, "clipped", "*", "*.json")))
-    dl = len(glob.glob(os.path.join(d, "downloads", "*.tif")))
+    shared_dl = os.path.join(work, "cache", "downloads")
+    dl = len(glob.glob(os.path.join(shared_dl if os.path.isdir(shared_dl) else os.path.join(d, "downloads"), "*.tif")))
     i = STAGES.index(stage) if stage in STAGES else 0
     done_w = sum(STAGE_W[s] for s in STAGES[:i])
     inner = 0.0

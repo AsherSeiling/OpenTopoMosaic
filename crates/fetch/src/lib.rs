@@ -209,7 +209,37 @@ async fn head_len(client: &Client, url: &str) -> Option<u64> {
         .ok()
 }
 
-/// Returns Some(size) if dest is already a complete download.
+fn verified_path(dest: &Path) -> Option<PathBuf> {
+    let parent = dest.parent()?;
+    let name = dest.file_name()?.to_str()?;
+    Some(parent.join(".verified").join(format!("{name}.len")))
+}
+
+async fn has_verified_len(dest: &Path, size: u64) -> bool {
+    let Some(vp) = verified_path(dest) else { return false };
+    tokio::fs::read_to_string(vp)
+        .await
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        == Some(size)
+}
+
+async fn write_verified_len(dest: &Path, size: u64) {
+    let Some(vp) = verified_path(dest) else { return };
+    if let Some(dir) = vp.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    let _ = tokio::fs::write(vp, size.to_string()).await;
+}
+
+pub fn remove_verified_marker(dest: &Path) {
+    if let Some(vp) = verified_path(dest) {
+        let _ = std::fs::remove_file(vp);
+    }
+}
+
+/// Returns Some(size) if dest is already a complete download (local `.verified/<file>.len`
+/// avoids a redundant network HEAD round-trip when present; legacy files check HEAD once).
 async fn check_existing(client: &Client, job: &FetchJob) -> Option<u64> {
     let meta = tokio::fs::metadata(&job.dest).await.ok()?;
     if !meta.is_file() {
@@ -217,13 +247,18 @@ async fn check_existing(client: &Client, job: &FetchJob) -> Option<u64> {
     }
     let size = meta.len();
     let magic = has_tiff_magic(&job.dest).await;
+    if magic && has_verified_len(&job.dest, size).await {
+        return Some(size);
+    }
     let complete = match head_len(client, &job.url).await {
         Some(len) => len == size && magic,
         None => magic,
     };
     if complete {
+        write_verified_len(&job.dest, size).await;
         Some(size)
     } else {
+        remove_verified_marker(&job.dest);
         let _ = tokio::fs::remove_file(&job.dest).await;
         None
     }
@@ -312,6 +347,7 @@ async fn finalize(part: &Path, dest: &Path) -> Result<u64, AttemptErr> {
     }
     let size = tokio::fs::metadata(part).await.map_err(|e| io_err("stat", e))?.len();
     tokio::fs::rename(part, dest).await.map_err(|e| io_err("rename", e))?;
+    write_verified_len(dest, size).await;
     Ok(size)
 }
 

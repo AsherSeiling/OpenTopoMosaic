@@ -27,9 +27,12 @@ done
 echo "building release binary..."
 cargo build --release -q || { echo "cargo build failed"; exit 2; }
 
-LOG="$WORK/${NAME}_blocks.log"
-[ -f "$LOG" ] && mv "$LOG" "$WORK/${NAME}_blocks.$(date +%Y%m%d_%H%M%S).log"
-python3 scripts/blocks.py --bin target/release/histopo "${ARGS[@]}" > "$WORK/${NAME}_build.out" 2>&1 &
+LOG_DIR="$WORK/blocks/${NAME}/logs"
+mkdir -p "$LOG_DIR"
+LOG="$LOG_DIR/blocks.log"
+OUT="$LOG_DIR/build.out"
+[ -f "$LOG" ] && mv "$LOG" "$LOG_DIR/blocks.$(date +%Y%m%d_%H%M%S).log"
+python3 scripts/blocks.py --bin target/release/histopo "${ARGS[@]}" > "$OUT" 2>&1 &
 PID=$!
 trap 'echo; echo "stopping build..."; pkill -P $PID; kill $PID 2>/dev/null; exit 130' INT TERM
 
@@ -39,6 +42,6 @@ if [ -f "$LOG" ]; then
 fi
 wait $PID
 CODE=$?
-echo "blocks.py exited $CODE (output: $WORK/${NAME}_build.out, log: $LOG)"
-[ $CODE -ne 0 ] && tail -5 "$WORK/${NAME}_build.out"
+echo "blocks.py exited $CODE (output: $OUT, log: $LOG)"
+[ $CODE -ne 0 ] && tail -5 "$OUT"
 exit $CODE

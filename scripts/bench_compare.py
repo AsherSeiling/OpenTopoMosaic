@@ -12,7 +12,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pdf_report import PdfReport  # noqa: E402
 
 
 def load_json(path: Path) -> dict | list | None:
@@ -84,6 +88,7 @@ def main() -> None:
     ap.add_argument("baseline", type=Path)
     ap.add_argument("candidate", type=Path)
     ap.add_argument("--layer", default="latest_24k")
+    ap.add_argument("--pdf", type=Path, help="Output PDF path (default: <candidate>/reports/pdf/bench_compare_report.pdf)")
     args = ap.parse_args()
 
     b_run, c_run = summarize_run(args.baseline), summarize_run(args.candidate)
@@ -111,6 +116,45 @@ def main() -> None:
         print(f"\nSeam metrics ({args.layer}):")
         for k in ("count", "mean_residue_after", "max_residue_after", "mean_color_step"):
             print(f"  {k:20s}: {b_sm.get(k)} -> {c_sm.get(k)}")
+
+    rep = PdfReport(
+        "bench_compare.py benchmark diff",
+        f"Baseline: {args.baseline.name}  vs  Candidate: {args.candidate.name}",
+        tool="bench_compare.py",
+    )
+    rep.facts([
+        ("baseline", args.baseline.name),
+        ("candidate", args.candidate.name),
+        ("wall speedup", f"{speedup:.2f}x ({b_run['wall_s']:.1f}s -> {c_run['wall_s']:.1f}s)"),
+        ("GDAL calls", f"{b_run['gdal_calls']} -> {c_run['gdal_calls']}"),
+        ("exit code", f"{b_run['exit_code']} -> {c_run['exit_code']}"),
+        ("layer", args.layer),
+    ])
+    rep.heading("Stage breakdown")
+    rep.table(
+        ["stage", "base s", "base gdal", "cand s", "cand gdal"],
+        [1.4, 1.0, 1.0, 1.0, 1.0],
+        [[n, f"{b_run['stages'].get(n, {}).get('seconds', 0):.1f}", b_run['stages'].get(n, {}).get('gdal_calls', 0),
+          f"{c_run['stages'].get(n, {}).get('seconds', 0):.1f}", c_run['stages'].get(n, {}).get('gdal_calls', 0)]
+         for n in sorted(set(b_run["stages"]) | set(c_run["stages"]))],
+    )
+    if b_qa or c_qa:
+        rep.heading("QA metrics")
+        rep.table(
+            ["metric", "baseline", "candidate"],
+            [2.0, 1.2, 1.2],
+            [[k, b_qa.get(k), c_qa.get(k)] for k in ("sheets", "failed", "quarantined", "carried_forward", "seams_failed", "max_collar_px", "max_offset_px")],
+        )
+    if b_sm or c_sm:
+        rep.heading(f"Seam metrics ({args.layer})")
+        rep.table(
+            ["metric", "baseline", "candidate"],
+            [2.0, 1.2, 1.2],
+            [[k, b_sm.get(k), c_sm.get(k)] for k in ("count", "mean_residue_after", "max_residue_after", "mean_color_step")],
+        )
+    pdf_out = args.pdf or (args.candidate / "reports" / "pdf" / "bench_compare_report.pdf")
+    rep.save(pdf_out)
+    print(f"\nReport PDF: {pdf_out}")
 
 
 if __name__ == "__main__":

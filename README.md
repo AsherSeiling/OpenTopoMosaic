@@ -554,28 +554,42 @@ seam_max_px = 1
 ```
 ~/histopo-work/
 ├── catalog/
-│   ├── htmc.sqlite                 # shared catalog + R*Tree
-│   └── woodland.json               # cached woodland-plate probes
-└── <aoi>/
-    ├── aoi.geojson                 # AOI polygon (cached)
-    ├── plan.json                   # selected sheets + layer order
-    ├── downloads/<scan_id>.tif     # raw HTMC scans (kept)
-    ├── clipped/<band>/<id>.tif     # clipped sheets (deleted when pruned)
-    ├── clipped/<band>/<id>.json    # sidecars (always kept)
-    ├── vrt/                        # layer VRTs, seam patches
-    ├── histopo_<epoch>_<band>_<aoi>.tif   # COG mosaics
+│   ├── htmc.sqlite                     # shared catalog + R*Tree
+│   ├── woodland.json                   # cached woodland-plate probes
+│   ├── content_check.json              # cached OCR title checks
+│   ├── fingerprints.json               # cached duplicate-content fingerprints
+│   └── reports/catalog_report.pdf      # catalog sync PDF report
+├── cache/
+│   ├── downloads/<scan_id>.tif         # shared raw scan cache (deduped across all AOIs/blocks)
+│   └── regions/<name>.geojson          # cached state & custom boundaries
+├── blocks/<area>/                      # block-mode builds (blocks.py): bin/, configs/, logs/, sizes.json
+│   └── aois/<block>/                   # nested 1°×0.5° block workspaces (zero root clutter)
+└── <aoi>/                              # standalone AOI & combined state/CONUS outputs
+    ├── aoi.geojson                     # AOI polygon (cached)
+    ├── plan.json                       # selected sheets + layer order
+    ├── clipped/<band>/<id>.tif         # clipped sheets (deleted when prune_clipped = true)
+    ├── clipped/<band>/<id>.json        # sidecars + hashes (always kept)
+    ├── vrt/                            # layer VRTs, seam/grid patches
+    ├── histopo_<epoch>_<band>_<aoi>.tif|.vrt   # COG / combined VRT mosaics
     ├── histopo_<aoi>.qgs
     ├── footprints.gpkg
     ├── shapefiles/{frames,quads_all,seams}.shp.zip
     ├── histopo_<aoi>_report.{pdf,md,json}
-    ├── overrides.toml              # optional manual fixes
+    ├── overrides.toml                  # optional manual fixes
     └── reports/
+        ├── pdf/<tool>_report.pdf       # dedicated PDF report per tool (plan, fetch, clip, qa, mosaic, publish, combine, clean, ...)
         ├── coverage.json  qa.json  quarantine.json  quarantine/*.png
         ├── color_<epoch>_<band>.json  seams_<epoch>_<band>.json
         ├── <stage>.json  RUN_SUMMARY.md
-        ├── history/                # every report, timestamped
-        └── logs/<stamp>_<cmd>.log  # debug log incl. every GDAL call
+        ├── history/                    # every run report, timestamped
+        └── logs/<stamp>_<cmd>.log      # debug log incl. every GDAL call
 ```
+
+### Space & download optimization
+- **Shared raw cache (`<work>/cache/downloads/`):** Scans are downloaded once across all AOIs, overlapping state borders, and multi-edition layers (a `.verified/` length marker skips redundant HTTP `HEAD` checks on cache hits).
+- **Zero-waste streaming (`keep_downloads = false`, `prune_clipped = true`):** `fetch` streams through `fetch.max_pending` directly into `clip` and deletes raw scans (~13 MB/quad) after warping, while `prune_clipped` deletes intermediate EPSG:3857 ZSTD clips (~80 MB/quad) after each COG (~17 MB/quad) builds cleanly.
+- **Virtual combine VRTs (`combine_external_overviews = false`):** Combined states delegate zoom overviews directly to each block COG instead of writing a 20+ GB external `.vrt.ovr` pyramid.
+- **One-command cleanup (`histopo clean`):** Run `./target/release/histopo clean --config <cfg> [--all-aois] [--prune-clipped] [--drop-ovr] [--dry-run]` to deduplicate legacy `<aoi>/downloads/` into `cache/downloads/`, prune intermediates, drop redundant `.vrt.ovr` pyramids, and emit `reports/pdf/clean_report.pdf`.
 
 ---
 

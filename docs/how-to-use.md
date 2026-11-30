@@ -134,7 +134,8 @@ python3 scripts/blocks.py --state CONUS --name conus --template configs/conus.to
 ## 6. Inspecting Outputs, Fixing Edge Cases & Benchmarking
 
 - **Open in QGIS:** Open `<work>/<aoi>/histopo_<aoi>.qgs` in QGIS (`histopo` generates scale-visible mosaic layers, footprints, and an OSM basemap).
-- **Review Reports:** Check `<work>/<aoi>/histopo_<aoi>_report.pdf` (plus `.md`/`.json`), `reports/RUN_SUMMARY.md`, and `reports/quarantine/` thumbnails.
+- **Review Per-Tool PDF Reports:** Check `<work>/<aoi>/histopo_<aoi>_report.pdf` (master run report), `<work>/catalog/reports/catalog_report.pdf`, and `<work>/<aoi>/reports/pdf/<tool>_report.pdf` (generated automatically for `catalog`, `plan`, `fetch`, `clip`, `qa`, `mosaic`, `publish`, `combine`, `clean`, `blocks.py`, `years.py`, `align_check.py`, `bench_compare.py`, `merge_plans.py`, and GUI `editions_dataset_report.pdf`).
+- **Reclaim Disk Space / Deduplicate Downloads:** Run `./target/release/histopo clean --config configs/<aoi>.toml --all-aois --prune-clipped --drop-ovr --dry-run` (omit `--dry-run` to execute) to consolidate legacy per-AOI `downloads/` into shared `<work>/cache/downloads/`, prune clipped tiles, and drop redundant `.vrt.ovr` pyramids.
 - **Handle Catalog Datum Typos:** If a scan fails `clip` for a CRS mismatch (e.g. catalog says `NAD83` but GeoTIFF header says `NAD27`), `histopo run` automatically excludes it for that pass and falls back to the next edition. To keep that specific scan instead, add a `[[force_datum]]` entry to `<work>/<aoi>/overrides.toml`:
   ```toml
   [[force_datum]]

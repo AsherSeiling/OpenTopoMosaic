@@ -29,6 +29,9 @@ import time
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from pdf_report import PdfReport  # noqa: E402
+
 TIGERWEB_STATE_URL = (
     "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/State_County/MapServer/0/query"
 )
@@ -460,12 +463,48 @@ def build_editions_dataset(db_path: pathlib.Path, params: dict) -> dict:
     }
 
 
+def build_editions_dataset_pdf_bytes(ds: dict) -> bytes:
+    """Build a multi-page PDF summary report of an AOI's editions dataset."""
+    aoi = ds.get("aoi_name") or "aoi"
+    rep = PdfReport(
+        f"Editions Dataset Report: {aoi}",
+        f"Band: {ds.get('band', '24k')} | Layer grouping: {ds.get('layer_by', 'year_imprint')}",
+        tool="gui / editions_dataset",
+    )
+    layers = ds.get("layers", [])
+    rows = ds.get("editions", [])
+    rep.facts([
+        ("AOI", aoi),
+        ("band", ds.get("band", "24k")),
+        ("total cells", ds.get("total_cells", 0)),
+        ("total candidate scans", ds.get("total_scans", len(rows))),
+        ("distinct year layers", len(layers)),
+        ("grouping", ds.get("layer_by", "year_imprint")),
+    ])
+    if layers:
+        rep.heading("Year-type layers available in AOI")
+        rep.table(
+            ["epoch layer", "map year", "imprint", "cells", "scans"],
+            [2.0, 0.9, 0.9, 0.8, 0.8],
+            [[l.get("epoch"), l.get("year") or "-", l.get("imprint") or "-", l.get("cells", 0), l.get("scans", 0)] for l in layers[:80]],
+        )
+    if rows:
+        rep.heading("Editions catalog (sample)")
+        rep.table(
+            ["scan_id", "map_name", "year", "imprint", "layer_key", "datum"],
+            [1.0, 2.0, 0.7, 0.8, 1.6, 0.8],
+            [[r.get("scan_id"), r.get("map_name"), r.get("date_on_map") or "-", r.get("imprint_year") or "-", r.get("epoch_year_imprint"), r.get("datum")] for r in rows[:80]],
+        )
+    return rep.render_bytes()
+
+
 def write_editions_dataset(db_path: pathlib.Path, params: dict, out_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path, int]:
-    """Write editions_dataset.json and editions_dataset.csv into <work>/<aoi_name>/."""
+    """Write editions_dataset.{json,csv} and reports/pdf/editions_dataset_report.pdf into <work>/<aoi_name>/."""
     ds = build_editions_dataset(db_path, params)
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "editions_dataset.json"
     csv_path = out_dir / "editions_dataset.csv"
+    pdf_path = out_dir / "reports" / "pdf" / "editions_dataset_report.pdf"
     json_path.write_text(json.dumps(ds, indent=1))
     rows = ds.get("editions", [])
     cols = [
@@ -478,6 +517,8 @@ def write_editions_dataset(db_path: pathlib.Path, params: dict, out_dir: pathlib
     wr.writeheader()
     wr.writerows(rows)
     csv_path.write_text(buf.getvalue())
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf_path.write_bytes(build_editions_dataset_pdf_bytes(ds))
     return json_path, csv_path, len(rows)
 
 
@@ -752,8 +793,11 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                     catalog_summary.update({"rows": row[0], "year_min": row[1], "year_max": row[2]})
                 finally:
                     conn.close()
-            reg_dir = ctx["work"] / "regions"
-            regions = sorted(p.stem for p in reg_dir.glob("*.geojson")) if reg_dir.is_dir() else []
+            regions_set = set()
+            for rd in (ctx["work"] / "cache" / "regions", ctx["work"] / "regions"):
+                if rd.is_dir():
+                    regions_set.update(p.stem for p in rd.glob("*.geojson"))
+            regions = sorted(regions_set)
             configs = sorted(p.name for p in (ctx["repo"] / "configs").glob("*.toml")) if (ctx["repo"] / "configs").is_dir() else []
             self._send_json({
                 "work_dir": str(ctx["work"]),
@@ -799,7 +843,10 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 })
                 return
             if kind == "saved":
-                p = ctx["work"] / "regions" / f"{pathlib.Path(val).name}.geojson"
+                fname = f"{pathlib.Path(val).name}.geojson"
+                p = ctx["work"] / "cache" / "regions" / fname
+                if not p.is_file():
+                    p = ctx["work"] / "regions" / fname
                 if not p.is_file():
                     self._send_json({"error": f"Region not found: {p}"}, 404)
                     return
@@ -810,10 +857,13 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 if not val:
                     self._send_json({"error": "Select a state"}, 400)
                     return
-                reg_dir = ctx["work"] / "regions"
-                reg_p = reg_dir / f"{val.lower().replace(' ', '_')}.geojson"
-                if reg_p.is_file():
-                    gj = json.loads(reg_p.read_text())
+                slug = f"{val.lower().replace(' ', '_')}.geojson"
+                reg_dir = ctx["work"] / "cache" / "regions"
+                reg_p = reg_dir / slug
+                legacy_p = ctx["work"] / "regions" / slug
+                existing = reg_p if reg_p.is_file() else (legacy_p if legacy_p.is_file() else None)
+                if existing is not None:
+                    gj = json.loads(existing.read_text())
                     self._send_json({"geojson": gj, "bbox": geojson_bbox(gj), "name": val, "state_name": val, "geoid": "00"})
                     return
                 # Fetch and cache the state boundary from Census TIGERweb so block-mode builds
@@ -978,6 +1028,14 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 raw = buf.getvalue().encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if fmt == "pdf":
+                raw = build_editions_dataset_pdf_bytes(ds)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)

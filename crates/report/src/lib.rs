@@ -11,7 +11,9 @@ use printpdf::{BuiltinFont, Color, IndirectFontRef, Line, Mm, PdfDocument, PdfDo
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufWriter;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub mod tools;
 
 pub struct Input<'a> {
     pub cfg: &'a Config,
@@ -85,10 +87,10 @@ pub fn year_stats(plan: &Plan, available: &[Sheet]) -> YearStats {
 // ---------------------------------------------------------------------------------------------
 // PDF plumbing (A4 portrait, Helvetica). Built-in fonts are WinAnsi, so text is reduced to ASCII.
 
-const PW: f32 = 210.0;
-const PH: f32 = 297.0;
-const M: f32 = 15.0;
-const PT: f32 = 0.3528; // mm per point
+pub(crate) const PW: f32 = 210.0;
+pub(crate) const PH: f32 = 297.0;
+pub(crate) const M: f32 = 15.0;
+pub(crate) const PT: f32 = 0.3528; // mm per point
 
 fn ascii(s: &str) -> String {
     s.chars()
@@ -126,18 +128,18 @@ fn decade_color(d: i32) -> (f32, f32, f32) {
     P[((d - 1900) / 10).clamp(0, 11) as usize]
 }
 
-struct Doc {
-    doc: PdfDocumentReference,
-    font: IndirectFontRef,
-    bold: IndirectFontRef,
-    layer: PdfLayerReference,
-    y: f32,
-    page: usize,
-    footer: String,
+pub(crate) struct Doc {
+    pub(crate) doc: PdfDocumentReference,
+    pub(crate) font: IndirectFontRef,
+    pub(crate) bold: IndirectFontRef,
+    pub(crate) layer: PdfLayerReference,
+    pub(crate) y: f32,
+    pub(crate) page: usize,
+    pub(crate) footer: String,
 }
 
 impl Doc {
-    fn new(title: &str, footer: String) -> Result<Self> {
+    pub(crate) fn new(title: &str, footer: String) -> Result<Self> {
         let (doc, p, l) = PdfDocument::new(ascii(title), Mm(PW), Mm(PH), "main");
         let font = doc.add_builtin_font(BuiltinFont::Helvetica).context("font")?;
         let bold = doc.add_builtin_font(BuiltinFont::HelveticaBold).context("font")?;
@@ -151,37 +153,37 @@ impl Doc {
         self.layer.use_text(ascii(&format!("{}  -  page {}", self.footer, self.page)), 7.0, Mm(M), Mm(8.0), &self.font);
         self.layer.set_fill_color(rgb((0.0, 0.0, 0.0)));
     }
-    fn new_page(&mut self) {
+    pub(crate) fn new_page(&mut self) {
         let (p, l) = self.doc.add_page(Mm(PW), Mm(PH), "main");
         self.layer = self.doc.get_page(p).get_layer(l);
         self.page += 1;
         self.y = PH - M;
         self.draw_footer();
     }
-    fn ensure(&mut self, h: f32) {
+    pub(crate) fn ensure(&mut self, h: f32) {
         if self.y - h < M + 4.0 {
             self.new_page();
         }
     }
-    fn text_at(&self, s: &str, size: f32, x: f32, y: f32, bold: bool) {
+    pub(crate) fn text_at(&self, s: &str, size: f32, x: f32, y: f32, bold: bool) {
         self.layer.use_text(ascii(s), size, Mm(x), Mm(y), if bold { &self.bold } else { &self.font });
     }
-    fn line(&mut self, s: &str, size: f32, bold: bool) {
+    pub(crate) fn line(&mut self, s: &str, size: f32, bold: bool) {
         let h = size * PT * 1.5;
         self.ensure(h);
         self.y -= h;
         self.text_at(s, size, M, self.y, bold);
     }
-    fn heading(&mut self, s: &str) {
+    pub(crate) fn heading(&mut self, s: &str) {
         self.ensure(20.0);
         self.y -= 3.0;
         self.line(s, 13.0, true);
         self.y -= 1.0;
     }
-    fn gap(&mut self, mm: f32) {
+    pub(crate) fn gap(&mut self, mm: f32) {
         self.y -= mm;
     }
-    fn rect(&self, x: f32, y: f32, w: f32, h: f32, fill: Option<(f32, f32, f32)>, stroke: Option<(f32, f32, f32)>) {
+    pub(crate) fn rect(&self, x: f32, y: f32, w: f32, h: f32, fill: Option<(f32, f32, f32)>, stroke: Option<(f32, f32, f32)>) {
         let mode = match (fill, stroke) {
             (Some(f), Some(s)) => {
                 self.layer.set_fill_color(rgb(f));
@@ -200,7 +202,7 @@ impl Doc {
         self.layer.add_rect(Rect::new(Mm(x), Mm(y), Mm(x + w), Mm(y + h)).with_mode(mode));
         self.layer.set_fill_color(rgb((0.0, 0.0, 0.0)));
     }
-    fn polyline(&self, pts: &[(f32, f32)], closed: bool, color: (f32, f32, f32), width: f32) {
+    pub(crate) fn polyline(&self, pts: &[(f32, f32)], closed: bool, color: (f32, f32, f32), width: f32) {
         if pts.len() < 2 {
             return;
         }
@@ -210,7 +212,7 @@ impl Doc {
         self.layer.set_outline_thickness(1.0);
     }
     /// Simple table; widths in mm, text clipped to the column width.
-    fn table(&mut self, headers: &[&str], widths: &[f32], rows: &[Vec<String>], size: f32) {
+    pub(crate) fn table(&mut self, headers: &[&str], widths: &[f32], rows: &[Vec<String>], size: f32) {
         let h = size * PT * 1.6;
         let clip = |s: &str, w: f32| -> String {
             let max = (w / (size * PT * 0.52)).floor() as usize;
@@ -250,7 +252,7 @@ impl Doc {
         self.y -= 2.0;
     }
     /// Vertical bar chart; one or two series per label.
-    fn bars(&mut self, title: &str, labels: &[String], series: &[Series], height: f32) {
+    pub(crate) fn bars(&mut self, title: &str, labels: &[String], series: &[Series], height: f32) {
         self.ensure(height + 24.0);
         self.line(title, 10.0, true);
         // legend row under the title
@@ -329,7 +331,7 @@ impl Doc {
         }
     }
     /// Two-column key facts box.
-    fn facts(&mut self, items: &[(String, String)]) {
+    pub(crate) fn facts(&mut self, items: &[(String, String)]) {
         let rows = items.len().div_ceil(2);
         let h = rows as f32 * 6.0 + 4.0;
         self.ensure(h + 2.0);
@@ -346,7 +348,7 @@ impl Doc {
         self.y = top - h - 2.0;
     }
     /// Horizontal stacked bar of shares with a legend below.
-    fn stacked(&mut self, parts: &[(String, f64, (f32, f32, f32))]) {
+    pub(crate) fn stacked(&mut self, parts: &[(String, f64, (f32, f32, f32))]) {
         let total: f64 = parts.iter().map(|p| p.1).sum();
         if total <= 0.0 {
             return;
@@ -389,16 +391,16 @@ const PALETTE: [(f32, f32, f32); 10] = [
 /// One bar series: name, RGB colour, value per label.
 type Series<'a> = (&'a str, (f32, f32, f32), Vec<f64>);
 
-fn f(v: &Value) -> f64 {
+pub(crate) fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or(0.0)
 }
 
-fn s(v: &Value) -> String {
+pub(crate) fn s(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()
 }
 
 /// AOI rings (lon/lat) from the AOI GeoJSON, if present.
-fn aoi_rings(layout: &Layout) -> Vec<Vec<(f64, f64)>> {
+pub(crate) fn aoi_rings(layout: &Layout) -> Vec<Vec<(f64, f64)>> {
     let Ok(v) = read_json::<Value>(&layout.aoi_geojson()) else { return vec![] };
     let mut out = Vec::new();
     let feats = v["features"].as_array().cloned().unwrap_or_else(|| vec![v.clone()]);
@@ -419,11 +421,11 @@ fn aoi_rings(layout: &Layout) -> Vec<Vec<(f64, f64)>> {
 }
 
 
-fn yr(v: Option<i32>) -> String {
+pub(crate) fn yr(v: Option<i32>) -> String {
     v.map(|x| x.to_string()).unwrap_or_else(|| "-".into())
 }
 
-fn hms(s: f64) -> String {
+pub(crate) fn hms(s: f64) -> String {
     if s >= 60.0 {
         format!("{}m {:02.0}s", (s / 60.0).floor(), s % 60.0)
     } else {
@@ -804,14 +806,19 @@ pub fn write_pdf(inp: &Input) -> Result<PathBuf> {
     save_all(d, layout, &r)
 }
 
-fn save_all(d: Doc, layout: &Layout, r: &Value) -> Result<PathBuf> {
-    let path = layout.report_pdf();
+pub(crate) fn save_pdf_file(d: Doc, path: &Path) -> Result<PathBuf> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
     let tmp = path.with_extension("pdf.tmp");
     d.doc.save(&mut BufWriter::new(std::fs::File::create(&tmp)?)).context("writing PDF")?;
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(path.to_path_buf())
+}
+
+fn save_all(d: Doc, layout: &Layout, r: &Value) -> Result<PathBuf> {
+    let path = layout.report_pdf();
+    save_pdf_file(d, &path)?;
     let md_path = path.with_extension("md");
     let json_path = path.with_extension("json");
     std::fs::write(&md_path, markdown(r))?;

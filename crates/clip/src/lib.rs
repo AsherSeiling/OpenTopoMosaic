@@ -198,7 +198,7 @@ struct Ctx<'a> {
 fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Option<u8>) -> Outcome {
     let start = Instant::now();
     let id = sheet.scan_id;
-    let src = ctx.layout.download_path(id);
+    let src = ctx.layout.existing_download_path(id);
     let mut rec = SheetClipRecord {
         scan_id: id,
         band: band.to_string(),
@@ -325,6 +325,9 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
 fn finish_src(ctx: &Ctx, src: &Path) {
     if !ctx.cfg.fetch.keep_downloads {
         let _ = std::fs::remove_file(src);
+        if let (Some(parent), Some(name)) = (src.parent(), src.file_name().and_then(|s| s.to_str())) {
+            let _ = std::fs::remove_file(parent.join(".verified").join(format!("{name}.len")));
+        }
     }
 }
 
@@ -633,8 +636,8 @@ pub fn run_clip_streaming(
     // Probe sources already on disk (expected ones may still be replaced by the download).
     let mut probes: BTreeMap<u64, Probe> = pool.install(|| {
         work.par_iter()
-            .filter(|(s, _)| !expected.contains(&s.scan_id) && layout.download_path(s.scan_id).exists())
-            .filter_map(|(s, _)| match probe_inner(gdal, &layout.download_path(s.scan_id), s) {
+            .filter(|(s, _)| !expected.contains(&s.scan_id) && layout.existing_download_path(s.scan_id).exists())
+            .filter_map(|(s, _)| match probe_inner(gdal, &layout.existing_download_path(s.scan_id), s) {
                 Ok(p) => Some((s.scan_id, p)),
                 Err(e) => {
                     tracing::warn!("probe of {} failed: {e:#}", s.scan_id);
@@ -727,8 +730,8 @@ pub fn run_clip_streaming(
         let local: BTreeMap<u64, Probe> = pool.install(|| {
             deferred
                 .par_iter()
-                .filter(|(s, _)| layout.download_path(s.scan_id).exists())
-                .filter_map(|(s, _)| probe_inner(gdal, &layout.download_path(s.scan_id), s).ok().map(|p| (s.scan_id, p)))
+                .filter(|(s, _)| layout.existing_download_path(s.scan_id).exists())
+                .filter_map(|(s, _)| probe_inner(gdal, &layout.existing_download_path(s.scan_id), s).ok().map(|p| (s.scan_id, p)))
                 .collect::<Vec<_>>()
                 .into_iter()
                 .collect()

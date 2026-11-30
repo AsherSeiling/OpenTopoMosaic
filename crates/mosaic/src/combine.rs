@@ -73,7 +73,7 @@ pub fn combine_layer_with(
     std::fs::create_dir_all(&vrt_dir)?;
     std::fs::create_dir_all(out.aoi_dir())?;
     let list = vrt_dir.join(format!("combined_{epoch}_{band}.txt"));
-    let vrt = out.aoi_dir().join(format!("histopo_{epoch}_{band}_{}.vrt", out.aoi_dir().file_name().and_then(|s| s.to_str()).unwrap_or("combined")));
+    let vrt = out.aoi_dir().join(format!("histopo_{epoch}_{band}_{}.vrt", out.aoi_name));
     buildvrt(gdal, &list, &cogs, &vrt)?;
 
     // seams between sheets of different blocks

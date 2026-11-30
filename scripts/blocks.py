@@ -13,13 +13,16 @@ used, so rebuilding histopo mid-run is safe.
 """
 import argparse, json, math, os, re, shutil, sqlite3, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pdf_report import PdfReport  # noqa: E402
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--state", required=True)
 ap.add_argument("--name", required=True, help="prefix for block AOI names; combined AOI = <name>")
 ap.add_argument("--template", required=True)
 ap.add_argument("--color-from", help="ignored (colour is corrected to the fixed USGS standard in clip)")
 ap.add_argument("--work", default="~/histopo-work")
-ap.add_argument("--region", help="state boundary GeoJSON (default <work>/regions/<state>.geojson); cells overlapping it are included")
+ap.add_argument("--region", help="state boundary GeoJSON (default <work>/cache/regions/<state>.geojson, fallback <work>/regions/); cells overlapping it are included")
 ap.add_argument("--block-w", type=float, default=1.0, help="block width (deg)")
 ap.add_argument("--block-h", type=float, default=0.5, help="block height (deg)")
 ap.add_argument("--start", default="-85.5,36.15", help="lon,lat to build outward from")
@@ -35,9 +38,14 @@ a = ap.parse_args()
 work = os.path.expanduser(a.work)
 if not os.path.isdir(work):
     sys.exit(f"work dir {work} not found (external drive not mounted?)")
-cfg_dir = os.path.join(work, f"{a.name}_configs")
+block_root = os.path.join(work, "blocks", a.name)
+cfg_dir = os.path.join(block_root, "configs")
+aois_root = os.path.join(block_root, "aois")
+log_dir = os.path.join(block_root, "logs")
 os.makedirs(cfg_dir, exist_ok=True)
-log_path = os.path.join(work, f"{a.name}_blocks.log")
+os.makedirs(aois_root, exist_ok=True)
+os.makedirs(log_dir, exist_ok=True)
+log_path = os.path.join(log_dir, "blocks.log")
 
 
 def log(msg):
@@ -58,20 +66,28 @@ def du(path):
     return total
 
 
-SIZE_LEDGER = os.path.join(work, f"{a.name}_sizes.json")
+SIZE_LEDGER = os.path.join(block_root, "sizes.json")
+LEGACY_LEDGER = os.path.join(work, f"{a.name}_sizes.json")
 
 
 def _load_sizes():
-    if os.path.exists(SIZE_LEDGER):
-        try:
-            return json.load(open(SIZE_LEDGER))
-        except (OSError, json.JSONDecodeError):
-            pass
+    for ledger in (SIZE_LEDGER, LEGACY_LEDGER):
+        if os.path.exists(ledger):
+            try:
+                return json.load(open(ledger))
+            except (OSError, json.JSONDecodeError):
+                pass
     # Seed once from existing dirs on disk so resumed runs keep accurate totals.
     sizes = {}
-    for d in os.listdir(work):
-        if d == a.name or d.startswith(a.name + "_"):
-            sizes[d] = du(os.path.join(work, d))
+    comb_dir = os.path.join(work, a.name)
+    if os.path.isdir(comb_dir):
+        sizes[a.name] = du(comb_dir)
+    for root in (aois_root, work):
+        if not os.path.isdir(root):
+            continue
+        for d in os.listdir(root):
+            if d.startswith(a.name + "_"):
+                sizes[d] = du(os.path.join(root, d))
     return sizes
 
 
@@ -84,8 +100,8 @@ def _save_sizes():
     os.replace(tmp, SIZE_LEDGER)
 
 
-def update_block_size(aoi):
-    p = os.path.join(work, aoi)
+def update_block_size(aoi, path=None):
+    p = path or (os.path.join(work, aoi) if aoi == a.name else os.path.join(aois_root, aoi))
     if os.path.isdir(p):
         _block_sizes[aoi] = du(p)
         _save_sizes()
@@ -117,7 +133,13 @@ else:
     cells = {(round(w * 8) / 8, round(s * 8) / 8) for w, s in db.execute(
         "select west, south from sheets where state = ? and grid_size like '7.5%'", (a.state,))}
 n_primary = len(cells)
-region = os.path.expanduser(a.region) if a.region else os.path.join(work, "regions", a.state.lower().replace(" ", "_") + ".geojson")
+region_slug = a.state.lower().replace(" ", "_") + ".geojson"
+if a.region:
+    region = os.path.expanduser(a.region)
+else:
+    cand_cache = os.path.join(work, "cache", "regions", region_slug)
+    cand_legacy = os.path.join(work, "regions", region_slug)
+    region = cand_cache if os.path.exists(cand_cache) else cand_legacy
 if a.state.upper() != "CONUS" and os.path.exists(region):
     g = json.load(open(region))
     geoms = [f["geometry"] for f in g["features"]] if "features" in g else [g]
@@ -160,8 +182,10 @@ order = sorted(blocks, key=lambda k: math.hypot(k[0] + a.block_w / 2 - x0, (k[1]
 template = open(a.template).read()
 
 
-def make_config(aoi, geoid="00"):
-    t = re.sub(r'(?m)^name = ".*"$', f'name = "{aoi}"', template, count=1)
+def make_config(aoi, geoid="00", aoi_dir=None):
+    t = re.sub(r'(?m)^dir = ".*"\n', "", template)
+    repl = f'name = "{aoi}"' + (f'\ndir = "{aoi_dir}"' if aoi_dir else "")
+    t = re.sub(r'(?m)^name = ".*"$', repl, t, count=1)
     t = re.sub(r'(?m)^geoid = ".*"$', f'geoid = "{geoid}"', t, count=1)
     t = re.sub(r"(?m)^prune_clipped = .*$", f"prune_clipped = {'true' if a.prune else 'false'}", t)
     p = os.path.join(cfg_dir, f"{aoi}.toml")
@@ -169,19 +193,21 @@ def make_config(aoi, geoid="00"):
     return p
 
 
-binary = os.path.join(work, f"{a.name}_bin", "histopo")
+binary = os.path.join(block_root, "bin", "histopo")
 os.makedirs(os.path.dirname(binary), exist_ok=True)
 # copy to a temp file and rename: overwriting a binary in place leaves macOS with a stale code
 # signature for that inode and every later launch is killed (SIGKILL, exit -9)
 shutil.copy2(a.bin, binary + ".new")
 os.replace(binary + ".new", binary)
 
-done, configs = [], []
+done, configs, block_rows = [], [], []
+combine_status = "skipped"
+run_t0 = time.time()
 for i, key in enumerate(order):
     cs = blocks[key]
     aoi = f"{a.name}_{key[0]:+07.2f}_{key[1]:05.2f}".replace("+", "e").replace("-", "w").replace(".", "")
-    cfg = make_config(aoi)
-    d = os.path.join(work, aoi)
+    cfg = make_config(aoi, aoi_dir=f"blocks/{a.name}/aois/{aoi}")
+    d = os.path.join(aois_root, aoi)
     os.makedirs(d, exist_ok=True)
     e = 0.002
     feats = [[[[w + e, s + e], [w + 0.125 - e, s + e], [w + 0.125 - e, s + 0.125 - e], [w + e, s + 0.125 - e], [w + e, s + e]]] for w, s in cs]
@@ -191,25 +217,30 @@ for i, key in enumerate(order):
     used, free = area_bytes(), free_bytes()
     if (a.budget_gb > 0 and used + need > a.budget_gb * 1e9) or free - need < a.min_free_gb * 1e9:
         log(f"STOP before block {i + 1}/{len(order)} {aoi}: area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB, block needs ~{need / 1e9:.1f} GB")
+        block_rows.append([aoi, len(cs), "budget_stop", "-", f"{_block_sizes.get(aoi, 0) / 1e6:.0f} MB"])
         break
     if a.dry_run:
         log(f"would build {aoi} ({len(cs)} cells)")
         configs.append(cfg)
+        block_rows.append([aoi, len(cs), "dry_run", "-", "-"])
         continue
     log(f"block {i + 1}/{len(order)} {aoi}: {len(cs)} cells (area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB)")
     t0 = time.time()
     cmd = [binary, "plan", "--config", cfg] if a.plan_only else [binary, "run", "--config", cfg, "--resume"]
     r = subprocess.run(cmd, capture_output=True, text=True)
+    dt = time.time() - t0
     tail = [l for l in r.stdout.splitlines() if l.startswith("[")]
-    log(f"  exit {r.returncode} in {time.time() - t0:.0f}s")
+    log(f"  exit {r.returncode} in {dt:.0f}s")
     for l in tail:
         log("    " + l[:160])
     if r.returncode == 2:
         log("  HARD FAILURE: " + (r.stderr.strip().splitlines() or ["?"])[-1][:300])
+        block_rows.append([aoi, len(cs), "FAILED (2)", f"{dt:.0f}s", "-"])
         continue
     configs.append(cfg)
     done.append(aoi)
-    update_block_size(aoi)
+    update_block_size(aoi, d)
+    block_rows.append([aoi, len(cs), f"ok ({r.returncode})", f"{dt:.0f}s", f"{_block_sizes.get(aoi, 0) / 1e6:.0f} MB"])
 
 if configs and not a.dry_run and not a.plan_only:
     combined = make_config(a.name, "04")
@@ -218,6 +249,33 @@ if configs and not a.dry_run and not a.plan_only:
     for l in r.stdout.splitlines():
         log("  " + l)
     if r.returncode:
+        combine_status = f"failed ({r.returncode})"
         log("  COMBINE FAILED: " + r.stderr.strip()[-500:])
-    update_block_size(a.name)
+    else:
+        combine_status = "ok"
+    update_block_size(a.name, os.path.join(work, a.name))
 log(f"finished: {len(done)} blocks built; area {area_bytes() / 1e9:.1f} GB, free {free_bytes() / 1e9:.1f} GB")
+
+rep = PdfReport(
+    f"blocks.py report: {a.name}",
+    f"State/area: {a.state} | Mode: {'dry-run' if a.dry_run else ('plan-only' if a.plan_only else 'build+combine')} | Block workspace: {block_root}",
+    tool="blocks.py",
+)
+rep.facts([
+    ("area / state", a.state),
+    ("total cells", len(cells)),
+    ("total blocks", len(order)),
+    ("blocks finished", len(done)),
+    ("combine status", combine_status),
+    ("prune_clipped", str(bool(a.prune))),
+    ("area footprint", f"{area_bytes() / 1e9:.2f} GB"),
+    ("elapsed", f"{time.time() - run_t0:.1f} s"),
+])
+rep.heading("Block execution table")
+rep.table(["block", "cells", "status", "time", "size"], [2.8, 0.8, 1.4, 1.0, 1.2], block_rows)
+blocks_pdf = os.path.join(block_root, "reports", "blocks_report.pdf")
+rep.save(blocks_pdf)
+if not a.dry_run:
+    comb_pdf = os.path.join(work, a.name, "reports", "pdf", "blocks_report.pdf")
+    rep.save(comb_pdf)
+log(f"report: {blocks_pdf}")

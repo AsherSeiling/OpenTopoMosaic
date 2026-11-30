@@ -196,8 +196,9 @@
         </div>
         <div id="ed-layers-list" style="max-height:130px; overflow-y:auto; background:#0f1419; border:1px solid var(--border); border-radius:6px; padding:6px; font-size:11.5px;"></div>
         <div class="row" style="margin-top:6px;">
-          <button id="btn-dl-csv" style="flex:1; font-size:11.5px;">Download Dataset CSV</button>
-          <button id="btn-dl-json" style="flex:1; font-size:11.5px;">Download JSON</button>
+          <button id="btn-dl-csv" style="flex:1; font-size:11.5px;">Dataset CSV</button>
+          <button id="btn-dl-json" style="flex:1; font-size:11.5px;">JSON</button>
+          <button id="btn-dl-pdf" style="flex:1; font-size:11.5px;">PDF Report</button>
         </div>
       </div>
       <div id="rule-custom" style="display:none; margin-top:8px">
@@ -785,6 +786,7 @@
     }
     document.getElementById("btn-dl-csv").onclick = () => downloadDataset("csv");
     document.getElementById("btn-dl-json").onclick = () => downloadDataset("json");
+    document.getElementById("btn-dl-pdf").onclick = () => downloadDataset("pdf");
 
     // Save & Run
     document.getElementById("btn-save").onclick = async () => {

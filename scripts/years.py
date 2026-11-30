@@ -8,7 +8,10 @@ usage: scripts/years.py --catalog ~/histopo-work/catalog/htmc.sqlite \
 A region is a GeoJSON (Polygon/MultiPolygon features; the 7.5' cells intersecting it) or the
 word "conus" (every cell with a quad from the 48 contiguous states + DC). Stdlib only.
 """
-import argparse, json, math, os, re, sqlite3, sys
+import argparse, json, math, os, pathlib, re, sqlite3, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pdf_report import PdfReport  # noqa: E402
 
 CONUS_EXCLUDE = {"Alaska", "Hawaii", "Puerto Rico", "Virgin Islands", "Guam", "American Samoa",
                  "Northern Mariana Islands", "Federated States of Micronesia", "Republic of Palau"}
@@ -95,7 +98,7 @@ def md_table(cur, rows):
     return "\n".join(out)
 
 
-def run_region(catalog, name, spec):
+def run_region(catalog, name, spec, pdf_sections=None):
     # In-memory main db; the catalog is attached read-only as `cat`.
     db = sqlite3.connect("file::memory:", uri=True)
     db.execute("ATTACH DATABASE ? AS cat", (f"file:{os.path.expanduser(catalog)}?mode=ro",))
@@ -109,20 +112,27 @@ def run_region(catalog, name, spec):
                 db.execute(sql)
         states = ",".join("?" * len(CONUS_EXCLUDE))
         db.execute(f"INSERT OR IGNORE INTO region_cells SELECT DISTINCT cell FROM q WHERE state NOT IN ({states})", sorted(CONUS_EXCLUDE))
-        out.append("Region: every 7.5' cell with a quad from the 48 contiguous states + DC.\n")
+        region_desc = "every 7.5' cell with a quad from the 48 contiguous states + DC"
+        out.append(f"Region: {region_desc}.\n")
     else:
         cells = cells_for_geojson(spec)
         db.executemany("INSERT INTO region_cells VALUES (?)", [(c,) for c in cells])
         for n, sql in statements(text):
             if n is None:
                 db.execute(sql)
+        region_desc = f"7.5' cells intersecting {os.path.basename(spec)}"
         out.append(f"Region: 7.5' cells intersecting `{os.path.basename(spec)}`.\n")
+    tables = []
     for n, sql in statements(text):
         if n is None:
             continue
         cur = db.execute(sql)
         rows = cur.fetchall()
+        cols = [d[0] for d in cur.description]
         out.append(f"**{n}**\n\n{md_table(cur, rows)}\n")
+        tables.append((n, cols, rows))
+    if pdf_sections is not None:
+        pdf_sections.append((name, region_desc, tables))
     return "\n".join(out)
 
 
@@ -131,15 +141,34 @@ def main():
     ap.add_argument("--catalog", default="~/histopo-work/catalog/htmc.sqlite")
     ap.add_argument("--region", action="append", required=True, help="name=geojson|conus")
     ap.add_argument("--out")
+    ap.add_argument("--pdf", help="PDF report path (default: <out>.pdf or <catalog_dir>/reports/years_report.pdf)")
     a = ap.parse_args()
     parts = ["# 7.5' quad year availability\n"]
+    sections = []
     for r in a.region:
         name, spec = r.split("=", 1)
-        parts.append(run_region(a.catalog, name, spec))
+        parts.append(run_region(a.catalog, name, spec, sections))
         print(f"done: {name}", file=sys.stderr)
     text = "\n".join(parts)
     if a.out:
-        open(os.path.expanduser(a.out), "w").write(text)
+        out_p = pathlib.Path(os.path.expanduser(a.out))
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text)
+    if a.pdf:
+        pdf_p = pathlib.Path(os.path.expanduser(a.pdf))
+    elif a.out:
+        pdf_p = pathlib.Path(os.path.expanduser(a.out)).with_suffix(".pdf")
+    else:
+        pdf_p = pathlib.Path(os.path.expanduser(a.catalog)).parent / "reports" / "years_report.pdf"
+    rep = PdfReport("years.py edition coverage report", f"Catalog: {os.path.expanduser(a.catalog)}", tool="years.py")
+    for rname, desc, tables in sections:
+        rep.heading(f"Region: {rname}")
+        rep.line(desc, size=8.5, color=(0.35, 0.35, 0.38))
+        for tname, cols, rows in tables:
+            rep.line(tname, size=9.5, bold=True)
+            rep.table(cols, [1.0] * len(cols), rows[:40], size=7.0)
+    rep.save(pdf_p)
+    print(f"report: {pdf_p}", file=sys.stderr)
     print(text)
 
 

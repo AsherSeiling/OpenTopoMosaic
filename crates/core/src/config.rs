@@ -30,6 +30,9 @@ pub struct Config {
 pub struct AoiConfig {
     /// Short name used in file names, e.g. "putnam".
     pub name: String,
+    /// Optional AOI directory path (relative to `work_dir` or absolute); defaults to `<work>/<name>`.
+    #[serde(default)]
+    pub dir: Option<String>,
     /// Census county GEOID (state+county FIPS), e.g. "47141".
     pub geoid: String,
     #[serde(default = "default_tigerweb")]

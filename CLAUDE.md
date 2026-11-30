@@ -90,6 +90,7 @@ cargo build --release
 ./target/release/histopo run --config configs/putnam.toml [--resume] [--stage clip]
 ./target/release/histopo qa --config configs/putnam.toml
 ./target/release/histopo publish --config configs/putnam.toml --target qgis
+./target/release/histopo clean --config configs/putnam.toml [--all-aois] [--prune-clipped] [--drop-ovr] [--dry-run]
 scripts/build.sh --state Tennessee --name tn50s --template configs/tn_1950s.toml   # whole state + progress bar
 scripts/gui.sh [--port 8765]                                                # localhost Area & Edition Planner GUI
 ./scripts/doctor.sh                                                        # verify Rust, GDAL, PROJ NADCON5, catalog
@@ -100,9 +101,9 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
 
 ## Where things live
 - Data: `work_dir` (default `~/histopo-work`), NEVER in the repo.
-  - `catalog/htmc.sqlite` (shared), `<aoi>/plan.json`, `<aoi>/clipped/`, `<aoi>/histopo_*.tif`
-  - Reports: `<aoi>/reports/<stage>.json`, `coverage.json`, `qa.json`, `quarantine.json`,
-    `quarantine/*.png` thumbnails, `RUN_SUMMARY.md`
+  - `catalog/htmc.sqlite` (+ `reports/catalog_report.pdf`), `cache/downloads/<scan_id>.tif` (shared raw cache with `.verified/` markers), `cache/regions/`, `blocks/<area>/aois/<block>/`
+  - `<aoi>/plan.json`, `clipped/`, `histopo_*.tif`
+  - Reports: `<aoi>/reports/<stage>.json`, `reports/pdf/<tool>_report.pdf` (dedicated PDF for every CLI & Python tool), `coverage.json`, `qa.json`, `quarantine.json`, `quarantine/*.png`, `RUN_SUMMARY.md`
   - PDF report: `<aoi>/histopo_<aoi>_report.pdf` (+ `reports/history/report_<UTC stamp>.pdf`)
   - Manual fixes: `<aoi>/overrides.toml` (blacklist, qa_accept, force_edition, shift, force_datum)
   - QGIS project: `<aoi>/histopo_<aoi>.qgs`

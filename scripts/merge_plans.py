@@ -8,7 +8,10 @@ software picked (scan id, map name, survey year, imprint, distance from the wind
 With --compare, each row also gets the pick of another area's first layer (e.g. the latest
 mosaic) and whether it changed. Reads plans only; nothing is downloaded or built.
 """
-import argparse, collections, csv, glob, json, os
+import argparse, collections, csv, glob, json, os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pdf_report import PdfReport  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--name", required=True, help="block prefix used with blocks.py")
@@ -24,7 +27,10 @@ work = os.path.expanduser(a.work)
 def picks(prefix, epoch=None):
     """cell (west, south) -> sheet dict, from the top-most sheet of each layer per block."""
     out = {}
-    for p in sorted(glob.glob(os.path.join(work, f"{prefix}_*", "plan.json"))):
+    plans = sorted(glob.glob(os.path.join(work, "blocks", prefix, "aois", f"{prefix}_*", "plan.json")))
+    if not plans:
+        plans = sorted(glob.glob(os.path.join(work, f"{prefix}_*", "plan.json")))
+    for p in plans:
         plan = json.load(open(p))
         for layer in plan["layers"]:
             if epoch and layer["epoch"] != epoch:
@@ -88,4 +94,27 @@ md += ["", "| decade | cells |", "|---|---:|"] + [f"| {k} | {v} |" for k, v in s
 md += ["", "| years outside the window | cells |", "|---:|---:|"] + [f"| {k} | {v} |" for k, v in sorted(offs.items())]
 open(base + ".md", "w").write("\n".join(md) + "\n")
 print("\n".join(md))
-print(f"\nwrote {base}.json/.csv/.md")
+
+rep = PdfReport(
+    f"merge_plans.py report: {a.name} ({a.epoch})",
+    f"Window {a.y0}-{a.y1} | Combined selection catalog",
+    tool="merge_plans.py",
+)
+rep.facts([
+    ("area", a.name),
+    ("epoch", a.epoch),
+    ("window", f"{a.y0}-{a.y1}"),
+    ("cells", len(rows)),
+    ("in window", f"{src['in window']} ({100 * src['in window'] / len(rows):.0f}%)"),
+    ("fallback", f"{src['older']} older / {src['newer']} newer"),
+])
+rep.heading("Selection by decade")
+rep.table(["decade", "cells"], [1.0, 1.0], [[k, v] for k, v in sorted(dec.items())])
+rep.heading("Selected quads (sample)")
+rep.table(
+    ["name", "scan_id", "year", "imprint", "source", "offset"],
+    [2.2, 1.0, 0.8, 0.9, 1.2, 0.8],
+    [[r["name"], r["scan_id"], r["year"] or "-", r["imprint"] or "-", r["source"], r["years_off"]] for r in rows[:60]],
+)
+pdf_p = rep.save(os.path.join(outdir, "reports", "pdf", f"merge_plans_{a.epoch}_report.pdf"))
+print(f"\nwrote {base}.json/.csv/.md and {pdf_p}")
