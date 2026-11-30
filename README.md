@@ -27,10 +27,11 @@ colour-corrected to the official USGS symbol standard and stitched with repaired
 
 1. [Why this exists](#why-this-exists)
 2. [What you get](#what-you-get)
-3. [Requirements](#requirements)
-4. [Quick start (one county)](#quick-start-one-county)
-5. [Building a whole state (blocks + combine)](#building-a-whole-state-blocks--combine)
-6. [How the pipeline works, stage by stage](#how-the-pipeline-works-stage-by-stage)
+3. [Requirements & Installation](docs/install-and-build.md)
+4. [Localhost Planner GUI (area & edition picker)](#localhost-planner-gui-area--edition-picker)
+5. [Quick start (one county)](#quick-start-one-county)
+6. [Building a whole state or entire country (blocks + combine)](#building-a-whole-state-or-entire-country-blocks--combine)
+7. [How the pipeline works, stage by stage](#how-the-pipeline-works-stage-by-stage)
    - [Catalog](#1-catalog)
    - [Plan / select](#2-plan--select)
    - [Fetch](#3-fetch)
@@ -103,12 +104,14 @@ block COGs with the cross-block seams repaired, plus merged shapefiles and one Q
 
 ## Requirements
 
+For full macOS/Linux setup instructions, troubleshooting, and storage guidance, see **[docs/install-and-build.md](docs/install-and-build.md)** or run `./scripts/doctor.sh` after cloning.
+
 | Tool | Notes |
 |---|---|
 | **Rust** (stable, 2021 edition) | `cargo build --release` |
 | **GDAL ≥ 3.6** (CLI tools) | `gdalinfo`, `gdal_translate`, `gdalwarp`, `gdalbuildvrt`, `gdaladdo`, `ogr2ogr`. A **release build** is strongly recommended: on macOS Homebrew GDAL (`/opt/homebrew/bin`) is 5–13× faster than a MacPorts debug build for LUT/COG work. |
 | **PROJ with the NADCON5 grid** | `us_noaa_nadcon5_nad27_nad83_1986_conus.tif`. Get it with `projsync --all` (or download that one file into a PROJ data dir). The pipeline **refuses to run** if NAD27→NAD83 would not use this grid. |
-| **Python 3 + numpy** | Only for the helper scripts (`blocks.py`, `years.py`, `align_check.py`). |
+| **Python 3 + numpy** | `numpy` is only needed for `scripts/align_check.py`. The Planner GUI (`scripts/gui.sh`), `blocks.py`, `years.py`, and `bench_compare.py` use the Python 3 standard library only. |
 | **QGIS** (optional) | To open the generated `.qgs` projects. |
 | Disk | About 13 MB per raw 24k scan (kept for rebuilds), about 80 MB per clipped sheet while a block is building (deleted after the mosaic if `prune_clipped`), and about 17 MB of final COG per quad. Tennessee: about 9 GB of downloads plus 12 GB of COGs. |
 
@@ -116,6 +119,25 @@ GDAL discovery: `HISTOPO_GDAL_BIN` if set; otherwise every `gdalinfo` on `PATH` 
 Homebrew/MacPorts locations. The first one whose PROJ setup resolves NADCON5 wins, release
 builds first. Every GDAL call goes through one runner that sets `PROJ_DATA` and
 `PROJ_ONLY_BEST_DEFAULT=YES`, so no transformation silently falls back to a less accurate one.
+
+---
+
+## Localhost Planner GUI (area & edition picker)
+
+For an interactive workflow before running builds—selecting an area on a map (draw BBox, pick quads, load a **State** polygon via Census TIGERweb, load a **County**, preview the **Entire Country / CONUS**, or upload/load a `.geojson`), narrowing editions (including **Exact Edition** by `date_on_map` + `imprint_year` and **Every Edition Dataset** across all edition/imprint combinations), generating per-year-type layers, and running single-AOI or block-based **State / CONUS** builds live with a **Stop** button—launch the localhost GUI:
+
+```bash
+./scripts/gui.sh
+```
+
+See **[How-To-Use Guide](docs/how-to-use.md)** and **[Install & Building Guide](docs/install-and-build.md)** for full walkthroughs.
+
+| View | What You Can Do |
+|---|---|
+| ![Planner GUI with Cell Editions Inspector](docs/images/gui_main_inspector.png) | **Pick areas & inspect quads:** Drag a BBox, pick individual 7.5′ cells, load a **State** boundary (cached from TIGERweb), query a Census **County**, or upload/load any `.geojson`. Click any quad to inspect all historical editions and **Pin** (`[[force_edition]]`) or **Ban** (`blacklist`) scans. |
+| ![Planner GUI with Series Window filter](docs/images/gui_series_filter.png) | **Narrow editions & build edition datasets:** Switch scale bands (`24k`, `62.5k`, `100k`, `250k`) and rules (`Latest`, `Earliest`, `Series window`, `Strict decade`, `Exact Edition (year + imprint)`, `Every Edition Dataset`, or `Custom year priority`), download `editions_dataset.{csv,json}`, and launch single-AOI or State/CONUS block builds from the browser. |
+| ![Planner GUI Entire Country CONUS view](docs/images/gui_conus.png) | **Entire Country (CONUS):** Preview all ~53,423 contiguous-US cells aggregated as 1°×0.5° blocks with exact nationwide coverage/size estimates, zoom into any block, and export a `scripts/blocks.py --state CONUS` config. |
+| ![Planner GUI Quick Help modal](docs/images/gui_help.png) | **In-app Quick Help:** Built-in `? Help` modal documenting every control, filter, override, and export path. |
 
 ---
 
@@ -161,15 +183,19 @@ polygon works: write your own `aoi.geojson` into the AOI directory before `plan`
 
 ---
 
-## Building a whole state (blocks + combine)
+## Building a whole state or entire country (blocks + combine)
 
-A state is too big for one AOI on a laptop disk: every sheet's full-resolution clip has to exist
-until its mosaic is written. `scripts/blocks.py` splits the state into **1° × 0.5° blocks** of
-7.5′ cells (32 quads each) and builds them one at a time. With `prune_clipped` on, each block's
-intermediates are deleted after its COG is written. Finally it runs `histopo combine`:
+A state or country is too big for one AOI on a laptop disk: every sheet's full-resolution clip has to exist
+until its mosaic is written. `scripts/blocks.py` splits a state (or the entire contiguous US via `--state CONUS`)
+into **1° × 0.5° blocks** of 7.5′ cells (up to 32 quads each) and builds them one at a time. With `prune_clipped` on,
+each block's intermediates are deleted after its COG is written. Finally it runs `histopo combine`:
 
 ```bash
+# Whole state
 python3 scripts/blocks.py --state Tennessee --name tn --template configs/putnam.toml
+
+# Entire contiguous US (CONUS) — use --prune to keep disk usage bounded
+python3 scripts/blocks.py --state CONUS --name conus --template configs/conus.toml --prune
 ```
 
 - One config per block is generated from the template into `<work>/tn_configs/`.
@@ -302,8 +328,11 @@ any region, so only `latest` is built. The engine still supports more epochs and
 | **Duplicate content** (after QA) | The sheet's image matches another quad's sheet anywhere ever built (48×60 high-pass fingerprint, shared store, threshold 0.5; different quads score ≤ 0.15, a copied map ≥ 0.8). The scan whose title does not confirm its name is excluded and the AOI is re-planned once; ambiguous pairs are reported for review. |
 
 Failing sheets go to `reports/quarantine.json` with PNG thumbnails in `reports/quarantine/`.
-They are left out of the mosaic unless accepted in `overrides.toml`. QA results of pruned
-sheets carry forward, so a resumed run doesn't need their clips.
+They are left out of the mosaic unless accepted in `overrides.toml`. When `clip` quarantines a
+sheet during a full `histopo run` (e.g. a catalog-vs-GeoTIFF datum mismatch), the CLI
+automatically excludes it for that run and triggers one fallback re-plan pass to pick an earlier
+valid edition. Passing/accepted QA results and pruned sheets carry forward keyed by
+`ClippedSheet.hash` and `QaConfig`, so resumed runs skip redundant raster checks.
 
 ### 6. Mosaic
 
@@ -312,8 +341,8 @@ sheets carry forward, so a resumed run doesn't need their clips.
 - **Seam repair:** shared neatline edges are measured, and the residual neatline line is
   **interpolated away**. The patches sit on top in the VRT ([details](#seams-in-depth)).
 - **Grid removal:** later reprints carry a printed **1000 m UTM grid**. It is located from the
-  known grid geometry (strip reads only, 4 probe lines first) and filled edge-directed
-  (`remove_grid`).
+  known grid geometry (4 probe strips first; if any hits, one full-sheet read and one combined
+  patch raster per sheet) and filled edge-directed (`remove_grid`).
 - **Build:** `gdalbuildvrt` per (epoch, band) in preference order, then a **COG** (JPEG q85,
   internal mask, GoogleMapsCompatible, overviews).
 - **Pruning:** with `prune_clipped`, the clipped tifs are deleted after a clean mosaic (sidecars
@@ -477,7 +506,10 @@ grid_sizes = ["7.5 X 7.5 Minute"]
 
 [[epochs]]
 name = "latest"
-rule = "latest"                      # or year/decade windows
+rule = "latest"                      # latest | earliest | decade | edition
+# rule = "edition"                   # exact edition: date_on_map and/or imprint_year
+# year = 1954                        # map/survey year (date_on_map)
+# imprint = 1983                     # print/revision year (imprint_year)
 
 [fetch]
 concurrency = 16
@@ -563,6 +595,10 @@ scan_id = 345678
 scan_id = 456789                           # (disables the distortion fit for this sheet)
 dx = 3.5
 dy = -2.0
+
+[[force_datum]]                            # override catalog-vs-file CRS mismatch quarantine in clip
+scan_id = 313661
+datum = "NAD27"
 ```
 
 ---
@@ -610,7 +646,10 @@ Speed comes from:
 
 | Script | Purpose |
 |---|---|
-| `scripts/blocks.py` | Build a whole state as blocks, then combine (see above). |
+| `scripts/gui.sh` / `scripts/gui.py` | Launch the localhost Area & Edition Planner GUI (`http://127.0.0.1:8765`) for BBox/State/County/CONUS selection, `.geojson` upload, exact edition / every-edition dataset export, quad pinning, and live single-AOI or State/CONUS block builds. |
+| `scripts/doctor.sh` | Environment preflight check: Rust/Cargo, release binary, GDAL release vs debug, PROJ NADCON5 grid, Python 3, Tesseract, and work dir / catalog SQLite. |
+| `scripts/blocks.py` | Build a whole state or `--state CONUS` as 1°×0.5° blocks, then combine (with O(1) disk-budget tracking). |
+| `scripts/bench_compare.py` | Compare wall time, GDAL subprocess counts, QA metrics, and seam metrics between two runs. |
 | `scripts/years.py` + `queries/years.sql` | Which edition years/decades are available or complete for one or more regions, written to a Markdown table. |
 | `scripts/align_check.py --config <cfg>` | Horizontal alignment of each sheet vs USGS 3DEP contours and NHD flowlines, written to `reports/alignment.{json,csv}`. Uses the public USGS services. |
 | `scripts/make_fixtures.sh` | Regenerate the small synthetic GeoTIFF test fixtures. |
@@ -674,11 +713,15 @@ cargo build --release
   duplicate-content QA checks now catch this automatically: exclusions are kept in
   `<work>/catalog/content_check.json` (shared by every AOI) and the next edition is used. A scan
   whose title cannot be read and whose map lies outside every area built can still slip through.
-- **Block edges at small scales:** fixed. `combine` now builds external overviews
-  (`<vrt>.ovr`, average, JPEG at the COG quality) from the final seam-repaired VRT, so zoomed-out
-  views no longer use each block COG's own pre-repair overviews. Delete the `.ovr` to fall back.
+- **Block edges at small scales:** fixed. `combine` adds internal overviews (`2..32`) to each
+  cross-block seam patch and writes `<OverviewList resampling="average">...</OverviewList>` on the
+  combined VRT so GDAL/MapServer read the block COGs' and patches' internal overviews directly
+  (avoiding multi-GB `.vrt.ovr` pyramids; set `mosaic.combine_external_overviews = true` to
+  materialize an external `<vrt>.ovr` file instead).
 - **Platform:** developed and tested on macOS. Linux should work with GDAL + PROJ grids
   installed.
+
+See also: [How-To-Use Guide](docs/how-to-use.md) · [CONUS Multi-Year Stackable Spec](docs/specs/conus_multiyear.md).
 
 ---
 

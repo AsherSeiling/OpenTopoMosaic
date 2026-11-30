@@ -126,7 +126,7 @@ shapefile as jog_px / jog_segs / jog_corr. Measurement only.
 
 ## Added: combine (`combine.rs`, `histopo combine --blocks <configs>`)
 VRT (-addalpha) over the block COGs; seams between sheets of different blocks are processed
-on it and their patches (3 bands + internal mask) are listed on top. Reports
+on it and their patches (3 bands + internal mask, with internal overviews `2..32`) are listed on top. Reports
 `reports/seams_<e>_<b>.json`, `reports/combine.json`; publish merges frames/quads_all/seams
 shapefiles and footprints and writes one .qgs.
 
@@ -134,11 +134,9 @@ shapefiles and footprints and writes one .qgs.
 Mosaic no longer colour-matches: sheets arrive corrected from clip. `color_inputs` only writes
 `reports/color_<epoch>_<band>.json` from the sidecars.
 
-## Added: combined-VRT overviews (`combine.rs`, `OVR_VERSION` 1)
-After the cross-block seam patches are layered into the combined VRT, `combine` runs
-`gdaladdo -ro -r average` with JPEG (quality = `mosaic.jpeg_quality`, pixel interleave) for
-factors 2..N until the long side is <= 256 px, writing `<vrt>.ovr` (mask overviews included).
-Readers of the VRT then use these instead of the block COGs' internal overviews, which predate the
-cross-block repair and showed block edges at state zoom. `<vrt>.ovr.hash` (VRT text + every
-input's size/mtime + OVR_VERSION) skips the rebuild when nothing changed. Tennessee: about an
-hour (measured 1.4 s per 16 Mpx).
+## Added: combined-VRT overviews (`combine.rs`, `OVR_VERSION` 2)
+By default (`mosaic.combine_external_overviews = false`), `combine` builds internal overviews on each
+cross-block seam patch, removes any stale `<vrt>.ovr`, and writes `<OverviewList resampling="average">2 4 ... N</OverviewList>`
+into the combined VRT so GDAL/MapServer read each block COG's and patch's internal overviews directly
+(avoiding multi-GB `<vrt>.ovr` pyramids). When `mosaic.combine_external_overviews = true`, `combine`
+runs `gdaladdo -ro -r average` with JPEG (`mosaic.jpeg_quality`) for factors `2..N` into `<vrt>.ovr`.

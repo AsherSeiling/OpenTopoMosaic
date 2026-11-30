@@ -118,6 +118,13 @@ fn good_sheets_and_seam_pass() {
     assert!(layout.report("qa").exists());
     let back: QaReport = read_json(&layout.report("qa")).unwrap();
     assert_eq!(back.sheets.len(), 2);
+    assert_eq!(back.carried_forward, 0);
+
+    // Re-running QA with unchanged clips carries sheets + seam forward without re-reading rasters.
+    let rep2 = run_qa(&gdal, &cfg(), &layout, &p, &Overrides::default()).unwrap();
+    assert_eq!(rep2.sheets_checked, 2);
+    assert_eq!(rep2.seams.len(), 1);
+    assert_eq!(rep2.carried_forward, 3);
 }
 
 #[test]

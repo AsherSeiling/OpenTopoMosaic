@@ -354,11 +354,17 @@ pub fn build_plan_with(
     Ok((plan, report))
 }
 
-/// Whether a candidate is eligible for this epoch (decade rule filters by date_on_map).
+/// Whether a candidate is eligible for this epoch (decade and edition rules filter by year/imprint).
 fn in_epoch(epoch: &EpochConfig, c: &Cand) -> bool {
     match epoch.rule {
         EpochRule::Latest | EpochRule::Earliest | EpochRule::Series => true,
         EpochRule::Decade => epoch.decade.is_some_and(|d| c.sheet.date_on_map.is_some_and(|y| y >= d && y <= d + 9)),
+        EpochRule::Edition => {
+            epoch.year.is_none_or(|y| c.sheet.date_on_map == Some(y))
+                && epoch.imprint.is_none_or(|imp| c.sheet.imprint_year == Some(imp))
+                && epoch.from.is_none_or(|y0| c.sheet.date_on_map.is_some_and(|y| y >= y0))
+                && epoch.to.is_none_or(|y1| c.sheet.date_on_map.is_some_and(|y| y <= y1))
+        }
     }
 }
 

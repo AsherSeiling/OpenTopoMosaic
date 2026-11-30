@@ -1,0 +1,849 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenTopoMosaic — Area &amp; Edition Planner</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <style>
+    :root {
+      --bg: #0f1419; --panel: #161d24; --card: #1d2630; --border: #2c3846;
+      --text: #e6edf3; --muted: #93a1b1; --accent: #38bdf8; --good: #34d399;
+      --warn: #fbbf24; --bad: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: grid; grid-template-columns: 390px 1fr; overflow: hidden; }
+    aside { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    main { display: grid; grid-template-rows: 1fr auto; height: 100vh; position: relative; }
+    #map { width: 100%; height: 100%; background: #10161c; }
+    h1 { font-size: 16px; margin: 0; display: flex; justify-content: space-between; align-items: center; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px 0; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 11px; }
+    .row { display: flex; gap: 6px; align-items: center; margin-bottom: 7px; }
+    .row:last-child { margin-bottom: 0; }
+    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 3px; }
+    input, select, textarea { width: 100%; background: #0f1419; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 8px; font-size: 12.5px; }
+    input[type="checkbox"] { width: auto; }
+    button { background: #263240; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; font-weight: 500; }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
+    button.good { background: #059669; border-color: #10b981; color: #fff; }
+    button.active { background: #0369a1; border-color: var(--accent); color: #fff; }
+    .tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+    .tabs button { padding: 4px 8px; font-size: 11.5px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; text-align: center; }
+    .stat-box { background: #111820; border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
+    .stat-val { font-size: 15px; font-weight: 700; color: var(--accent); }
+    .stat-lbl { font-size: 10.5px; color: var(--muted); }
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+    .chip { background: #0f1419; border: 1px solid var(--border); border-radius: 12px; padding: 2px 8px; font-size: 11px; display: inline-flex; align-items: center; gap: 5px; }
+    .chip button { border: none; background: none; color: var(--muted); padding: 0; font-size: 12px; cursor: pointer; }
+    #bottom-bar { background: var(--panel); border-top: 1px solid var(--border); padding: 10px 14px; display: grid; grid-template-columns: 1fr 340px; gap: 14px; max-height: 230px; }
+    #hist-wrap { display: flex; flex-direction: column; min-width: 0; }
+    #hist { display: flex; align-items: flex-end; gap: 2px; height: 92px; padding-top: 8px; overflow-x: auto; border-bottom: 1px solid var(--border); }
+    .bar-col { display: flex; flex-direction: column; align-items: center; min-width: 14px; cursor: pointer; }
+    .bar { width: 11px; border-radius: 2px 2px 0 0; background: var(--accent); transition: opacity 0.15s; }
+    .bar-col:hover .bar { opacity: 0.75; }
+    .bar-yr { font-size: 9px; color: var(--muted); writing-mode: vertical-rl; transform: rotate(180deg); margin-top: 3px; height: 26px; }
+    #cell-inspector { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; overflow-y: auto; max-height: 205px; font-size: 12px; }
+    .ed-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-bottom: 1px solid #25303d; gap: 6px; }
+    .ed-row:last-child { border-bottom: none; }
+    .badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #263240; }
+    .badge.win { background: #065f46; color: #a7f3d0; }
+    .badge.blk { background: #7f1d1d; color: #fecaca; }
+    pre { background: #0b0f14; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 11px; overflow: auto; max-height: 150px; margin: 6px 0 0 0; white-space: pre-wrap; }
+    .legend { position: absolute; top: 64px; right: 10px; z-index: 500; background: rgba(22, 29, 36, 0.92); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 11px; }
+    .leg-ramp { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+    .leg-swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+    .muted { color: var(--muted); font-size: 11.5px; }
+    #status-msg { font-size: 12px; min-height: 16px; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65); z-index: 2000; display: none; align-items: center; justify-content: center; padding: 20px; }
+    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; max-width: 680px; width: 100%; max-height: 86vh; overflow-y: auto; padding: 18px 20px; line-height: 1.5; font-size: 13px; }
+    .modal h3 { margin: 12px 0 6px 0; font-size: 13.5px; color: var(--accent); }
+    .modal ol, .modal ul { margin: 4px 0 8px 18px; padding: 0; }
+    .modal code { background: #0b0f14; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>
+      <span>OpenTopoMosaic Planner</span>
+      <span style="display:flex; gap:6px; align-items:center;">
+        <span class="badge" id="cat-badge">loading…</span>
+        <button id="btn-help" style="padding:2px 8px; font-size:11.5px;">? Help</button>
+      </span>
+    </h1>
+
+    <div class="card">
+      <h2>1. Area of Interest</h2>
+      <div class="tabs" id="aoi-tabs">
+        <button data-mode="bbox" class="active">Draw BBox</button>
+        <button data-mode="cells">Pick Quads</button>
+        <button data-mode="state">State</button>
+        <button data-mode="county">County</button>
+        <button data-mode="country">Entire Country</button>
+        <button data-mode="saved">Saved GeoJSON</button>
+      </div>
+
+      <div id="pane-bbox">
+        <div class="row">
+          <button id="btn-draw-bbox" class="primary" style="flex:1">Drag Rectangle on Map</button>
+          <button id="btn-clear-aoi">Clear</button>
+        </div>
+        <div class="grid2">
+          <div><label>West</label><input id="bbox-w" type="number" step="0.01" value="-85.85" /></div>
+          <div><label>East</label><input id="bbox-e" type="number" step="0.01" value="-85.20" /></div>
+          <div><label>South</label><input id="bbox-s" type="number" step="0.01" value="35.95" /></div>
+          <div><label>North</label><input id="bbox-n" type="number" step="0.01" value="36.38" /></div>
+        </div>
+        <div class="row" style="margin-top:6px"><button id="btn-apply-bbox" style="width:100%">Apply Coordinates</button></div>
+      </div>
+
+      <div id="pane-cells" style="display:none">
+        <p class="muted" style="margin:0 0 6px 0">Query a BBox first, then click quads on the map to toggle them in or out of your selection.</p>
+        <div class="row">
+          <button id="btn-clear-cells">Clear Picked (<span id="picked-count">0</span>)</button>
+        </div>
+      </div>
+
+      <div id="pane-state" style="display:none">
+        <label>State in Catalog</label>
+        <div class="row">
+          <select id="sel-state"></select>
+          <button id="btn-load-state" class="primary">Load</button>
+        </div>
+      </div>
+
+      <div id="pane-county" style="display:none">
+        <label>County GEOID (e.g. 47141) or Name</label>
+        <div class="row">
+          <input id="inp-county" placeholder="47141 or Putnam" />
+          <button id="btn-load-county" class="primary">Lookup</button>
+        </div>
+      </div>
+
+      <div id="pane-country" style="display:none">
+        <p class="muted" style="margin:0 0 8px 0">
+          Select all 7.5′ cells across the <strong>contiguous United States (48 states + DC)</strong>.
+          The map previews 1°×0.5° blocks for speed while computing exact nationwide quad counts, year histograms, and disk estimates.
+        </p>
+        <button id="btn-load-country" class="primary" style="width:100%">Load Entire Country (CONUS)</button>
+      </div>
+
+      <div id="pane-saved" style="display:none">
+        <label>Region GeoJSON in &lt;work&gt;/regions/</label>
+        <div class="row">
+          <select id="sel-saved"></select>
+          <button id="btn-load-saved" class="primary">Load</button>
+        </div>
+        <label style="margin-top:6px">Or Upload Local GeoJSON File</label>
+        <input type="file" id="inp-gj-file" accept=".geojson,.json" />
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>2. Narrow Editions</h2>
+      <div class="grid2">
+        <div>
+          <label>Scale Band</label>
+          <select id="sel-band">
+            <option value="24k">24k (7.5' quads)</option>
+            <option value="62k">62.5k (15' quads)</option>
+            <option value="100k">100k (30'x60')</option>
+            <option value="250k">250k (1°x2°)</option>
+          </select>
+        </div>
+        <div>
+          <label>Edition Rule</label>
+          <select id="sel-rule">
+            <option value="latest">Latest edition</option>
+            <option value="earliest">Earliest edition</option>
+            <option value="series">Series window (from–to)</option>
+            <option value="decade">Strict decade</option>
+            <option value="edition">Exact Edition (map year + imprint)</option>
+            <option value="all_editions">Every Edition Dataset (per year type)</option>
+            <option value="custom_order">Custom year priority</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="rule-series" style="display:none; margin-top:8px" class="grid2">
+        <div><label>Series From</label><input id="inp-from" type="number" value="1950" /></div>
+        <div><label>Series To</label><input id="inp-to" type="number" value="1959" /></div>
+      </div>
+      <div id="rule-decade" style="display:none; margin-top:8px">
+        <label>Decade Start Year</label>
+        <input id="inp-decade" type="number" step="10" value="1950" />
+      </div>
+      <div id="rule-edition" style="display:none; margin-top:8px" class="grid2">
+        <div><label>Map Year (date_on_map)</label><input id="inp-ed-year" type="number" placeholder="e.g. 1954" /></div>
+        <div><label>Revision / Imprint Year</label><input id="inp-ed-imprint" type="number" placeholder="e.g. 1983" /></div>
+      </div>
+      <div id="rule-all-editions" style="display:none; margin-top:8px">
+        <label>Generate Layer Per Year Type</label>
+        <select id="sel-layer-by">
+          <option value="year_imprint">Map Year + Revision (e.g. y1954_imp1983)</option>
+          <option value="year">Map Year only (e.g. y1954)</option>
+          <option value="imprint">Revision / Imprint Year only (e.g. imp1983)</option>
+        </select>
+        <div class="row" style="margin-top:6px; justify-content:space-between;">
+          <span class="muted" id="ed-layers-count">0 layers in AOI</span>
+          <span style="display:flex; gap:4px;">
+            <button id="btn-ed-all" style="padding:2px 6px; font-size:11px;">All</button>
+            <button id="btn-ed-none" style="padding:2px 6px; font-size:11px;">None</button>
+          </span>
+        </div>
+        <div id="ed-layers-list" style="max-height:130px; overflow-y:auto; background:#0f1419; border:1px solid var(--border); border-radius:6px; padding:6px; font-size:11.5px;"></div>
+        <div class="row" style="margin-top:6px;">
+          <button id="btn-dl-csv" style="flex:1; font-size:11.5px;">Download Dataset CSV</button>
+          <button id="btn-dl-json" style="flex:1; font-size:11.5px;">Download JSON</button>
+        </div>
+      </div>
+      <div id="rule-custom" style="display:none; margin-top:8px">
+        <label>Priority Years (comma-separated, first wins — or click histogram bars)</label>
+        <input id="inp-custom-years" placeholder="1955, 1954, 1956, 1950" />
+        <div class="chips" id="custom-chips"></div>
+      </div>
+
+      <div class="grid2" style="margin-top:8px">
+        <div><label>Min Year Filter</label><input id="inp-ymin" type="number" placeholder="any" /></div>
+        <div><label>Max Year Filter</label><input id="inp-ymax" type="number" placeholder="any" /></div>
+      </div>
+
+      <div style="margin-top:8px; display:flex; flex-direction:column; gap:4px; font-size:12px;">
+        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
+          <input type="checkbox" id="chk-excl-ortho" checked /> Exclude Orthophoto / Planimetric
+        </label>
+        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
+          <input type="checkbox" id="chk-std-only" /> Standard release only (skip Advance)
+        </label>
+        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
+          <input type="checkbox" id="chk-wood-only" /> Woodland-tagged editions only
+        </label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>3. Selection Summary</h2>
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-val" id="st-cells">0</div><div class="stat-lbl">Quads</div></div>
+        <div class="stat-box"><div class="stat-val" id="st-cov">0%</div><div class="stat-lbl">Coverage</div></div>
+        <div class="stat-box"><div class="stat-val" id="st-size">0 MB</div><div class="stat-lbl">Est. COG</div></div>
+      </div>
+      <div class="muted" style="margin-top:6px" id="st-years">Select an area to inspect editions.</div>
+    </div>
+
+    <div class="card">
+      <h2>4. Export &amp; Run</h2>
+      <div class="grid2">
+        <div><label>AOI Name</label><input id="inp-aoiname" value="putnam_gui" /></div>
+        <div><label>GEOID</label><input id="inp-geoid" value="00000" /></div>
+      </div>
+      <div style="margin-top:6px; display:flex; flex-direction:column; gap:4px; font-size:12px;">
+        <label style="margin:0; display:flex; gap:5px; align-items:center; color:var(--text);">
+          <input type="checkbox" id="chk-prune" /> Prune clips after mosaic
+        </label>
+        <label style="margin:0; display:flex; gap:5px; align-items:center; color:var(--text);">
+          <input type="checkbox" id="chk-blocks-mode" /> Use block runner (<code>scripts/blocks.py</code> for States/CONUS)
+        </label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button id="btn-save" class="good" style="flex:1">Save Dataset + TOML</button>
+        <button id="btn-plan">Run Plan</button>
+        <button id="btn-run" class="primary">Run Mosaic</button>
+        <button id="btn-stop" style="display:none; border-color:var(--bad); color:var(--bad);">Stop</button>
+      </div>
+      <div class="row" style="margin-top:4px; justify-content:space-between;">
+        <div id="status-msg" class="muted"></div>
+        <button id="btn-copy-cli" style="display:none; padding:2px 7px; font-size:11px;">Copy CLI</button>
+      </div>
+      <pre id="cli-out" style="display:none"></pre>
+    </div>
+  </aside>
+
+  <main>
+    <div id="map">
+      <div class="legend">
+        <div><strong>Selected Edition Year</strong></div>
+        <div class="leg-ramp"><span class="leg-swatch" style="background:#7c3aed"></span> &lt; 1940</div>
+        <div class="leg-ramp"><span class="leg-swatch" style="background:#2563eb"></span> 1940–1954</div>
+        <div class="leg-ramp"><span class="leg-swatch" style="background:#10b981"></span> 1955–1969</div>
+        <div class="leg-ramp"><span class="leg-swatch" style="background:#f59e0b"></span> 1970–1984</div>
+        <div class="leg-ramp"><span class="leg-swatch" style="background:#ec4899"></span> 1985+</div>
+        <div class="leg-ramp"><span class="leg-swatch" style="background:#ef4444; opacity:0.45"></span> No match</div>
+      </div>
+    </div>
+
+    <div id="bottom-bar">
+      <div id="hist-wrap">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">Edition Years in AOI <span class="muted">(click a bar to filter / add priority)</span></h2>
+          <span class="muted" id="hist-mode-label">Selected winners</span>
+        </div>
+        <div id="hist"></div>
+      </div>
+      <div id="cell-inspector">
+        <div class="muted">Click any 7.5′ quad on the map to inspect all available years/editions, pin a scan (`force_edition`), or blacklist one.</div>
+      </div>
+    </div>
+  </main>
+
+  <div id="help-modal" class="modal-backdrop">
+    <div class="modal">
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <strong style="font-size:15px;">Quick Help — OpenTopoMosaic Planner</strong>
+        <button id="btn-close-help">Close</button>
+      </div>
+      <p class="muted" style="margin-top:0">Plan an area of interest, preview which USGS HTMC topo editions win each cell, and export a ready-to-run <code>histopo</code> config.</p>
+      <h3>1. Choose Your Area</h3>
+      <ul>
+        <li><strong>Draw BBox:</strong> Click <em>Drag Rectangle on Map</em> and drag across any region, or type West/South/East/North coordinates.</li>
+        <li><strong>Pick Quads:</strong> Click individual 7.5′ quadrangles on the map to build a custom subset.</li>
+        <li><strong>State / County / Saved GeoJSON:</strong> Load an entire state, query a Census county by FIPS GEOID (e.g. <code>47141</code>) or name, or pick a boundary from <code>&lt;work&gt;/regions/</code>.</li>
+        <li><strong>Entire Country (CONUS):</strong> Queries all ~53,856 contiguous-US cells and aggregates the map preview into 1°×0.5° blocks (click any block to zoom in to its 7.5′ quads). Automatically enables <code>prune_clipped</code> and generates a <code>scripts/blocks.py --state CONUS</code> command.</li>
+      </ul>
+      <h3>2. Narrow Editions &amp; Multi-Year Datasets</h3>
+      <ul>
+        <li><strong>Scale Band:</strong> Choose <code>24k</code> (7.5′), <code>62.5k</code> (15′), <code>100k</code>, or <code>250k</code>.</li>
+        <li><strong>Edition Rule:</strong> Pick <em>Latest</em>, <em>Earliest</em>, <em>Series window</em>, <em>Strict decade</em>, <em>Exact Edition</em> (filter by specific Map Year e.g. <code>1954</code> + Revision/Imprint Year e.g. <code>1983</code>), <em>Every Edition Dataset</em> (generates a separate layer for each year / revision type in your AOI), or <em>Custom year priority</em>.</li>
+        <li><strong>Filters:</strong> Exclude Orthophoto/Planimetric aerial editions (recommended), restrict to Standard releases or Woodland-tinted scans, or clamp <code>Min/Max Year</code>.</li>
+      </ul>
+      <h3>3. Inspect &amp; Override Single Quads</h3>
+      <p style="margin:4px 0">Click any 7.5′ quad on the map to list all historical scans in the bottom-right inspector. Use <strong>Pin</strong> (writes <code>[[force_edition]]</code>) or <strong>Ban</strong> (writes <code>blacklist</code>) into <code>overrides.toml</code>.</p>
+      <h3>4. Export Datasets &amp; Run</h3>
+      <p style="margin:4px 0">Click <strong>Save Dataset + TOML</strong> to write <code>configs/&lt;name&gt;.toml</code>, <code>&lt;work&gt;/&lt;name&gt;/aoi.geojson</code>, <code>overrides.toml</code>, and <code>editions_dataset.{json,csv}</code>. When a State or CONUS is loaded, <strong>Use block runner</strong> automatically uses <code>scripts/blocks.py</code> and streams progress live (with a <strong>Stop</strong> button to cancel anytime).</p>
+    </div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script>
+    const state = {
+      mode: "bbox",
+      bbox: [-85.85, 35.95, -85.20, 36.38],
+      polygon: null,
+      isCountry: false,
+      stateName: "",
+      pickedCells: new Set(),
+      pickedBounds: {},
+      pinned: {},
+      blacklisted: new Set(),
+      selectedEpochs: new Set(),
+      availableEditionLayers: [],
+      lastResult: null,
+      drawing: false,
+      drawStart: null,
+      drawRect: null,
+      pollTimer: null,
+    };
+
+    const map = L.map("map", { preferCanvas: true }).setView([36.16, -85.52], 10);
+    const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "&copy; OSM", maxZoom: 18 }).addTo(map);
+    const usgs = L.tileLayer("https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}", { attribution: "USGS", maxZoom: 16 });
+    L.control.layers({ "OpenStreetMap": osm, "USGS Topo": usgs }).addTo(map);
+
+    const aoiLayer = L.geoJSON(null, { style: { color: "#38bdf8", weight: 2, fillOpacity: 0.05 } }).addTo(map);
+    const cellsLayer = L.layerGroup().addTo(map);
+
+    function yearColor(y) {
+      if (!y) return "#ef4444";
+      if (y < 1940) return "#7c3aed";
+      if (y < 1955) return "#2563eb";
+      if (y < 1970) return "#10b981";
+      if (y < 1985) return "#f59e0b";
+      return "#ec4899";
+    }
+
+    async function api(path, body = null) {
+      const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+      const r = await fetch(path, opts);
+      return r.json();
+    }
+
+    function setStatus(msg, isErr = false) {
+      const el = document.getElementById("status-msg");
+      el.textContent = msg;
+      el.style.color = isErr ? "var(--bad)" : "var(--good)";
+    }
+
+    function syncBboxInputs() {
+      const [w, s, e, n] = state.bbox;
+      document.getElementById("bbox-w").value = w.toFixed(4);
+      document.getElementById("bbox-s").value = s.toFixed(4);
+      document.getElementById("bbox-e").value = e.toFixed(4);
+      document.getElementById("bbox-n").value = n.toFixed(4);
+    }
+
+    function currentPayload() {
+      const rule = document.getElementById("sel-rule").value;
+      const customRaw = document.getElementById("inp-custom-years").value;
+      const customYears = customRaw.split(/[,\s]+/).map(x => parseInt(x, 10)).filter(x => !isNaN(x));
+      const ymin = document.getElementById("inp-ymin").value;
+      const ymax = document.getElementById("inp-ymax").value;
+      const customPins = (state.lastResult && rule === "custom_order")
+        ? state.lastResult.cells.filter(c => c.winner).map(c => c.winner.scan_id)
+        : [];
+      const selectedEditionLayers = state.availableEditionLayers.filter(l => state.selectedEpochs.has(l.epoch));
+      return {
+        aoi_name: document.getElementById("inp-aoiname").value,
+        geoid: document.getElementById("inp-geoid").value,
+        bbox: state.bbox,
+        polygon: state.polygon,
+        is_country: state.isCountry,
+        state_name: state.stateName,
+        selected_cells: state.mode === "cells" && state.pickedCells.size > 0 ? Array.from(state.pickedCells) : null,
+        selected_cells_bounds: state.mode === "cells" && state.pickedCells.size > 0
+          ? Array.from(state.pickedCells).map(k => state.pickedBounds[k]).filter(Boolean)
+          : null,
+        band: document.getElementById("sel-band").value,
+        rule,
+        year_from: parseInt(document.getElementById("inp-from").value || "1950", 10),
+        year_to: parseInt(document.getElementById("inp-to").value || "1959", 10),
+        decade: parseInt(document.getElementById("inp-decade").value || "1950", 10),
+        edition_year: document.getElementById("inp-ed-year").value || null,
+        edition_imprint: document.getElementById("inp-ed-imprint").value || null,
+        layer_by: document.getElementById("sel-layer-by").value,
+        selected_epochs: rule === "all_editions" && state.selectedEpochs.size > 0 ? Array.from(state.selectedEpochs) : null,
+        edition_layers_to_build: selectedEditionLayers,
+        custom_years: customYears,
+        custom_pins: customPins,
+        year_min: ymin ? parseInt(ymin, 10) : null,
+        year_max: ymax ? parseInt(ymax, 10) : null,
+        exclude_variations: document.getElementById("chk-excl-ortho").checked ? ["OrthophotoQuad", "OrthophotoMap", "Planimetric"] : [],
+        standard_only: document.getElementById("chk-std-only").checked,
+        woodland_only: document.getElementById("chk-wood-only").checked,
+        pinned: state.pinned,
+        blacklisted: Array.from(state.blacklisted),
+        prune_clipped: document.getElementById("chk-prune").checked,
+      };
+    }
+
+    function renderEditionLayers(layers) {
+      state.availableEditionLayers = layers || [];
+      if (state.selectedEpochs.size === 0 && state.availableEditionLayers.length > 0) {
+        state.availableEditionLayers.forEach(l => state.selectedEpochs.add(l.epoch));
+      }
+      document.getElementById("ed-layers-count").textContent = `${state.availableEditionLayers.length} year-type layers in AOI`;
+      const list = document.getElementById("ed-layers-list");
+      list.innerHTML = "";
+      for (const l of state.availableEditionLayers) {
+        const row = document.createElement("label");
+        row.style.cssText = "display:flex; justify-content:space-between; align-items:center; margin:2px 0; color:var(--text); cursor:pointer;";
+        const checked = state.selectedEpochs.has(l.epoch) ? "checked" : "";
+        const desc = (l.year && l.imprint) ? `${l.year} (rev ${l.imprint})` : (l.year ? `map ${l.year}` : `rev ${l.imprint}`);
+        row.innerHTML = `<span style="display:flex; gap:6px; align-items:center;"><input type="checkbox" ${checked} data-ep="${l.epoch}" /> <code>${l.epoch}</code> <span class="muted">${desc}</span></span><span class="muted">${l.cells}q / ${l.scans}s</span>`;
+        row.querySelector("input").onchange = e => {
+          if (e.target.checked) state.selectedEpochs.add(l.epoch);
+          else state.selectedEpochs.delete(l.epoch);
+          refreshQuery();
+        };
+        list.appendChild(row);
+      }
+    }
+
+    async function refreshQuery() {
+      const data = await api("/api/query", currentPayload());
+      if (data.error && (!data.cells || data.cells.length === 0) && (!data.blocks || data.blocks.length === 0)) {
+        setStatus(data.error, true);
+        return;
+      }
+      state.lastResult = data;
+      renderEditionLayers(data.edition_layers || []);
+      renderCells(data);
+      renderStats(data.stats);
+      renderHistogram(data.stats.year_hist || {});
+    }
+
+    function renderCells(data) {
+      cellsLayer.clearLayers();
+      if (data.render_mode === "blocks") {
+        for (const b of (data.blocks || [])) {
+          const [w, s, e, n] = b.bounds;
+          const col = yearColor(b.median_year);
+          const rect = L.rectangle([[s, w], [n, e]], {
+            color: col, weight: 1, fillColor: col, fillOpacity: b.covered_cells ? 0.35 : 0.15,
+          });
+          rect.bindTooltip(`Block ${b.block_id}: ${b.covered_cells}/${b.total_cells} quads (median ${b.median_year || "?"}) — click to zoom in`, { sticky: true });
+          rect.on("click", () => {
+            state.isCountry = false;
+            state.polygon = null;
+            state.bbox = [w, s, e, n];
+            syncBboxInputs();
+            map.fitBounds([[s, w], [n, e]]);
+            refreshQuery();
+          });
+          rect.addTo(cellsLayer);
+        }
+        document.getElementById("cell-inspector").innerHTML = `<div class="muted">Showing ${(data.blocks || []).length} 1°×0.5° blocks (${data.stats.total_cells.toLocaleString()} total quads). Click any block on the map to zoom into its 7.5′ quads.</div>`;
+        return;
+      }
+      for (const c of (data.cells || [])) {
+        const [w, s, e, n] = c.bounds;
+        const win = c.winner;
+        const picked = state.pickedCells.has(c.cell_key);
+        const col = yearColor(win && win.date_on_map);
+        const rect = L.rectangle([[s, w], [n, e]], {
+          color: picked ? "#ffffff" : col,
+          weight: picked ? 2.5 : 1,
+          fillColor: col,
+          fillOpacity: win ? 0.35 : 0.18,
+        });
+        const label = win ? `${win.map_name} (${win.date_on_map || "?"})` : `No matching edition (${c.total_editions} total)`;
+        rect.bindTooltip(label, { sticky: true });
+        rect.on("click", () => {
+          if (state.mode === "cells") {
+            if (state.pickedCells.has(c.cell_key)) {
+              state.pickedCells.delete(c.cell_key);
+            } else {
+              state.pickedCells.add(c.cell_key);
+              state.pickedBounds[c.cell_key] = c.bounds;
+            }
+            document.getElementById("picked-count").textContent = state.pickedCells.size;
+            refreshQuery();
+          }
+          inspectCell(c);
+        });
+        rect.addTo(cellsLayer);
+      }
+    }
+
+    function renderStats(st) {
+      document.getElementById("st-cells").textContent = `${st.covered_cells}/${st.total_cells}`;
+      document.getElementById("st-cov").textContent = `${st.coverage_pct}%`;
+      document.getElementById("st-size").textContent = `${st.est_cog_mb} MB`;
+      document.getElementById("st-years").textContent = st.year_min
+        ? `Editions ${st.year_min}–${st.year_max} · ${st.total_candidates} catalog scans · ~${st.est_download_mb} MB raw`
+        : "No matching editions for current filter.";
+    }
+
+    function renderHistogram(hist) {
+      const container = document.getElementById("hist");
+      container.innerHTML = "";
+      const entries = Object.entries(hist);
+      if (!entries.length) {
+        container.innerHTML = '<span class="muted">No matching editions</span>';
+        return;
+      }
+      const maxVal = Math.max(...entries.map(e => e[1]));
+      for (const [yr, cnt] of entries) {
+        const col = document.createElement("div");
+        col.className = "bar-col";
+        col.title = `${yr}: ${cnt} quad(s) — click to add to Custom Priority or Min/Max filter`;
+        const bar = document.createElement("div");
+        bar.className = "bar";
+        bar.style.height = `${Math.max(4, Math.round((cnt / maxVal) * 58))}px`;
+        bar.style.background = yearColor(parseInt(yr, 10));
+        const lbl = document.createElement("div");
+        lbl.className = "bar-yr";
+        lbl.textContent = yr;
+        col.append(bar, lbl);
+        col.onclick = () => {
+          const ruleEl = document.getElementById("sel-rule");
+          if (ruleEl.value === "custom_order") {
+            const inp = document.getElementById("inp-custom-years");
+            const list = inp.value.split(/[,\s]+/).filter(Boolean);
+            if (!list.includes(yr)) list.push(yr);
+            inp.value = list.join(", ");
+            renderCustomChips();
+          } else {
+            document.getElementById("inp-ymin").value = yr;
+            document.getElementById("inp-ymax").value = yr;
+          }
+          refreshQuery();
+        };
+        container.appendChild(col);
+      }
+    }
+
+    function inspectCell(cell) {
+      const box = document.getElementById("cell-inspector");
+      if (!cell.editions) {
+        box.innerHTML = `<strong>${cell.cell_key}</strong><div class="muted">${cell.total_editions} editions (zoom in / select smaller AOI to list individual scans).</div>`;
+        return;
+      }
+      const winId = cell.winner ? cell.winner.scan_id : null;
+      let html = `<div><strong>${cell.editions[0]?.map_name || cell.cell_key}</strong> <span class="muted">(${cell.total_editions} editions)</span></div>`;
+      for (const ed of cell.editions) {
+        const isWin = ed.scan_id === winId;
+        const isBlk = state.blacklisted.has(ed.scan_id);
+        html += `<div class="ed-row">
+          <div>
+            <strong>${ed.date_on_map || "?"}</strong> <span class="muted">imp:${ed.imprint_year || "-"} · ${ed.datum} · ${ed.variations || "Standard"}</span>
+            ${isWin ? '<span class="badge win">selected</span>' : ""}
+            ${isBlk ? '<span class="badge blk">blacklisted</span>' : ""}
+          </div>
+          <div style="display:flex; gap:4px;">
+            <button data-pin="${ed.scan_id}" style="padding:2px 6px; font-size:11px;">Pin</button>
+            <button data-blk="${ed.scan_id}" style="padding:2px 6px; font-size:11px;">${isBlk ? "Unban" : "Ban"}</button>
+          </div>
+        </div>`;
+      }
+      box.innerHTML = html;
+      box.querySelectorAll("[data-pin]").forEach(btn => {
+        btn.onclick = () => {
+          state.pinned[cell.cell_key] = parseInt(btn.dataset.pin, 10);
+          refreshQuery();
+        };
+      });
+      box.querySelectorAll("[data-blk]").forEach(btn => {
+        btn.onclick = () => {
+          const sid = parseInt(btn.dataset.blk, 10);
+          if (state.blacklisted.has(sid)) state.blacklisted.delete(sid);
+          else state.blacklisted.add(sid);
+          refreshQuery();
+        };
+      });
+    }
+
+    function renderCustomChips() {
+      const chips = document.getElementById("custom-chips");
+      const list = document.getElementById("inp-custom-years").value.split(/[,\s]+/).filter(Boolean);
+      chips.innerHTML = "";
+      list.forEach((yr, idx) => {
+        const span = document.createElement("span");
+        span.className = "chip";
+        span.innerHTML = `#${idx + 1}: <strong>${yr}</strong> <button title="Remove">×</button>`;
+        span.querySelector("button").onclick = () => {
+          list.splice(idx, 1);
+          document.getElementById("inp-custom-years").value = list.join(", ");
+          renderCustomChips();
+          refreshQuery();
+        };
+        chips.appendChild(span);
+      });
+    }
+
+    // Help modal & AOI mode tabs
+    const helpModal = document.getElementById("help-modal");
+    document.getElementById("btn-help").onclick = () => { helpModal.style.display = "flex"; };
+    document.getElementById("btn-close-help").onclick = () => { helpModal.style.display = "none"; };
+    helpModal.onclick = e => { if (e.target === helpModal) helpModal.style.display = "none"; };
+
+    document.querySelectorAll("#aoi-tabs button").forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll("#aoi-tabs button").forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.mode = btn.dataset.mode;
+        ["bbox", "cells", "state", "county", "country", "saved"].forEach(m => {
+          document.getElementById(`pane-${m}`).style.display = (m === state.mode) ? "block" : "none";
+        });
+      };
+    });
+
+    // Interactive map bbox drag
+    document.getElementById("btn-draw-bbox").onclick = () => {
+      state.drawing = !state.drawing;
+      document.getElementById("btn-draw-bbox").textContent = state.drawing ? "Click & Drag on Map…" : "Drag Rectangle on Map";
+      if (state.drawing) map.dragging.disable();
+      else map.dragging.enable();
+    };
+    map.on("mousedown", e => {
+      if (!state.drawing) return;
+      state.drawStart = e.latlng;
+      if (state.drawRect) map.removeLayer(state.drawRect);
+      state.drawRect = L.rectangle([e.latlng, e.latlng], { color: "#38bdf8", weight: 2, dashArray: "4 4" }).addTo(map);
+    });
+    map.on("mousemove", e => {
+      if (state.drawing && state.drawStart && state.drawRect) {
+        state.drawRect.setBounds([state.drawStart, e.latlng]);
+      }
+    });
+    map.on("mouseup", e => {
+      if (!state.drawing || !state.drawStart) return;
+      const b = L.latLngBounds(state.drawStart, e.latlng);
+      state.drawing = false;
+      state.drawStart = null;
+      map.dragging.enable();
+      document.getElementById("btn-draw-bbox").textContent = "Drag Rectangle on Map";
+      state.polygon = null;
+      state.isCountry = false;
+      state.stateName = "";
+      aoiLayer.clearLayers();
+      state.bbox = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+      syncBboxInputs();
+      refreshQuery();
+    });
+
+    document.getElementById("btn-apply-bbox").onclick = () => {
+      state.polygon = null;
+      state.isCountry = false;
+      state.stateName = "";
+      aoiLayer.clearLayers();
+      state.bbox = [
+        parseFloat(document.getElementById("bbox-w").value),
+        parseFloat(document.getElementById("bbox-s").value),
+        parseFloat(document.getElementById("bbox-e").value),
+        parseFloat(document.getElementById("bbox-n").value),
+      ];
+      map.fitBounds([[state.bbox[1], state.bbox[0]], [state.bbox[3], state.bbox[2]]]);
+      refreshQuery();
+    };
+    document.getElementById("btn-clear-aoi").onclick = () => {
+      state.polygon = null;
+      state.isCountry = false;
+      state.stateName = "";
+      state.pickedCells.clear();
+      state.pinned = {};
+      state.blacklisted.clear();
+      aoiLayer.clearLayers();
+      cellsLayer.clearLayers();
+    };
+    document.getElementById("btn-clear-cells").onclick = () => {
+      state.pickedCells.clear();
+      document.getElementById("picked-count").textContent = "0";
+      refreshQuery();
+    };
+
+    async function loadRegion(kind, val) {
+      setStatus("Loading region…");
+      const res = await api(`/api/region?kind=${encodeURIComponent(kind)}&value=${encodeURIComponent(val)}`);
+      if (res.error) { setStatus(res.error, true); return; }
+      state.polygon = res.geojson;
+      state.bbox = res.bbox;
+      state.isCountry = Boolean(res.is_country);
+      state.stateName = kind === "state" ? val : "";
+      state.selectedEpochs.clear();
+      const useBlocks = state.isCountry || Boolean(state.stateName);
+      document.getElementById("chk-blocks-mode").checked = useBlocks;
+      if (useBlocks) document.getElementById("chk-prune").checked = true;
+      syncBboxInputs();
+      aoiLayer.clearLayers();
+      if (res.geojson) aoiLayer.addData(res.geojson);
+      if (res.geoid) document.getElementById("inp-geoid").value = res.geoid;
+      document.getElementById("inp-aoiname").value = (res.name || val).toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      map.fitBounds([[state.bbox[1], state.bbox[0]], [state.bbox[3], state.bbox[2]]]);
+      setStatus(`Loaded ${res.name}`);
+      refreshQuery();
+    }
+
+    document.getElementById("btn-load-state").onclick = () => loadRegion("state", document.getElementById("sel-state").value);
+    document.getElementById("btn-load-county").onclick = () => loadRegion("county", document.getElementById("inp-county").value);
+    document.getElementById("btn-load-country").onclick = () => loadRegion("country", "conus");
+    document.getElementById("btn-load-saved").onclick = () => loadRegion("saved", document.getElementById("sel-saved").value);
+    document.getElementById("inp-gj-file").onchange = async e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      try {
+        const gj = JSON.parse(await file.text());
+        state.polygon = gj;
+        state.isCountry = false;
+        state.stateName = "";
+        state.selectedEpochs.clear();
+        document.getElementById("chk-blocks-mode").checked = false;
+        aoiLayer.clearLayers();
+        aoiLayer.addData(gj);
+        const b = aoiLayer.getBounds();
+        state.bbox = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+        syncBboxInputs();
+        document.getElementById("inp-aoiname").value = file.name.replace(/\.(geo)?json$/i, "").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+        map.fitBounds(b);
+        setStatus(`Loaded ${file.name}`);
+        refreshQuery();
+      } catch (err) {
+        setStatus(`Invalid GeoJSON: ${err}`, true);
+      }
+    };
+
+    // Filter controls
+    document.getElementById("sel-rule").onchange = () => {
+      const r = document.getElementById("sel-rule").value;
+      document.getElementById("rule-series").style.display = r === "series" ? "grid" : "none";
+      document.getElementById("rule-decade").style.display = r === "decade" ? "block" : "none";
+      document.getElementById("rule-edition").style.display = r === "edition" ? "grid" : "none";
+      document.getElementById("rule-all-editions").style.display = r === "all_editions" ? "block" : "none";
+      document.getElementById("rule-custom").style.display = r === "custom_order" ? "block" : "none";
+      refreshQuery();
+    };
+    ["sel-band", "inp-from", "inp-to", "inp-decade", "inp-ed-year", "inp-ed-imprint", "sel-layer-by",
+     "inp-custom-years", "inp-ymin", "inp-ymax", "chk-excl-ortho", "chk-std-only", "chk-wood-only"].forEach(id => {
+      document.getElementById(id).addEventListener("change", () => {
+        if (id === "inp-custom-years") renderCustomChips();
+        if (id === "sel-layer-by") state.selectedEpochs.clear();
+        refreshQuery();
+      });
+    });
+    document.getElementById("btn-ed-all").onclick = () => {
+      state.availableEditionLayers.forEach(l => state.selectedEpochs.add(l.epoch));
+      refreshQuery();
+    };
+    document.getElementById("btn-ed-none").onclick = () => {
+      state.selectedEpochs.clear();
+      renderEditionLayers(state.availableEditionLayers);
+    };
+    async function downloadDataset(fmt) {
+      const resp = await fetch("/api/dataset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...currentPayload(), format: fmt }),
+      });
+      if (!resp.ok) { setStatus("Dataset export failed", true); return; }
+      const blob = await resp.blob();
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${document.getElementById("inp-aoiname").value || "aoi"}_editions_dataset.${fmt}`;
+      a.click();
+    }
+    document.getElementById("btn-dl-csv").onclick = () => downloadDataset("csv");
+    document.getElementById("btn-dl-json").onclick = () => downloadDataset("json");
+
+    // Save & Run
+    document.getElementById("btn-save").onclick = async () => {
+      const res = await api("/api/save", currentPayload());
+      if (res.error) { setStatus(res.error, true); return; }
+      setStatus(`Saved ${res.config_path} (${res.dataset_scans} dataset scans)`);
+      const pre = document.getElementById("cli-out");
+      pre.style.display = "block";
+      document.getElementById("btn-copy-cli").style.display = "inline-block";
+      const ds = res.dataset_csv ? `\nDataset: ${res.dataset_csv}` : "";
+      const extra = res.blocks_cmd ? `\n\n# State / CONUS block build:\n${res.blocks_cmd}` : "";
+      pre.textContent = `Config: ${res.config_path}\nAOI:    ${res.aoi_geojson}${ds}\n\n${res.plan_cmd}\n${res.run_cmd}${extra}`;
+    };
+    document.getElementById("btn-copy-cli").onclick = async () => {
+      const txt = document.getElementById("cli-out").textContent;
+      await navigator.clipboard.writeText(txt);
+      setStatus("Copied CLI commands to clipboard");
+    };
+
+    async function launch(baseMode) {
+      const useBlocks = document.getElementById("chk-blocks-mode").checked;
+      const mode = useBlocks ? (baseMode === "plan" ? "blocks_plan" : "blocks_run") : baseMode;
+      await api("/api/save", currentPayload());
+      const res = await api("/api/run", { ...currentPayload(), mode });
+      if (!res.ok) { setStatus(res.error || res.message, true); return; }
+      setStatus(`Started: ${res.message}`);
+      document.getElementById("btn-stop").style.display = "inline-block";
+      const pre = document.getElementById("cli-out");
+      pre.style.display = "block";
+      if (state.pollTimer) clearInterval(state.pollTimer);
+      state.pollTimer = setInterval(async () => {
+        const st = await api("/api/run/status");
+        pre.textContent = `[${st.status}] ${st.cmd}\n` + st.lines.slice(-40).join("\n");
+        pre.scrollTop = pre.scrollHeight;
+        if (st.status !== "running") {
+          clearInterval(state.pollTimer);
+          document.getElementById("btn-stop").style.display = "none";
+          setStatus(`Finished (${st.status}, exit ${st.exit_code})`, st.exit_code === 2);
+        }
+      }, 1000);
+    }
+    document.getElementById("btn-plan").onclick = () => launch("plan");
+    document.getElementById("btn-run").onclick = () => launch("run");
+    document.getElementById("btn-stop").onclick = async () => {
+      const res = await api("/api/run/stop", {});
+      setStatus(res.message, !res.ok);
+    };
+
+    (async () => {
+      const info = await api("/api/info");
+      const badge = document.getElementById("cat-badge");
+      badge.textContent = info.catalog.exists ? `${info.catalog.rows.toLocaleString()} scans` : "no catalog";
+      const stSel = document.getElementById("sel-state");
+      info.states.forEach(s => { const o = document.createElement("option"); o.value = s; o.textContent = s; stSel.appendChild(o); });
+      const svSel = document.getElementById("sel-saved");
+      info.saved_regions.forEach(r => { const o = document.createElement("option"); o.value = r; o.textContent = r; svSel.appendChild(o); });
+      syncBboxInputs();
+      refreshQuery();
+    })();
+  </script>
+</body>
+</html>

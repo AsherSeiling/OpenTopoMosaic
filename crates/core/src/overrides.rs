@@ -12,6 +12,7 @@
 //! dy = -2.0
 //! ```
 
+use crate::Datum;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -26,6 +27,8 @@ pub struct Overrides {
     pub force_edition: Vec<ForceEdition>,
     #[serde(default)]
     pub shift: Vec<Shift>,
+    #[serde(default)]
+    pub force_datum: Vec<ForceDatum>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,9 +44,17 @@ pub struct Shift {
     pub dy: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForceDatum {
+    pub scan_id: u64,
+    /// Datum name ("NAD27" or "NAD83") overriding catalog-vs-file mismatch quarantine in `clip`.
+    pub datum: String,
+}
+
 pub const TEMPLATE: &str = "# histopo overrides — see crates/core/src/overrides.rs for the format.\n\
 blacklist = []\nqa_accept = []\n# [[force_edition]]\n# epoch = \"latest\"\n# scan_id = 0\n\
-# [[shift]]\n# scan_id = 0\n# dx = 0.0\n# dy = 0.0\n";
+# [[shift]]\n# scan_id = 0\n# dx = 0.0\n# dy = 0.0\n\
+# [[force_datum]]\n# scan_id = 0\n# datum = \"NAD27\"\n";
 
 impl Overrides {
     /// Load overrides; a missing file yields defaults and writes a template.
@@ -67,6 +78,9 @@ impl Overrides {
     pub fn shift_for(&self, id: u64) -> Option<Shift> {
         self.shift.iter().copied().find(|s| s.scan_id == id)
     }
+    pub fn datum_for(&self, id: u64) -> Option<Datum> {
+        self.force_datum.iter().find(|d| d.scan_id == id).map(|d| Datum::from_catalog(&d.datum))
+    }
     pub fn forced_for_epoch(&self, epoch: &str) -> Vec<u64> {
         self.force_edition.iter().filter(|f| f.epoch == epoch).map(|f| f.scan_id).collect()
     }
@@ -80,12 +94,13 @@ mod tests {
         let o: Overrides = toml::from_str(TEMPLATE).unwrap();
         assert_eq!(o, Overrides::default());
         let o: Overrides = toml::from_str(
-            "blacklist=[1]\n[[force_edition]]\nepoch=\"latest\"\nscan_id=2\n[[shift]]\nscan_id=3\ndx=1.5\ndy=-2\n",
+            "blacklist=[1]\n[[force_edition]]\nepoch=\"latest\"\nscan_id=2\n[[shift]]\nscan_id=3\ndx=1.5\ndy=-2\n[[force_datum]]\nscan_id=4\ndatum=\"NAD27\"\n",
         )
         .unwrap();
         assert!(o.is_blacklisted(1));
         assert_eq!(o.forced_for_epoch("latest"), vec![2]);
         assert_eq!(o.shift_for(3).unwrap().dy, -2.0);
+        assert_eq!(o.datum_for(4), Some(Datum::Nad27));
     }
     #[test]
     fn init_writes_template() {

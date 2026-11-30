@@ -96,6 +96,12 @@ pub struct EpochConfig {
     pub from: Option<i32>,
     #[serde(default)]
     pub to: Option<i32>,
+    /// Exact `date_on_map` year filter (used when rule = "edition").
+    #[serde(default)]
+    pub year: Option<i32>,
+    /// Exact `imprint_year` filter (used when rule = "edition", e.g. 1983 reprint of 1954 map).
+    #[serde(default)]
+    pub imprint: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +111,7 @@ pub enum EpochRule {
     Earliest,
     Decade,
     Series,
+    Edition,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -183,6 +190,10 @@ pub struct MosaicConfig {
     /// Find and remove printed 1000 m UTM grid lines (later reprints) before mosaicking.
     #[serde(default = "default_true")]
     pub remove_grid: bool,
+    /// Build an external `<vrt>.ovr` pyramid over the combined VRT in `combine`. Off by default
+    /// so `combine` delegates zooms to the block COGs' internal overviews + overviewed seam patches.
+    #[serde(default)]
+    pub combine_external_overviews: bool,
 }
 fn default_seam_fix_px() -> i64 {
     2
@@ -192,7 +203,14 @@ fn default_true() -> bool {
 }
 impl Default for MosaicConfig {
     fn default() -> Self {
-        Self { jpeg_quality: 85, prune_clipped: false, color: ColorConfig::default(), seam_fix_px: default_seam_fix_px(), remove_grid: true }
+        Self {
+            jpeg_quality: 85,
+            prune_clipped: false,
+            color: ColorConfig::default(),
+            seam_fix_px: default_seam_fix_px(),
+            remove_grid: true,
+            combine_external_overviews: false,
+        }
     }
 }
 
@@ -281,6 +299,13 @@ impl Config {
             }
             if e.rule == EpochRule::Series && !matches!((e.from, e.to), (Some(a), Some(b)) if a <= b) {
                 bail!("config: epoch {} has rule=series but no valid `from`/`to` years", e.name);
+            }
+            if e.rule == EpochRule::Edition
+                && e.year.is_none()
+                && e.imprint.is_none()
+                && !matches!((e.from, e.to), (Some(a), Some(b)) if a <= b)
+            {
+                bail!("config: epoch {} has rule=edition but no `year`, `imprint`, or `from`/`to` filter", e.name);
             }
         }
         if !(1..=100).contains(&self.mosaic.jpeg_quality) {

@@ -58,23 +58,67 @@ def du(path):
     return total
 
 
+SIZE_LEDGER = os.path.join(work, f"{a.name}_sizes.json")
+
+
+def _load_sizes():
+    if os.path.exists(SIZE_LEDGER):
+        try:
+            return json.load(open(SIZE_LEDGER))
+        except (OSError, json.JSONDecodeError):
+            pass
+    # Seed once from existing dirs on disk so resumed runs keep accurate totals.
+    sizes = {}
+    for d in os.listdir(work):
+        if d == a.name or d.startswith(a.name + "_"):
+            sizes[d] = du(os.path.join(work, d))
+    return sizes
+
+
+_block_sizes = _load_sizes()
+
+
+def _save_sizes():
+    tmp = SIZE_LEDGER + ".tmp"
+    json.dump(_block_sizes, open(tmp, "w"))
+    os.replace(tmp, SIZE_LEDGER)
+
+
+def update_block_size(aoi):
+    p = os.path.join(work, aoi)
+    if os.path.isdir(p):
+        _block_sizes[aoi] = du(p)
+        _save_sizes()
+
+
 def area_bytes():
-    return sum(du(os.path.join(work, d)) for d in os.listdir(work) if d == a.name or d.startswith(a.name + "_"))
+    return sum(_block_sizes.values())
 
 
 def free_bytes():
     return shutil.disk_usage(work).free
 
 
-# cells of the state, 7.5' grid: every cell filed under the state (catalog primary state) plus
-# every cell that overlaps the state boundary, whichever state it is filed under (border quads
-# are often named for and filed under the neighbouring state).
+# cells of the state (or entire contiguous US when --state CONUS), 7.5' grid: every cell
+# filed under the state plus every cell that overlaps the state boundary.
+CONUS_EXCLUDE = (
+    "Alaska", "Hawaii", "Puerto Rico", "Virgin Islands", "Guam", "American Samoa",
+    "Northern Mariana Islands", "Federated States of Micronesia", "Republic of Palau",
+)
 db = sqlite3.connect(os.path.join(work, "catalog", "htmc.sqlite"))
-cells = {(round(w * 8) / 8, round(s * 8) / 8) for w, s in db.execute(
-    "select west, south from sheets where state = ? and grid_size like '7.5%'", (a.state,))}
+if a.state.upper() == "CONUS":
+    ph = ",".join("?" for _ in CONUS_EXCLUDE)
+    cells = {(round(w * 8) / 8, round(s * 8) / 8) for w, s in db.execute(
+        f"select west, south from sheets where grid_size like '7.5%' and state not in ({ph}) "
+        "and west >= -125.5 and east <= -66.5 and south >= 24.0 and north <= 50.0",
+        CONUS_EXCLUDE,
+    )}
+else:
+    cells = {(round(w * 8) / 8, round(s * 8) / 8) for w, s in db.execute(
+        "select west, south from sheets where state = ? and grid_size like '7.5%'", (a.state,))}
 n_primary = len(cells)
 region = os.path.expanduser(a.region) if a.region else os.path.join(work, "regions", a.state.lower().replace(" ", "_") + ".geojson")
-if os.path.exists(region):
+if a.state.upper() != "CONUS" and os.path.exists(region):
     g = json.load(open(region))
     geoms = [f["geometry"] for f in g["features"]] if "features" in g else [g]
     rings = [poly[0] for gm in geoms for poly in (gm["coordinates"] if gm["type"] == "MultiPolygon" else [gm["coordinates"]])]
@@ -165,13 +209,15 @@ for i, key in enumerate(order):
         continue
     configs.append(cfg)
     done.append(aoi)
+    update_block_size(aoi)
 
 if configs and not a.dry_run and not a.plan_only:
-    combined = make_config(a.name, "47")
+    combined = make_config(a.name, "04")
     log(f"combining {len(configs)} blocks -> {a.name}")
     r = subprocess.run([binary, "combine", "--config", combined, "--blocks", *configs], capture_output=True, text=True)
     for l in r.stdout.splitlines():
         log("  " + l)
     if r.returncode:
         log("  COMBINE FAILED: " + r.stderr.strip()[-500:])
+    update_block_size(a.name)
 log(f"finished: {len(done)} blocks built; area {area_bytes() / 1e9:.1f} GB, free {free_bytes() / 1e9:.1f} GB")

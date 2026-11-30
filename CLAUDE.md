@@ -20,15 +20,18 @@ decade covers any region, so only `latest` is built. The engine still supports m
 | mosaic | colour matching (paper/ink/woodland anchors -> per-sheet LUT) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
 | publish | footprints.gpkg + QGIS .qgs (groups per epoch, scale-based band visibility, OSM) |
 | report | PDF statistics report (printpdf): run/stage stats, edition years used vs available, quad map by decade, sheet table |
-| cli | `histopo` binary; stage orchestration, RUN_SUMMARY.md, report PDF after every run, exit codes |
+| cli | `histopo` binary; stage orchestration, auto-replan on clip/duplicate exclusions, RUN_SUMMARY.md, report PDF after every run, exit codes |
 
 Stages: `plan -> fetch -> clip -> qa -> mosaic -> publish`. Data flows via files in the work dir
 (plan.json, clipped/<band>/<id>.json sidecars, reports/*.json) — crates don't call each other.
 The CLI runs fetch+clip pipelined (std mpsc channel + `fetch.max_pending` backlog); band zoom is
-fixed up front (local probes/sidecars, else /vsicurl/ header probes). With
+fixed up front (local probes/sidecars, else /vsicurl/ header probes). If `clip` quarantines a scan
+(e.g. CRS mismatch) during a full `run`, the CLI automatically excludes it for that run and re-plans
+once to fall back to an earlier edition. With
 `mosaic.prune_clipped`, clipped tifs are deleted after a clean mosaic (sidecars keep
 `pruned: true`); a layer that must rebuild reports `needs_restore` and the CLI runs one restore
-pass (re-fetch those sheets -> clip -> qa -> mosaic). QA carries pruned sheets' results forward.
+pass (re-fetch those sheets -> clip -> qa -> mosaic). QA caches passing/accepted sheet results
+keyed by `ClippedSheet.hash` and `QaConfig` and carries pruned sheets' results forward.
 
 Map types: only line-drawn topos are selected. Catalog `variations` is stored; each band's
 `exclude_variations` (default OrthophotoQuad, OrthophotoMap, Planimetric) drops aerial-photo
@@ -66,14 +69,16 @@ duplicates whose title isn't confirmed are excluded + one re-plan pass. Store:
 `catalog/content_check.json`, `catalog/fingerprints.json`; report `reports/content.json`.
 
 Grid lines: printed 1000 m UTM grids (later reprints) are found from the known grid geometry
-(strip reads only, 4 probe lines first) and filled edge-directed (`grid.rs`,
-`mosaic.remove_grid`). Seams also report the feature jog across each edge (`jog_px`).
+(4 probe strips first; if any hits, one full-sheet read + in-memory slicing -> 1 combined patch
+raster per sheet) (`grid.rs`, `mosaic.remove_grid`). Seams also report the feature jog across each edge (`jog_px`).
 
 Large areas: `scripts/blocks.py` cuts a state into 1x0.5 deg blocks of 7.5' cells (one AOI each,
-pruning on, fixed colour targets, disk budget), then `histopo combine --blocks <cfgs>` makes one
-VRT over the block COGs with the seams between blocks repaired, merged shapefiles and one QGIS
-project. Alignment vs 3DEP contours / NHD flowlines (measurement only):
-`scripts/align_check.py --config <cfg>` -> `reports/alignment.{json,csv}`.
+pruning on, fixed colour targets, disk budget via cached `<name>_sizes.json`), then `histopo combine --blocks <cfgs>` makes one
+VRT over the block COGs with the seams between blocks repaired (with internal overviews on each
+patch and `<OverviewList>` delegating to block COGs; set `mosaic.combine_external_overviews = true` to
+materialize `<vrt>.ovr`), merged shapefiles and one QGIS project. Alignment vs 3DEP contours / NHD flowlines (measurement only):
+`scripts/align_check.py --config <cfg>` -> `reports/alignment.{json,csv}`. Benchmark & quality diff between two runs:
+`scripts/bench_compare.py <baseline_aoi> <candidate_aoi>`. CONUS multi-year stackable quad design: `docs/specs/conus_multiyear.md`.
 
 ## Commands
 ```bash
@@ -86,6 +91,8 @@ cargo build --release
 ./target/release/histopo qa --config configs/putnam.toml
 ./target/release/histopo publish --config configs/putnam.toml --target qgis
 scripts/build.sh --state Tennessee --name tn50s --template configs/tn_1950s.toml   # whole state + progress bar
+scripts/gui.sh [--port 8765]                                                # localhost Area & Edition Planner GUI
+./scripts/doctor.sh                                                        # verify Rust, GDAL, PROJ NADCON5, catalog
 ./scripts/make_fixtures.sh      # regenerate synthetic GeoTIFF fixtures
 scripts/years.py --region putnam=~/histopo-work/regions/putnam.geojson --region conus=conus --out years.md
 ```
@@ -97,9 +104,9 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
   - Reports: `<aoi>/reports/<stage>.json`, `coverage.json`, `qa.json`, `quarantine.json`,
     `quarantine/*.png` thumbnails, `RUN_SUMMARY.md`
   - PDF report: `<aoi>/histopo_<aoi>_report.pdf` (+ `reports/history/report_<UTC stamp>.pdf`)
-  - Manual fixes: `<aoi>/overrides.toml` (blacklist, qa_accept, force_edition, shift)
+  - Manual fixes: `<aoi>/overrides.toml` (blacklist, qa_accept, force_edition, shift, force_datum)
   - QGIS project: `<aoi>/histopo_<aoi>.qgs`
-- Specs per crate: `docs/specs/<crate>.md`. Config: `configs/putnam.toml`.
+- Specs per crate: `docs/specs/<crate>.md` (and `docs/specs/conus_multiyear.md`). Guides: `docs/how-to-use.md`, `docs/install-and-build.md`. Config: `configs/putnam.toml`.
 - Test fixtures (<1 MB, synthetic or trimmed real): `tests/fixtures/`.
 
 ## Conventions
@@ -110,7 +117,7 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
   samples); mismatch with the file CRS => quarantine.
 - Catalog `product_filesize` is the GeoPDF size, NOT the GeoTIFF: size-check downloads against
   Content-Length.
-- Epochs use `date_on_map`, never imprint year (imprint only breaks ties).
+- Standard epochs (`latest`, `earliest`, `decade`) filter by `date_on_map`; `EpochRule::Edition` (`rule = "edition"`) matches optional `year` (`date_on_map`) and `imprint` (`imprint_year`), plus optional `from`/`to` bounds.
 - Resolution: band zoom level = finest Web-Mercator zoom not finer than the measured native
   pixel size / (1 + `clip.upsample_tolerance`, default 0.10 -> 24k z16). Resampling "auto":
   bilinear near 1:1, average when downsampling >1.2x.

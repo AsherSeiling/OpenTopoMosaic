@@ -30,7 +30,23 @@ fn buildvrt(gdal: &Gdal, list: &Path, inputs: &[PathBuf], out: &Path) -> Result<
 }
 
 /// Combine the (epoch, band) layer of every block. `blocks` = (layout, plan) per block.
+/// Delegates to `combine_layer_with` without building a full external `.vrt.ovr` pyramid.
 pub fn combine_layer(gdal: &Gdal, fix_px: i64, jpeg_quality: u8, out: &Layout, epoch: &str, band: &str, blocks: &[(Layout, Plan)]) -> Result<CombinedLayer> {
+    combine_layer_with(gdal, fix_px, jpeg_quality, false, out, epoch, band, blocks)
+}
+
+/// Combine the (epoch, band) layer of every block, optionally building an external `<vrt>.ovr`.
+#[allow(clippy::too_many_arguments)]
+pub fn combine_layer_with(
+    gdal: &Gdal,
+    fix_px: i64,
+    jpeg_quality: u8,
+    external_overviews: bool,
+    out: &Layout,
+    epoch: &str,
+    band: &str,
+    blocks: &[(Layout, Plan)],
+) -> Result<CombinedLayer> {
     use rayon::prelude::*;
     let mut cogs = Vec::new();
     let mut block_of: BTreeMap<u64, usize> = BTreeMap::new();
@@ -92,6 +108,10 @@ pub fn combine_layer(gdal: &Gdal, fix_px: i64, jpeg_quality: u8, out: &Layout, e
                 ["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4"].iter().map(Into::into).chain([src.clone().into_os_string(), dst.clone().into_os_string()]).collect();
             gdal.run("gdal_translate", &args)?;
             let _ = std::fs::remove_file(&src);
+            if !external_overviews {
+                let ovr_args: Vec<std::ffi::OsString> = ["-q", "-r", "average"].iter().map(Into::into).chain([dst.as_os_str().to_owned()]).chain(["2", "4", "8", "16", "32"].iter().map(Into::into)).collect();
+                let _ = gdal.run("gdaladdo", &ovr_args);
+            }
             Ok(dst)
         })
         .collect::<Result<_>>()?;
@@ -103,13 +123,17 @@ pub fn combine_layer(gdal: &Gdal, fix_px: i64, jpeg_quality: u8, out: &Layout, e
     write_json(&out.report(&format!("seams_{epoch}_{band}")), &results)?;
     let mut inputs = cogs.clone();
     inputs.extend(patches.iter().cloned());
-    build_overviews(gdal, &vrt, &inputs, jpeg_quality)?;
+    if external_overviews {
+        build_overviews(gdal, &vrt, &inputs, jpeg_quality)?;
+    } else {
+        ensure_vrt_overview_list(gdal, &vrt)?;
+    }
     tracing::info!(epoch, band, blocks = cogs.len(), cross_seams = results.len(), "blocks combined");
     Ok(CombinedLayer { epoch: epoch.into(), band: band.into(), blocks: cogs.len(), sheets: ids.len(), cross_seams: results.len(), vrt: vrt.display().to_string(), bytes })
 }
 
 /// Bump when the overview recipe changes so `combine` rebuilds the external overviews.
-pub const OVR_VERSION: u32 = 1;
+pub const OVR_VERSION: u32 = 2;
 
 /// Overview levels (factors of 2) until the longer side is at most 256 px.
 pub fn overview_levels(w: i64, h: i64) -> Vec<i64> {
@@ -120,6 +144,50 @@ pub fn overview_levels(w: i64, h: i64) -> Vec<i64> {
         f *= 2;
     }
     v
+}
+
+/// Rewrite or insert `<OverviewList>` in the combined VRT so GDAL/MapServer use the underlying
+/// block COGs' and seam patches' internal overviews directly, removing any stale `.vrt.ovr`.
+pub fn set_vrt_overview_list(vrt_xml: &str, levels: &[i64]) -> String {
+    let list: String = levels.iter().map(i64::to_string).collect::<Vec<_>>().join(" ");
+    let tag = format!("<OverviewList resampling=\"average\">{list}</OverviewList>");
+    if let Some(start) = vrt_xml.find("<OverviewList") {
+        if let Some(rel_end) = vrt_xml[start..].find("</OverviewList>") {
+            let end = start + rel_end + "</OverviewList>".len();
+            let mut out = String::with_capacity(vrt_xml.len() + tag.len());
+            out.push_str(&vrt_xml[..start]);
+            out.push_str(&tag);
+            out.push_str(&vrt_xml[end..]);
+            return out;
+        }
+    }
+    if let Some(close) = vrt_xml.rfind("</VRTDataset>") {
+        let mut out = String::with_capacity(vrt_xml.len() + tag.len() + 4);
+        out.push_str(&vrt_xml[..close]);
+        out.push_str("  ");
+        out.push_str(&tag);
+        out.push('\n');
+        out.push_str(&vrt_xml[close..]);
+        return out;
+    }
+    vrt_xml.to_string()
+}
+
+fn ensure_vrt_overview_list(gdal: &Gdal, vrt: &Path) -> Result<()> {
+    let ovr = PathBuf::from(format!("{}.ovr", vrt.display()));
+    let hash_path = PathBuf::from(format!("{}.ovr.hash", vrt.display()));
+    let _ = std::fs::remove_file(&ovr);
+    let _ = std::fs::remove_file(&hash_path);
+    let info = gdal.info_json(vrt)?;
+    let (w, h) = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
+    let levels = overview_levels(w, h);
+    if levels.is_empty() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(vrt)?;
+    let updated = set_vrt_overview_list(&text, &levels);
+    std::fs::write(vrt, updated)?;
+    Ok(())
 }
 
 /// External overviews (`<vrt>.ovr`) built from the final combined VRT, i.e. after the
@@ -204,5 +272,15 @@ mod ovr_tests {
         assert_eq!(overview_levels(1024, 512), vec![2, 4]);
         // Tennessee: 402176 px wide -> down to 196 px (factor 2048)
         assert_eq!(*overview_levels(402176, 108032).last().unwrap(), 2048);
+    }
+
+    #[test]
+    fn sets_or_replaces_vrt_overview_list() {
+        let bare = "<VRTDataset rasterXSize=\"1024\" rasterYSize=\"512\">\n</VRTDataset>";
+        let with = super::set_vrt_overview_list(bare, &[2, 4, 8]);
+        assert!(with.contains("<OverviewList resampling=\"average\">2 4 8</OverviewList>\n</VRTDataset>"));
+        let replaced = super::set_vrt_overview_list(&with.replace("2 4 8", "64 128"), &[2, 4, 8, 16]);
+        assert!(replaced.contains("<OverviewList resampling=\"average\">2 4 8 16</OverviewList>"));
+        assert!(!replaced.contains("64 128"));
     }
 }

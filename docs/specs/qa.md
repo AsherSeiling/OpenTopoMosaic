@@ -31,6 +31,9 @@ pub struct QaReport {
     pub sheets_checked: usize, pub sheets_failed: usize, pub sheets_quarantined: usize,
     pub seams_checked: usize, pub seams_failed: usize,
     pub seconds: f64,
+    pub sheets_pruned: usize, pub carried_forward: usize,
+    pub qa_hash: String,
+    pub sheet_hashes: BTreeMap<u64, String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerCov { pub epoch: String, pub band: String, pub coverage: f64, pub aoi_coverage: f64, pub publish: bool }

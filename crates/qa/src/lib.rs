@@ -68,6 +68,12 @@ pub struct QaReport {
     pub sheets_pruned: usize,
     #[serde(default)]
     pub carried_forward: usize,
+    /// Hash of `QaConfig` thresholds used for this report (invalidates cache on config change).
+    #[serde(default)]
+    pub qa_hash: String,
+    /// Clipped-sheet input hashes (`scan_id -> ClippedSheet.hash`) for incremental QA reuse.
+    #[serde(default)]
+    pub sheet_hashes: std::collections::BTreeMap<u64, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -409,8 +415,22 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
 }
 
 pub fn check_seams(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> Result<Vec<SeamQa>> {
+    let mut unused = 0usize;
+    check_seams_cached(gdal, cfg, layout, plan, None, &Default::default(), &mut unused)
+}
+
+fn check_seams_cached(
+    gdal: &Gdal,
+    cfg: &Config,
+    layout: &Layout,
+    plan: &Plan,
+    previous: Option<&QaReport>,
+    reused_ids: &std::collections::BTreeSet<u64>,
+    carried: &mut usize,
+) -> Result<Vec<SeamQa>> {
     let quarantine = Quarantine::load(layout);
     let mut jobs = Vec::new();
+    let mut out = Vec::new();
     for layer in plan.layers.iter().filter(|l| l.publish) {
         let mut ids: Vec<u64> = layer.sheets.clone();
         ids.sort_unstable();
@@ -429,16 +449,29 @@ pub fn check_seams(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> R
                 let (xb, yb) = (x.bounds, y.bounds);
                 let lat_ov = xb.north.min(yb.north) - xb.south.max(yb.south) > 1e-9;
                 let lon_ov = xb.east.min(yb.east) - xb.west.max(yb.west) > 1e-9;
-                if (xb.east - yb.west).abs() < 1e-7 && lat_ov {
-                    jobs.push(SeamJob { epoch: &layer.epoch, band: &layer.band, a: x, b: y, ew: true });
+                let edge = if (xb.east - yb.west).abs() < 1e-7 && lat_ov {
+                    Some(("EW", true))
                 } else if (xb.north - yb.south).abs() < 1e-7 && lon_ov {
-                    jobs.push(SeamJob { epoch: &layer.epoch, band: &layer.band, a: x, b: y, ew: false });
+                    Some(("NS", false))
+                } else {
+                    None
+                };
+                if let Some((edge_str, ew)) = edge {
+                    if reused_ids.contains(&x.scan_id) && reused_ids.contains(&y.scan_id) {
+                        if let Some(prev_seam) = previous.and_then(|p| {
+                            p.seams.iter().find(|s| s.epoch == layer.epoch && s.band == layer.band && s.a == x.scan_id && s.b == y.scan_id && s.edge == edge_str)
+                        }) {
+                            out.push(prev_seam.clone());
+                            *carried += 1;
+                            continue;
+                        }
+                    }
+                    jobs.push(SeamJob { epoch: &layer.epoch, band: &layer.band, a: x, b: y, ew });
                 }
             }
         }
     }
     let results: Vec<Result<Option<SeamQa>>> = pool(cfg)?.install(|| jobs.par_iter().map(|j| seam_one(gdal, cfg, layout, plan, j)).collect());
-    let mut out = Vec::new();
     for r in results {
         if let Some(sq) = r? {
             out.push(sq);
@@ -464,17 +497,55 @@ fn thumbnail(gdal: &Gdal, layout: &Layout, clipped: &ClippedSheet) -> Result<()>
 }
 
 /// Everything: sheet checks, seams, coverage copy, quarantine, thumbnails, reports/qa.json.
+/// Unchanged clipped sheets (matching `ClippedSheet.hash` and `QaConfig`) are carried forward
+/// from `previous` `qa.json` without re-reading the raster.
 pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Overrides) -> Result<QaReport> {
     let t0 = Instant::now();
     let previous: Option<QaReport> = read_json(&layout.report("qa")).ok();
+    let qa_hash = histopo_core::hash::hash_json(&(cfg.qa.white_threshold, cfg.qa.collar_max_px, cfg.qa.offset_max_px, cfg.qa.seam_max_px));
+    let cache_valid = previous.as_ref().is_some_and(|p| p.qa_hash == qa_hash);
+    let prev_sheets: std::collections::BTreeMap<u64, SheetQa> = if cache_valid {
+        previous.as_ref().map(|p| p.sheets.iter().map(|s| (s.scan_id, s.clone())).collect()).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let prev_hashes: std::collections::BTreeMap<u64, String> = if cache_valid {
+        previous.as_ref().map(|p| p.sheet_hashes.clone()).unwrap_or_default()
+    } else {
+        Default::default()
+    };
+
     let mut quarantine = Quarantine::load(layout);
     quarantine.clear_stage("qa");
-    let todo: Vec<(&Sheet, ClippedSheet)> = plan
-        .sheets
-        .values()
-        .filter(|sh| !quarantine.contains(sh.scan_id))
-        .filter_map(|sh| load_sidecar(layout, plan, sh.scan_id).map(|c| (sh, c)))
-        .collect();
+    let pre_quarantined: std::collections::BTreeSet<u64> = quarantine.entries.iter().map(|e| e.scan_id).collect();
+    let mut todo: Vec<(&Sheet, ClippedSheet)> = Vec::new();
+    let mut sheets = Vec::new();
+    let mut sheet_hashes = std::collections::BTreeMap::new();
+    let mut reused_ids = std::collections::BTreeSet::new();
+    let mut carried = 0usize;
+    let mut quarantined = 0usize;
+
+    for sh in plan.sheets.values().filter(|sh| !pre_quarantined.contains(&sh.scan_id)) {
+        let Some(c) = load_sidecar(layout, plan, sh.scan_id) else { continue };
+        sheet_hashes.insert(sh.scan_id, c.hash.clone());
+        if let Some(pq) = prev_sheets.get(&sh.scan_id).filter(|pq| {
+            prev_hashes.get(&sh.scan_id) == Some(&c.hash)
+                && pq.crs_ok == (c.file_datum == sh.catalog_datum())
+                && (pq.passed || pq.accepted_override == overrides.is_accepted(sh.scan_id))
+        }) {
+            if !pq.passed && !pq.accepted_override {
+                let check = pq.failures.first().and_then(|f| f.split_whitespace().next()).unwrap_or("qa").to_string();
+                quarantine.add(pq.scan_id, "qa", &check, pq.failures.join(", "));
+                quarantined += 1;
+            }
+            reused_ids.insert(sh.scan_id);
+            sheets.push(pq.clone());
+            carried += 1;
+        } else {
+            todo.push((sh, c));
+        }
+    }
+
     let checked: Vec<(SheetQa, ClippedSheet)> = pool(cfg)?.install(|| {
         todo.par_iter()
             .map(|(sh, c)| {
@@ -496,8 +567,6 @@ pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides
             })
             .collect()
     });
-    let mut sheets = Vec::new();
-    let mut quarantined = 0;
     for (q, c) in checked {
         if !q.passed && !q.accepted_override {
             let check = q.failures.first().and_then(|f| f.split_whitespace().next()).unwrap_or("qa").to_string();
@@ -510,7 +579,7 @@ pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides
         sheets.push(q);
     }
     quarantine.save(layout)?;
-    let mut seams = check_seams(gdal, cfg, layout, plan)?;
+    let mut seams = check_seams_cached(gdal, cfg, layout, plan, if cache_valid { previous.as_ref() } else { None }, &reused_ids, &mut carried)?;
     // Pruned sheets: carry their previous results forward.
     let pruned: std::collections::BTreeSet<u64> = plan
         .sheet_band
@@ -520,10 +589,12 @@ pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides
         })
         .map(|(id, _)| *id)
         .collect();
-    let mut carried = 0;
     if let Some(prev) = previous.filter(|_| !pruned.is_empty()) {
         let fresh: std::collections::BTreeSet<u64> = sheets.iter().map(|x: &SheetQa| x.scan_id).collect();
         for q in prev.sheets.into_iter().filter(|q| pruned.contains(&q.scan_id) && !fresh.contains(&q.scan_id)) {
+            if let Some(h) = prev.sheet_hashes.get(&q.scan_id) {
+                sheet_hashes.insert(q.scan_id, h.clone());
+            }
             sheets.push(q);
             carried += 1;
         }
@@ -537,6 +608,8 @@ pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides
     let report = QaReport {
         sheets_pruned: pruned.len(),
         carried_forward: carried,
+        qa_hash,
+        sheet_hashes,
         sheets_checked: sheets.len(),
         sheets_failed: sheets.iter().filter(|q| !q.passed).count(),
         sheets_quarantined: quarantined,

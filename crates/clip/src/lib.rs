@@ -117,11 +117,11 @@ pub fn probe_native_res(gdal: &Gdal, src: &Path, sheet: &Sheet) -> Result<(f64, 
 }
 
 /// Hash of everything that determines the output except the zoom.
-pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>) -> String {
+pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>, force_datum: Option<&Datum>) -> String {
     let c = &cfg.clip;
     let color = cfg.mosaic.color.enabled.then(|| (color::COLOR_VERSION, color::Standard::from_config(&cfg.mosaic.color), color::woodland_target(&cfg.mosaic.color)));
     let dist = (c.distortion && shift.is_none()).then_some(distortion::DISTORTION_VERSION);
-    hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, color, dist))
+    hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist))
 }
 
 fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
@@ -130,7 +130,7 @@ fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
 
 fn sidecar_reusable(layout: &Layout, sheet: &Sheet, band: &str, cfg: &Config, ov: &Overrides, zoom: Option<u8>) -> Option<ClippedSheet> {
     let sc = read_sidecar(layout, band, sheet.scan_id)?;
-    let hash = input_hash(sheet, band, cfg, ov.shift_for(sheet.scan_id));
+    let hash = input_hash(sheet, band, cfg, ov.shift_for(sheet.scan_id), ov.datum_for(sheet.scan_id).as_ref());
     if sc.hash != hash || !(sc.pruned || layout.clipped_path(band, sheet.scan_id).exists()) {
         return None;
     }
@@ -240,7 +240,7 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
         };
         native = probe.native;
 
-        // CRS checks.
+        // CRS checks (respecting explicit `[[force_datum]]` overrides when present).
         let cat = sheet.catalog_datum();
         let mut return_datum: Option<Datum> = None;
         let file_datum = match &probe.datum {
@@ -249,20 +249,29 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
                 None
             }
             Some(d) => {
-                let wgs84 = matches!(d, Datum::Other(w) if w.to_ascii_uppercase().contains("WGS"));
-                if matches!(cat, Datum::Other(_)) {
-                    quarantine = Some(("crs".to_string(), format!("catalog datum '{}' is not NAD27/NAD83", sheet.datum)));
-                } else if wgs84 {
-                    // Some HTMC files are re-georeferenced in WGS 84. The neatline stays in the
-                    // map datum (cutline in EPSG:4267/4269, reprojected by gdalwarp with the
-                    // NADCON5 grid); QA's footprint-offset check verifies the result.
-                    tracing::warn!(sheet = id, "file georeferenced in WGS 84; cutline from catalog datum {}", datum_name(&cat));
-                    return_datum = Some(cat.clone());
-                } else if *d != cat {
-                    quarantine = Some((
-                        "crs".to_string(),
-                        format!("file {}, catalog {} (datum string '{}')", datum_name(d), datum_name(&cat), sheet.datum),
-                    ));
+                if let Some(forced) = ctx.overrides.datum_for(id) {
+                    if matches!(forced, Datum::Other(_)) {
+                        quarantine = Some(("crs".to_string(), format!("forced datum {:?} is not NAD27/NAD83", forced)));
+                    } else {
+                        tracing::info!(sheet = id, ?forced, "using forced datum override");
+                        return_datum = Some(forced);
+                    }
+                } else {
+                    let wgs84 = matches!(d, Datum::Other(w) if w.to_ascii_uppercase().contains("WGS"));
+                    if matches!(cat, Datum::Other(_)) {
+                        quarantine = Some(("crs".to_string(), format!("catalog datum '{}' is not NAD27/NAD83", sheet.datum)));
+                    } else if wgs84 {
+                        // Some HTMC files are re-georeferenced in WGS 84. The neatline stays in the
+                        // map datum (cutline in EPSG:4267/4269, reprojected by gdalwarp with the
+                        // NADCON5 grid); QA's footprint-offset check verifies the result.
+                        tracing::warn!(sheet = id, "file georeferenced in WGS 84; cutline from catalog datum {}", datum_name(&cat));
+                        return_datum = Some(cat.clone());
+                    } else if *d != cat {
+                        quarantine = Some((
+                            "crs".to_string(),
+                            format!("file {}, catalog {} (datum string '{}')", datum_name(d), datum_name(&cat), sheet.datum),
+                        ));
+                    }
                 }
                 Some(return_datum.take().unwrap_or_else(|| d.clone()))
             }
@@ -523,7 +532,7 @@ fn warp_sheet(
         scan_id: id,
         band: band.to_string(),
         path: abs.to_string_lossy().into_owned(),
-        hash: input_hash(sheet, band, ctx.cfg, ctx.overrides.shift_for(id)),
+        hash: input_hash(sheet, band, ctx.cfg, ctx.overrides.shift_for(id), ctx.overrides.datum_for(id).as_ref()),
         zoom,
         res: geom::zoom_res(zoom),
         native_res_3857: native,

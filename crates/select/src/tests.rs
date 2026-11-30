@@ -174,6 +174,34 @@ fn excluded_and_ignored() {
 }
 
 #[test]
+fn edition_rule_filters_year_and_imprint() {
+    let mut s_1954_1954 = sheet(50, 0, Some(1954));
+    s_1954_1954.imprint_year = Some(1954);
+    let mut s_1954_1983 = sheet(51, 0, Some(1954));
+    s_1954_1983.imprint_year = Some(1983);
+    let mut s_1966_1983 = sheet(52, 1, Some(1966));
+    s_1966_1983.imprint_year = Some(1983);
+
+    let c: Config = serde_json::from_value(serde_json::json!({
+        "work_dir": "/tmp/x",
+        "aoi": {"name": "t", "geoid": "1"},
+        "bands": [{"name": "24k", "scales": [24000]}],
+        "epochs": [
+            {"name": "y1954_imp1983", "rule": "edition", "year": 1954, "imprint": 1983},
+            {"name": "y1954_all", "rule": "edition", "year": 1954},
+            {"name": "imp1983_all", "rule": "edition", "imprint": 1983}
+        ]
+    }))
+    .unwrap();
+    c.validate().unwrap();
+    let (p, _) = build_plan(&c, &aoi(), &[s_1954_1954, s_1954_1983, s_1966_1983], &Overrides::default()).unwrap();
+    assert_eq!(ids(&p, "y1954_imp1983", "24k"), vec![51]);
+    assert!(p.layer("y1954_imp1983", "24k").unwrap().publish);
+    assert_eq!(ids(&p, "y1954_all", "24k"), vec![51]); // latest tie-break prefers higher imprint (1983 > 1954)
+    assert_eq!(ids(&p, "imp1983_all", "24k"), vec![51, 52]);
+}
+
+#[test]
 fn touching_sheet_not_eligible() {
     let mut t = sheet(40, 0, Some(1950));
     t.bounds = Bounds { west: -84.9, south: 36.0, east: -84.85, north: 36.05 }; // shares an edge

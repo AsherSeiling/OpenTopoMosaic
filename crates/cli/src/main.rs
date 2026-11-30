@@ -105,6 +105,8 @@ struct Ctx {
     cfg: Config,
     layout: Layout,
     gdal: Option<Gdal>,
+    /// Scans quarantined by `clip` in this invocation, excluded during fallback re-plan.
+    clip_excluded: Vec<u64>,
 }
 
 impl Ctx {
@@ -199,7 +201,7 @@ fn real_main(cli: Cli) -> Result<u8> {
     let cfg = Config::load(&cli.config)?;
     let layout = Layout::new(cfg.work_dir(), &cfg.aoi.name);
     std::fs::create_dir_all(layout.reports_dir())?;
-    let mut ctx = Ctx { cfg, layout, gdal: None };
+    let mut ctx = Ctx { cfg, layout, gdal: None, clip_excluded: Vec::new() };
     match cli.cmd {
         Cmd::Catalog { cmd: CatalogCmd::Sync { force } } => {
             let bbox = histopo_select::aoi::load_or_fetch(&ctx.cfg, &ctx.layout).ok().map(|a| a.bbox);
@@ -248,7 +250,7 @@ fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
     let mut layers = Vec::new();
     let mut done = Vec::new();
     for (epoch, band) in &keys {
-        let r = histopo_mosaic::combine::combine_layer(&gdal, fix_px, ctx.cfg.mosaic.jpeg_quality, &ctx.layout, epoch, band, &blocks)?;
+        let r = histopo_mosaic::combine::combine_layer_with(&gdal, fix_px, ctx.cfg.mosaic.jpeg_quality, ctx.cfg.mosaic.combine_external_overviews, &ctx.layout, epoch, band, &blocks)?;
         println!("[combine] {epoch}/{band}: {} blocks, {} sheets, {} cross-block seams repaired, {:.1} GB of COGs -> {}", r.blocks, r.sheets, r.cross_seams, r.bytes as f64 / 1e9, r.vrt);
         layers.push(histopo_publish::PublishedLayer { epoch: epoch.clone(), band: band.clone(), path: r.vrt.clone(), visible_below: ctx.cfg.band(band).and_then(|b| b.visible_below) });
         done.push(r);
@@ -282,6 +284,7 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
         let mut resume = resume;
         let mut restored = false;
         let mut replanned = false;
+        let mut clip_replanned = false;
         let mut i = 0;
         while i < queue.len() {
             let stage = queue[i];
@@ -307,8 +310,27 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
             let g0 = histopo_core::gdal::tool_stats();
                 tracing::info!("== stage fetch+clip (pipelined) ==");
                 match stage_fetch_clip(ctx, resume) {
-                    Ok(((fi, fnote, fsecs), (ci, cnote))) => {
+                    Ok(((fi, fnote, fsecs), (ci, mut cnote))) => {
                         let secs = ts.elapsed().as_secs_f64();
+                        // If clip quarantined any scan (e.g. CRS mismatch) during a full pipeline
+                        // run, exclude those scan IDs for this run and re-plan once to fall back
+                        // to an earlier valid edition instead of leaving a hole in the mosaic.
+                        if !clip_replanned && queue.contains(&Stage::Mosaic) {
+                            let q_now = Quarantine::load(&ctx.layout);
+                            let bad: Vec<u64> = q_now
+                                .entries
+                                .iter()
+                                .filter(|e| e.stage == "clip" && !ctx.clip_excluded.contains(&e.scan_id))
+                                .map(|e| e.scan_id)
+                                .collect();
+                            if !bad.is_empty() {
+                                clip_replanned = true;
+                                resume = true;
+                                ctx.clip_excluded.extend(&bad);
+                                cnote.push_str(&format!("; re-planning to replace {} clip-quarantined scan(s)", bad.len()));
+                                queue.splice(i + 2..i + 2, [Stage::Plan, Stage::Fetch, Stage::Clip]);
+                            }
+                        }
                         println!("[{:>7}] ok   {:>7.1}s  {}", "fetch", fsecs, fnote);
                         println!("[{:>7}] ok   {:>7.1}s  {} (pipelined with fetch; fetch+clip wall)", "clip", secs, cnote);
                         runs.push(StageRun { stage: Stage::Fetch, seconds: fsecs, ok: true, issues: fi, note: fnote, gdal: Default::default() });
@@ -532,6 +554,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     let cat = histopo_catalog::Catalog::open(&layout.catalog_db())?;
     let candidates = cat.query_bbox(&aoi.bbox)?;
     let mut ov = Overrides::load_or_init(&layout.overrides())?;
+    ov.blacklist.extend(&ctx.clip_excluded);
     // Scans found to be another quad (title / duplicate checks, shared by every AOI).
     let mut store = histopo_core::content::ContentStore::load(layout);
     for (id, why) in &store.excluded {

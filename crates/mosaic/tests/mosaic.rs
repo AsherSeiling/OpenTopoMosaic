@@ -215,3 +215,32 @@ fn prune_then_reuse_or_restore() {
     assert_eq!(o.sheets, 1);
     assert!(!layout.clipped_meta("24k", 2).exists() && layout.clipped_meta("24k", 1).exists());
 }
+
+#[test]
+fn combine_uses_virtual_overviews_without_vrt_ovr() {
+    let gdal = Gdal::detect().unwrap();
+    let d1 = tempfile::tempdir().unwrap();
+    let d2 = tempfile::tempdir().unwrap();
+    let dout = tempfile::tempdir().unwrap();
+    let l1 = Layout::new(d1.path(), "b1");
+    let l2 = Layout::new(d2.path(), "b2");
+    let lout = Layout::new(dout.path(), "state");
+    let a = clip_fixture(&gdal, &l1, 1, "sheet_a_nad27.tif", Bounds { west: -85.75, south: 36.125, east: -85.625, north: 36.25 });
+    let b = clip_fixture(&gdal, &l2, 2, "sheet_b_nad27.tif", Bounds { west: -85.625, south: 36.125, east: -85.5, north: 36.25 });
+    let cfg1 = cfg();
+    let mut cfg2 = cfg();
+    cfg2.aoi.name = "b2".into();
+    let p1 = plan_one(vec![pl("latest", true, vec![1])]);
+    let p2 = plan_one(vec![pl("latest", true, vec![2])]);
+    let _ = a;
+    let _ = b;
+    assert_eq!(run_mosaic(&gdal, &cfg1, &l1, &p1, false).unwrap().built, 1);
+    assert_eq!(run_mosaic(&gdal, &cfg2, &l2, &p2, false).unwrap().built, 1);
+
+    let r = histopo_mosaic::combine::combine_layer(&gdal, 2, 85, &lout, "latest", "24k", &[(l1, p1), (l2, p2)]).unwrap();
+    let vrt = Path::new(&r.vrt);
+    assert!(vrt.exists());
+    assert!(!Path::new(&format!("{}.ovr", vrt.display())).exists(), "default combine must not build .vrt.ovr");
+    let vrt_xml = std::fs::read_to_string(vrt).unwrap();
+    assert!(vrt_xml.contains("<OverviewList"), "VRT should contain <OverviewList>");
+}

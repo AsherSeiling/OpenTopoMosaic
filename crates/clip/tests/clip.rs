@@ -73,11 +73,12 @@ fn probe_fixture() {
 fn hash_changes_with_shift() {
     let s = sheet(1, -85.75, "NAD27");
     let c = cfg(false);
-    let a = input_hash(&s, "24k", &c, None);
-    let b = input_hash(&s, "24k", &c, Some(Shift { scan_id: 1, dx: 1.0, dy: 0.0 }));
+    let a = input_hash(&s, "24k", &c, None, None);
+    let b = input_hash(&s, "24k", &c, Some(Shift { scan_id: 1, dx: 1.0, dy: 0.0 }), None);
     assert_ne!(a, b);
-    assert_eq!(a, input_hash(&s, "24k", &c, None));
-    assert_ne!(a, input_hash(&s, "62k", &c, None));
+    assert_eq!(a, input_hash(&s, "24k", &c, None, None));
+    assert_ne!(a, input_hash(&s, "62k", &c, None, None));
+    assert_ne!(a, input_hash(&s, "24k", &c, None, Some(&Datum::Nad83)));
 }
 
 #[test]
@@ -146,6 +147,16 @@ fn crs_mismatch_quarantined() {
     let q = Quarantine::load(&layout);
     assert!(q.contains(1));
     assert!(q.entries[0].reason.contains("file NAD83, catalog NAD27"));
+}
+
+#[test]
+fn force_datum_overrides_mismatch() {
+    let gdal = Gdal::detect().unwrap();
+    let (_d, layout, plan) = setup(&[(1, -85.75, "NAD27", "sheet_a_nad83.tif")]);
+    let ov = Overrides { force_datum: vec![histopo_core::overrides::ForceDatum { scan_id: 1, datum: "NAD83".into() }], ..Default::default() };
+    let rep = run_clip(&gdal, &cfg(false), &layout, &plan, &ov, false).unwrap();
+    assert_eq!((rep.done, rep.quarantined), (1, 0), "{:?}", rep.sheets);
+    assert!(Quarantine::load(&layout).is_empty());
 }
 
 #[test]

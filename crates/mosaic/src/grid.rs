@@ -198,6 +198,57 @@ fn contrast(s: &Strip, rows: &[(usize, f64)], d: i64) -> Option<f64> {
     (n >= SEG / 4).then(|| (side - core) / n as f64)
 }
 
+/// Full 4-band BSQ raster cached in memory so all non-probe lines slice without spawning GDAL.
+struct FullRgba {
+    w: usize,
+    h: usize,
+    raw: Vec<u8>,
+}
+
+impl FullRgba {
+    fn read(gdal: &Gdal, src: &Path, size: (i64, i64), stem: &Path) -> Result<Self> {
+        let bin = stem.with_extension("full.bin");
+        let args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-ot", "Byte", "-b", "1", "-b", "2", "-b", "3", "-b", "4"]
+            .iter()
+            .map(Into::into)
+            .chain([src.as_os_str().to_owned(), bin.as_os_str().to_owned()])
+            .collect();
+        let res = gdal.run("gdal_translate", &args).with_context(|| format!("reading full raster {}", src.display()));
+        let raw = if res.is_ok() { std::fs::read(&bin) } else { Err(std::io::Error::other("skipped")) };
+        for ext in ["full.bin", "full.hdr"] {
+            let _ = std::fs::remove_file(stem.with_extension(ext));
+        }
+        let _ = std::fs::remove_file(PathBuf::from(format!("{}.full.bin.aux.xml", stem.display())));
+        res?;
+        let raw = raw?;
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        anyhow::ensure!(raw.len() >= 4 * w * h, "short full raster read");
+        Ok(Self { w, h, raw })
+    }
+
+    fn slice_strip(&self, win: (i64, i64, i64, i64), vertical: bool) -> Strip {
+        let (x0, y0, w, h) = (win.0 as usize, win.1 as usize, win.2 as usize, win.3 as usize);
+        let n = w * h;
+        let plane = self.w * self.h;
+        let (sw, sh) = if vertical { (w, h) } else { (h, w) };
+        let mut px = vec![vec![0u8; n]; 4];
+        for (b, band) in px.iter_mut().enumerate() {
+            let base = b * plane;
+            for yy in 0..h {
+                let src_row = base + (y0 + yy) * self.w + x0;
+                if vertical {
+                    band[yy * sw..yy * sw + w].copy_from_slice(&self.raw[src_row..src_row + w]);
+                } else {
+                    for xx in 0..w {
+                        band[xx * sw + yy] = self.raw[src_row + xx];
+                    }
+                }
+            }
+        }
+        Strip { w: sw, h: sh, px }
+    }
+}
+
 /// Read a raster window as RGBA (ENVI BSQ); returns the strip (transposed when `!vertical`)
 /// and the ENVI stem, whose header keeps the georeference for the patch.
 fn read_window(gdal: &Gdal, src: &Path, win: (i64, i64, i64, i64), vertical: bool, stem: &Path) -> Result<Strip> {
@@ -237,6 +288,7 @@ fn cleanup(stem: &Path) {
 struct Found {
     line: GridLine,
     strip: Strip,
+    win: (i64, i64, i64, i64),
     stem: PathBuf,
     vertical: bool,
     /// (row, predicted cross position incl. segment offset)
@@ -244,7 +296,18 @@ struct Found {
 }
 
 /// Detect one expected line; Ok(None) when it falls outside the raster.
-fn detect(gdal: &Gdal, src: &Path, size: (i64, i64), kind: char, value: f64, poly_px: &[[f64; 2]], stem: PathBuf) -> Result<Option<Found>> {
+/// Reads from `full` in memory when provided, else reads only the narrow strip via GDAL.
+#[allow(clippy::too_many_arguments)]
+fn detect(
+    gdal: &Gdal,
+    src: &Path,
+    full: Option<&FullRgba>,
+    size: (i64, i64),
+    kind: char,
+    value: f64,
+    poly_px: &[[f64; 2]],
+    stem: PathBuf,
+) -> Result<Option<Found>> {
     let vertical = kind == 'E';
     // (along, across) in raster px
     let mut poly: Vec<(f64, f64)> = poly_px.iter().map(|p| if vertical { (p[1], p[0]) } else { (p[0], p[1]) }).collect();
@@ -259,7 +322,10 @@ fn detect(gdal: &Gdal, src: &Path, size: (i64, i64), kind: char, value: f64, pol
         return Ok(None);
     }
     let win = if vertical { (c0, a0, c1 - c0 + 1, a1 - a0 + 1) } else { (a0, c0, a1 - a0 + 1, c1 - c0 + 1) };
-    let strip = read_window(gdal, src, win, vertical, &stem)?;
+    let strip = match full {
+        Some(f) => f.slice_strip(win, vertical),
+        None => read_window(gdal, src, win, vertical, &stem)?,
+    };
     let rows: Vec<(usize, f64)> = (0..strip.h).filter_map(|r| interp(&poly, (a0 + r as i64) as f64).map(|x| (r, x - c0 as f64))).collect();
     let mut line = GridLine { kind, value, ..Default::default() };
     let mut seg_off: Vec<Option<i64>> = Vec::new();
@@ -295,7 +361,7 @@ fn detect(gdal: &Gdal, src: &Path, size: (i64, i64), kind: char, value: f64, pol
             chunk.iter().map(move |&(r, x)| (r, x + d as f64))
         })
         .collect();
-    Ok(Some(Found { line, strip, stem, vertical, track }))
+    Ok(Some(Found { line, strip, win, stem, vertical, track }))
 }
 
 /// Replace the line pixels; returns the patch strip (alpha 255 where replaced) and the count.
@@ -400,27 +466,80 @@ fn repair(s: &Strip, track: &[(usize, f64)]) -> (Strip, usize) {
     (out, fixed)
 }
 
-fn write_patch(gdal: &Gdal, patch: &Strip, vertical: bool, stem: &Path) -> Result<PathBuf> {
-    let (w, h) = if vertical { (patch.w, patch.h) } else { (patch.h, patch.w) };
-    let n = w * h;
-    let mut bytes = vec![0u8; 4 * n];
-    for b in 0..4 {
-        for y in 0..h {
-            for x in 0..w {
-                let (r, c) = if vertical { (y, x) } else { (x, y) };
-                bytes[b * n + y * w + x] = patch.px[b][r * patch.w + c];
+type LinePatch = (Strip, (i64, i64, i64, i64), bool);
+
+/// Write one combined ZSTD GeoTIFF patch covering the bounding box of all repaired pixels.
+fn write_combined_patch(gdal: &Gdal, gt: [f64; 6], patches: &[LinePatch], stem: &Path) -> Result<Option<PathBuf>> {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    for (patch, (wx, wy, _, _), vertical) in patches {
+        for r in 0..patch.h {
+            for c in 0..patch.w {
+                if patch.px[3][r * patch.w + c] == 255 {
+                    let (gx, gy) = if *vertical { (wx + c as i64, wy + r as i64) } else { (wx + r as i64, wy + c as i64) };
+                    min_x = min_x.min(gx);
+                    max_x = max_x.max(gx);
+                    min_y = min_y.min(gy);
+                    max_y = max_y.max(gy);
+                }
             }
         }
     }
-    std::fs::write(stem.with_extension("bin"), bytes)?;
+    if min_x > max_x || min_y > max_y {
+        return Ok(None);
+    }
+    let pw = (max_x - min_x + 1) as usize;
+    let ph = (max_y - min_y + 1) as usize;
+    let pn = pw * ph;
+    let mut bytes = vec![0u8; 4 * pn];
+    for (patch, (wx, wy, _, _), vertical) in patches {
+        for r in 0..patch.h {
+            for c in 0..patch.w {
+                let si = r * patch.w + c;
+                if patch.px[3][si] == 255 {
+                    let (gx, gy) = if *vertical { (wx + c as i64, wy + r as i64) } else { (wx + r as i64, wy + c as i64) };
+                    let di = (gy - min_y) as usize * pw + (gx - min_x) as usize;
+                    for b in 0..4 {
+                        bytes[b * pn + di] = patch.px[b][si];
+                    }
+                }
+            }
+        }
+    }
+    let bin = stem.with_extension("patch.bin");
+    let hdr = stem.with_extension("patch.hdr");
     let tif = stem.with_extension("tif");
-    let args: Vec<std::ffi::OsString> = ["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-colorinterp", "red,green,blue,alpha"]
-        .iter()
-        .map(Into::into)
-        .chain([stem.with_extension("bin").into_os_string(), tif.as_os_str().to_owned()])
-        .collect();
-    gdal.run("gdal_translate", &args).with_context(|| format!("writing grid patch {}", tif.display()))?;
-    Ok(tif)
+    std::fs::write(&bin, &bytes)?;
+    let hdr_txt = format!(
+        "ENVI\nsamples = {pw}\nlines = {ph}\nbands = 4\nheader offset = 0\nfile type = ENVI Standard\ndata type = 1\ninterleave = bsq\nbyte order = 0\n"
+    );
+    std::fs::write(&hdr, hdr_txt)?;
+    let ulx = gt[0] + min_x as f64 * gt[1];
+    let uly = gt[3] + min_y as f64 * gt[5];
+    let lrx = ulx + pw as f64 * gt[1];
+    let lry = uly + ph as f64 * gt[5];
+    let args: Vec<std::ffi::OsString> = [
+        "-q",
+        "-of",
+        "GTiff",
+        "-co",
+        "COMPRESS=ZSTD",
+        "-colorinterp",
+        "red,green,blue,alpha",
+        "-a_srs",
+        "EPSG:3857",
+        "-a_ullr",
+    ]
+    .iter()
+    .map(Into::into)
+    .chain([ulx, uly, lrx, lry].iter().map(|v| format!("{v:.9}").into()))
+    .chain([bin.as_os_str().to_owned(), tif.as_os_str().to_owned()])
+    .collect();
+    let r = gdal.run("gdal_translate", &args).with_context(|| format!("writing grid patch {}", tif.display()));
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(&hdr);
+    let _ = std::fs::remove_file(PathBuf::from(format!("{}.aux.xml", bin.display())));
+    r?;
+    Ok(Some(tif))
 }
 
 /// Find and remove the printed UTM grid of one (colour-matched) sheet raster `src`.
@@ -431,16 +550,22 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
         return Ok(rep);
     };
     rep.utm_epsg = epsg;
-    let info = gdal.info_json(src)?;
-    let size = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
-    let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
-    anyhow::ensure!(g.len() == 6, "no geotransform for {}", src.display());
-    let gt = [g[0], g[1], g[2], g[3], g[4], g[5]];
+    let (size, gt) = if clipped.width > 0 && clipped.height > 0 && clipped.res > 0.0 {
+        (
+            (clipped.width as i64, clipped.height as i64),
+            [clipped.extent[0], clipped.res, 0.0, clipped.extent[3], 0.0, -clipped.res],
+        )
+    } else {
+        let info = gdal.info_json(src)?;
+        let size = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
+        let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
+        anyhow::ensure!(g.len() == 6, "no geotransform for {}", src.display());
+        (size, [g[0], g[1], g[2], g[3], g[4], g[5]])
+    };
     std::fs::create_dir_all(dir)?;
     let lines = expected_lines(gdal, sheet, epsg, gt)?;
     let is_line = |f: &Found| f.line.segments > 0 && f.line.hits as f64 >= MIN_HIT_SHARE * f.line.segments as f64;
-    // Probe a few lines spread over the sheet first; most sheets have no printed grid, and
-    // then the remaining strips are never read.
+    // Probe 4 lines spread over the sheet first; if none show a grid, skip reading the full raster.
     let es: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].0 == 'E').collect();
     let ns: Vec<usize> = (0..lines.len()).filter(|&i| lines[i].0 == 'N').collect();
     let pick = |v: &[usize], f: f64| v.get(((v.len() as f64 - 1.0) * f).round().max(0.0) as usize).copied();
@@ -453,19 +578,27 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
         }
     }
     let mut found: Vec<Found> = Vec::new();
+    let mut full: Option<FullRgba> = None;
     for (n, &i) in order.iter().enumerate() {
-        if n == probes && !found.iter().any(is_line) {
-            rep.lines_expected = lines.len();
-            rep.note = format!("no printed grid (0 of {probes} probe lines)");
-            for f in &found {
-                cleanup(&f.stem);
+        if n == probes {
+            if !found.iter().any(is_line) {
+                rep.lines_expected = lines.len();
+                rep.note = format!("no printed grid (0 of {probes} probe lines)");
+                for f in &found {
+                    cleanup(&f.stem);
+                }
+                rep.lines = found.into_iter().map(|f| f.line).collect();
+                return Ok(rep);
             }
-            rep.lines = found.into_iter().map(|f| f.line).collect();
-            return Ok(rep);
+            // At least one probe hit: read the whole clipped sheet once into memory so all
+            // remaining lines slice without spawning gdal_translate per line.
+            if n < order.len() {
+                full = Some(FullRgba::read(gdal, src, size, &dir.join(format!("{}", clipped.scan_id)))?);
+            }
         }
         let (kind, value, poly) = &lines[i];
         let stem = dir.join(format!("{}_{i:02}", clipped.scan_id));
-        match detect(gdal, src, size, *kind, *value, poly, stem.clone()) {
+        match detect(gdal, src, full.as_ref(), size, *kind, *value, poly, stem.clone()) {
             Ok(Some(f)) => found.push(f),
             Ok(None) => cleanup(&stem),
             Err(e) => {
@@ -474,9 +607,11 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
             }
         }
     }
+    drop(full);
     rep.lines_expected = found.len();
     rep.lines_found = found.iter().filter(|f| is_line(f)).count();
     rep.removed = rep.lines_expected > 0 && rep.lines_found as f64 >= MIN_LINE_SHARE * rep.lines_expected as f64;
+    let mut line_patches: Vec<LinePatch> = Vec::new();
     for mut f in found {
         if rep.removed && is_line(&f) {
             let (patch, n) = repair(&f.strip, &f.track);
@@ -492,13 +627,21 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
                 }
                 let after: Vec<f64> = f.track.chunks(SEG).filter_map(|ch| contrast(&comp, ch, 0)).collect();
                 f.line.contrast_after = if after.is_empty() { 0.0 } else { after.iter().sum::<f64>() / after.len() as f64 };
-                f.line.patch = Some(write_patch(gdal, &patch, f.vertical, &f.stem)?.display().to_string());
                 f.line.fixed_px = n;
                 rep.fixed_px += n;
+                line_patches.push((patch, f.win, f.vertical));
             }
         }
         cleanup(&f.stem);
         rep.lines.push(f.line);
+    }
+    if !line_patches.is_empty() {
+        let combined_stem = dir.join(format!("{}_grid", clipped.scan_id));
+        if let Some(tif) = write_combined_patch(gdal, gt, &line_patches, &combined_stem)? {
+            if let Some(first) = rep.lines.iter_mut().find(|l| l.fixed_px > 0) {
+                first.patch = Some(tif.display().to_string());
+            }
+        }
     }
     rep.note = if rep.removed {
         format!("UTM grid found ({} of {} lines) and removed", rep.lines_found, rep.lines_expected)
@@ -602,5 +745,28 @@ mod tests {
         assert_eq!(utm_epsg(&s), Some(26716));
         s.datum = "NAD83".into();
         assert_eq!(utm_epsg(&s), Some(26916));
+    }
+
+    #[test]
+    fn full_rgba_slices_vertical_and_horizontal_strips() {
+        let (w, h) = (8usize, 6usize);
+        let plane = w * h;
+        let mut raw = vec![0u8; 4 * plane];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                raw[i] = x as u8;
+                raw[plane + i] = y as u8;
+                raw[2 * plane + i] = 10;
+                raw[3 * plane + i] = 255;
+            }
+        }
+        let full = FullRgba { w, h, raw };
+        let v = full.slice_strip((2, 1, 3, 4), true);
+        assert_eq!((v.w, v.h), (3, 4));
+        assert_eq!(v.rgb(2, 1), [3, 3, 10]); // (x=3, y=3)
+        let horiz = full.slice_strip((1, 2, 4, 2), false);
+        assert_eq!((horiz.w, horiz.h), (2, 4)); // transposed so line runs down rows
+        assert_eq!(horiz.rgb(3, 1), [4, 3, 10]); // (x=4, y=3)
     }
 }

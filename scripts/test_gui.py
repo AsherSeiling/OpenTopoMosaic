@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Tests for scripts/gui.py (selection rules, TOML/GeoJSON/overrides export, live HTTP server)."""
+from __future__ import annotations
+
+import json
+import pathlib
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.request
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import gui  # noqa: E402
+
+SCHEMA = """
+CREATE TABLE sheets(
+  scan_id INTEGER PRIMARY KEY, map_name TEXT, state TEXT, scale INTEGER,
+  west REAL, south REAL, east REAL, north REAL,
+  date_on_map INTEGER NULL, imprint_year INTEGER NULL,
+  datum TEXT, projection TEXT, print_release TEXT, publishers TEXT, grid_size TEXT,
+  geotiff_url TEXT, source TEXT, variations TEXT NOT NULL DEFAULT '');
+CREATE VIRTUAL TABLE sheets_rtree USING rtree(id, minx, maxx, miny, maxy);
+"""
+
+
+def make_catalog(db_path: pathlib.Path) -> None:
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    rows = [
+        (101, "Cookeville", "Tennessee", 24000, -85.625, 36.125, -85.5, 36.25, 1953, 1953, "NAD27", "Polyconic", "Standard", "USGS", "7.5 X 7.5 Minute", "https://example/101.tif", "csv", "Woodland"),
+        (102, "Cookeville", "Tennessee", 24000, -85.625, 36.125, -85.5, 36.25, 1966, 1978, "NAD27", "Polyconic", "Standard", "USGS", "7.5 X 7.5 Minute", "https://example/102.tif", "csv", "Woodland"),
+        (103, "Cookeville", "Tennessee", 24000, -85.625, 36.125, -85.5, 36.25, 1979, 1979, "NAD27", "Polyconic", "Standard", "USGS", "7.5 X 7.5 Minute", "https://example/103.tif", "csv", "OrthophotoQuad"),
+        (104, "Cookeville", "Tennessee", 24000, -85.625, 36.125, -85.5, 36.25, 1954, 1983, "NAD27", "Polyconic", "Standard", "USGS", "7.5 X 7.5 Minute", "https://example/104.tif", "csv", "Woodland"),
+        (201, "Algood", "Tennessee", 24000, -85.5, 36.125, -85.375, 36.25, 1955, 1955, "NAD27", "Polyconic", "Standard", "USGS", "7.5 X 7.5 Minute", "https://example/201.tif", "csv", ""),
+        (202, "Algood", "Tennessee", 24000, -85.5, 36.125, -85.375, 36.25, 1988, 1988, "NAD83", "TM", "Advance", "USGS", "7.5 X 7.5 Minute", "https://example/202.tif", "csv", "Woodland"),
+    ]
+    for r in rows:
+        conn.execute("INSERT INTO sheets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", r)
+        conn.execute("INSERT INTO sheets_rtree VALUES(?,?,?,?,?)", (r[0], r[4] - 1e-5, r[6] + 1e-5, r[5] - 1e-5, r[7] + 1e-5))
+    conn.commit()
+    conn.close()
+
+
+class GuiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.td.name)
+        self.work = self.root / "work"
+        self.repo = self.root / "repo"
+        (self.work / "catalog").mkdir(parents=True)
+        (self.repo / "scripts").mkdir(parents=True)
+        (self.repo / "configs").mkdir(parents=True)
+        src_html = pathlib.Path(__file__).resolve().parent / "gui.html"
+        (self.repo / "scripts" / "gui.html").write_text(src_html.read_text())
+        self.db = self.work / "catalog" / "htmc.sqlite"
+        make_catalog(self.db)
+
+    def tearDown(self) -> None:
+        self.td.cleanup()
+
+    def test_rules_and_overrides(self) -> None:
+        bbox = [-85.7, 36.1, -85.35, 36.3]
+        # Latest excludes OrthophotoQuad 103, picks 102 (1966) and 202 (1988)
+        r = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "latest"})
+        self.assertEqual(r["stats"]["covered_cells"], 2)
+        years = sorted(c["winner"]["scan_id"] for c in r["cells"])
+        self.assertEqual(years, [102, 202])
+
+        # Series 1950-1959 picks 104 (1954) and 201 (1955)
+        r_ser = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "series", "year_from": 1950, "year_to": 1959})
+        self.assertEqual(sorted(c["winner"]["scan_id"] for c in r_ser["cells"]), [104, 201])
+
+        # Custom order [1955, 1953] matches only those two years
+        r_cust = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "custom_order", "custom_years": [1955, 1953]})
+        self.assertEqual(sorted(c["winner"]["scan_id"] for c in r_cust["cells"]), [101, 201])
+
+        # Pin & blacklist
+        ck = next(c["cell_key"] for c in r["cells"] if c["winner"]["scan_id"] == 102)
+        r_pin = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "latest", "pinned": {ck: 101}, "blacklisted": [202]})
+        self.assertEqual(sorted(c["winner"]["scan_id"] for c in r_pin["cells"]), [101, 201])
+
+        # Exact edition filter: 1954 map revised/imprinted in 1983 -> 104
+        r_ed = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "edition", "edition_year": 1954, "edition_imprint": 1983})
+        self.assertEqual([c["winner"]["scan_id"] for c in r_ed["cells"] if c["winner"]], [104])
+
+        # Every edition dataset grouping
+        self.assertIn("y1954_imp1983", [l["epoch"] for l in r["edition_layers"]])
+        toml_multi = gui.build_toml({
+            "aoi_name": "ds_test",
+            "rule": "all_editions",
+            "edition_layers_to_build": [{"epoch": "y1954_imp1983", "year": 1954, "imprint": 1983}],
+        })
+        self.assertIn('name = "y1954_imp1983"', toml_multi)
+        self.assertIn('rule = "edition"', toml_multi)
+        self.assertIn("year = 1954", toml_multi)
+        self.assertIn("imprint = 1983", toml_multi)
+
+        # Block aggregation mode when cell count exceeds render_limit
+        r_blk = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "latest", "render_limit": 1, "is_country": True})
+        self.assertEqual(r_blk["render_mode"], "blocks")
+        self.assertEqual(r_blk["stats"]["covered_cells"], 2)
+        self.assertTrue(len(r_blk["blocks"]) >= 1)
+
+    def test_http_endpoints_and_save(self) -> None:
+        srv = gui.create_server(0, self.work, self.repo)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn(b"OpenTopoMosaic Planner", resp.read())
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/info") as resp:
+                info = json.loads(resp.read().decode())
+                self.assertTrue(info["catalog"]["exists"])
+                self.assertEqual(info["states"], ["Tennessee"])
+
+            payload = {
+                "aoi_name": "my_test_area",
+                "geoid": "47141",
+                "bbox": [-85.7, 36.1, -85.35, 36.3],
+                "band": "24k",
+                "rule": "series",
+                "year_from": 1950,
+                "year_to": 1959,
+                "blacklisted": [103],
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/save",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                saved = json.loads(resp.read().decode())
+                self.assertTrue(saved["ok"])
+                self.assertEqual(saved["dataset_scans"], 5)
+
+            cfg_txt = (self.repo / "configs" / "my_test_area.toml").read_text()
+            self.assertIn('name = "my_test_area"', cfg_txt)
+            self.assertIn('rule = "series"', cfg_txt)
+            self.assertTrue((self.work / "my_test_area" / "aoi.geojson").is_file())
+            self.assertTrue((self.work / "my_test_area" / "editions_dataset.csv").is_file())
+            self.assertTrue((self.work / "my_test_area" / "editions_dataset.json").is_file())
+            self.assertIn("blacklist = [103]", (self.work / "my_test_area" / "overrides.toml").read_text())
+
+            # /api/dataset CSV download
+            ds_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/dataset",
+                data=json.dumps({**payload, "format": "csv"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(ds_req) as resp:
+                csv_txt = resp.read().decode()
+                self.assertIn("y1954_imp1983", csv_txt)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,3 +1,6 @@
 target/
 *.part
 .DS_Store
+__pycache__/
+.claude/worktrees/
+graphify-out/
