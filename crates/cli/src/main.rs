@@ -179,6 +179,76 @@ fn log_path() -> Option<&'static PathBuf> {
     LOG_PATH.get()
 }
 
+enum LogMsg {
+    Bytes(Vec<u8>),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+#[derive(Clone)]
+struct AsyncLogSink {
+    tx: std::sync::mpsc::Sender<LogMsg>,
+}
+
+struct AsyncLogBuf {
+    tx: std::sync::mpsc::Sender<LogMsg>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for AsyncLogBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let _ = self.tx.send(LogMsg::Bytes(std::mem::take(&mut self.buf)));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AsyncLogBuf {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.tx.send(LogMsg::Bytes(std::mem::take(&mut self.buf)));
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncLogSink {
+    type Writer = AsyncLogBuf;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        AsyncLogBuf { tx: self.tx.clone(), buf: Vec::with_capacity(256) }
+    }
+}
+
+fn spawn_async_log_writer(f: std::fs::File) -> AsyncLogSink {
+    use std::io::Write;
+    let (tx, rx) = std::sync::mpsc::channel::<LogMsg>();
+    std::thread::spawn(move || {
+        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                LogMsg::Bytes(chunk) => {
+                    let _ = w.write_all(&chunk);
+                    while let Ok(LogMsg::Bytes(more)) = rx.try_recv() {
+                        let _ = w.write_all(&more);
+                    }
+                    let _ = w.flush();
+                }
+                LogMsg::Flush(ack) => {
+                    let _ = w.flush();
+                    let _ = ack.send(());
+                }
+            }
+        }
+        let _ = w.flush();
+    });
+    AsyncLogSink { tx }
+}
+
 fn main() -> ExitCode {
     use tracing_subscriber::prelude::*;
     let cli = Cli::parse();
@@ -190,7 +260,8 @@ fn main() -> ExitCode {
     let console = tracing_subscriber::fmt::layer()
         .with_target(false)
         .with_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| level.into()));
-    // Detailed per-run log under <aoi>/reports/logs/ (trial-run tuning).
+    // Detailed per-run log under <aoi>/reports/logs/ (buffered off-thread writer).
+    let mut log_tx = None;
     let file = Config::load(&cli.config).ok().and_then(|cfg| {
         let dir = Layout::from_config(&cfg).reports_dir().join("logs");
         std::fs::create_dir_all(&dir).ok()?;
@@ -198,22 +269,31 @@ fn main() -> ExitCode {
         let p = dir.join(format!("{}_{}.log", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), cmd.trim_start_matches('-')));
         let f = std::fs::File::create(&p).ok()?;
         let _ = LOG_PATH.set(p);
+        let sink = spawn_async_log_writer(f);
+        log_tx = Some(sink.tx.clone());
         Some(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
                 .with_thread_names(true)
-                .with_writer(std::sync::Mutex::new(f))
+                .with_writer(sink)
                 .with_filter(tracing_subscriber::EnvFilter::new("warn,histopo=debug,histopo_core=debug,histopo_select=debug,histopo_fetch=debug,histopo_clip=debug,histopo_qa=debug,histopo_mosaic=debug,histopo_publish=debug,histopo_report=debug,histopo_catalog=debug")),
         )
     });
     tracing_subscriber::registry().with(console).with(file).init();
-    match real_main(cli) {
+    let code = match real_main(cli) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("histopo: hard failure: {e:#}");
             ExitCode::from(2)
         }
+    };
+    if let Some(tx) = log_tx {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
     }
+    code
 }
 
 fn real_main(cli: Cli) -> Result<u8> {

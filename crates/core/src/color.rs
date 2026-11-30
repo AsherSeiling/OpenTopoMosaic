@@ -492,12 +492,22 @@ pub fn apply(m: &Matrix, c: &Rgb) -> Rgb {
 /// Read the centre window (`frac` of width and height) of a raster's first three bands at
 /// sample resolution. The window keeps the map body and drops the collar and scanner border.
 pub fn sample_window(gdal: &Gdal, path: &Path, frac: f64, tmp_dir: &Path) -> Result<Vec<[u8; 3]>> {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+        if let Ok(px) = crate::raster::sample_rgb_window_u8(path, frac, SAMPLE_PX as usize) {
+            return Ok(px);
+        }
+    }
     let info = gdal.info_json(path)?;
     sample_window_with_info(gdal, path, &info, frac, tmp_dir)
 }
 
 /// Same as `sample_window`, reusing an already-fetched `gdalinfo` JSON to avoid a duplicate subprocess.
 pub fn sample_window_with_info(gdal: &Gdal, path: &Path, info: &serde_json::Value, frac: f64, tmp_dir: &Path) -> Result<Vec<[u8; 3]>> {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+        if let Ok(px) = crate::raster::sample_rgb_window_u8(path, frac, SAMPLE_PX as usize) {
+            return Ok(px);
+        }
+    }
     let (w, h) = (info["size"][0].as_u64().unwrap_or(0) as f64, info["size"][1].as_u64().unwrap_or(0) as f64);
     let bands = info["bands"].as_array().map(|b| b.len()).unwrap_or(0);
     anyhow::ensure!(w > 0.0 && h > 0.0 && bands >= 3, "unexpected raster {}x{} with {bands} bands", w, h);

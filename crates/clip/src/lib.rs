@@ -530,14 +530,18 @@ fn warp_sheet(
     ctx.gdal.run("gdalwarp", &args).map_err(WarpError::Warp)?;
     std::fs::rename(&tmp, &final_path).map_err(|e| other(e.into()))?;
 
-    let oinfo = ctx.gdal.info_json(&final_path).map_err(|e| other(e.context("reading back output")))?;
-    let size: Vec<u64> = oinfo.get("size").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
-    let gt: Vec<f64> = oinfo.get("geoTransform").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
-    if size.len() != 2 || gt.len() != 6 {
-        return Err(other(anyhow!("output has no size/geoTransform")));
-    }
-    let (w, h) = (size[0], size[1]);
-    let extent = [gt[0], gt[3] + gt[5] * h as f64, gt[0] + gt[1] * w as f64, gt[3]];
+    let (w, h, extent) = if let Ok((tw, th, ext)) = histopo_core::raster::read_geotiff_bounds(&final_path) {
+        (tw as u64, th as u64, ext)
+    } else {
+        let oinfo = ctx.gdal.info_json(&final_path).map_err(|e| other(e.context("reading back output")))?;
+        let size: Vec<u64> = oinfo.get("size").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
+        let gt: Vec<f64> = oinfo.get("geoTransform").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+        if size.len() != 2 || gt.len() != 6 {
+            return Err(other(anyhow!("output has no size/geoTransform")));
+        }
+        let (w, h) = (size[0], size[1]);
+        (w, h, [gt[0], gt[3] + gt[5] * h as f64, gt[0] + gt[1] * w as f64, gt[3]])
+    };
     let out_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
     let abs = std::fs::canonicalize(&final_path).unwrap_or(final_path.clone());
     let sidecar = ClippedSheet {

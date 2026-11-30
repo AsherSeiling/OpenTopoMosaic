@@ -351,7 +351,7 @@ fn read_alpha(gdal: &Gdal, scratch_dir: &Path, tag: &str, clipped: &ClippedSheet
     Ok((c, r, bytes))
 }
 
-fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJob) -> Result<Option<SeamQa>> {
+fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJob, proj_pts: Option<[[f64; 2]; 2]>) -> Result<Option<SeamQa>> {
     let (Some(ca), Some(cb)) = (load_sidecar(layout, plan, job.a.scan_id), load_sidecar(layout, plan, job.b.scan_id)) else {
         return Ok(None);
     };
@@ -377,16 +377,26 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
     // window in grid indices: [x_left, x_right, y_top, y_bottom) snapped to the -tap grid
     let (xl, xr, yt, yb);
     if job.ew {
-        let (s, n) = (ab.south.max(bb.south), ab.north.min(bb.north));
-        let t = to_3857(gdal, epsg, &[[ab.east, s], [ab.east, n]])?;
+        let t = match proj_pts {
+            Some(p) => vec![p[0], p[1]],
+            None => {
+                let (s, n) = (ab.south.max(bb.south), ab.north.min(bb.north));
+                to_3857(gdal, epsg, &[[ab.east, s], [ab.east, n]])?
+            }
+        };
         let cbd = ((t[0][0] + t[1][0]) / 2.0 / res).round() as i64;
         xl = cbd - 4;
         xr = cbd + 4;
         yt = (t[0][1].max(t[1][1]) / res).floor() as i64 - 3;
         yb = (t[0][1].min(t[1][1]) / res).ceil() as i64 + 3;
     } else {
-        let (w, e) = (ab.west.max(bb.west), ab.east.min(bb.east));
-        let t = to_3857(gdal, epsg, &[[w, ab.north], [e, ab.north]])?;
+        let t = match proj_pts {
+            Some(p) => vec![p[0], p[1]],
+            None => {
+                let (w, e) = (ab.west.max(bb.west), ab.east.min(bb.east));
+                to_3857(gdal, epsg, &[[w, ab.north], [e, ab.north]])?
+            }
+        };
         let rb = ((t[0][1] + t[1][1]) / 2.0 / res).round() as i64;
         yt = rb + 4;
         yb = rb - 4;
@@ -490,7 +500,43 @@ fn check_seams_cached(
             }
         }
     }
-    let results: Vec<Result<Option<SeamQa>>> = pool(cfg)?.install(|| jobs.par_iter().map(|j| seam_one(gdal, cfg, layout, plan, j)).collect());
+    // Batch all seam endpoint reprojections once per EPSG instead of spawning gdaltransform per seam.
+    type SeamPointBatch = Vec<(usize, [f64; 2], [f64; 2])>;
+    let mut preprojected: Vec<Option<[[f64; 2]; 2]>> = vec![None; jobs.len()];
+    let mut by_epsg: std::collections::BTreeMap<u32, SeamPointBatch> = std::collections::BTreeMap::new();
+    for (idx, j) in jobs.iter().enumerate() {
+        let Some(ca) = load_sidecar(layout, plan, j.a.scan_id) else { continue };
+        let Some(epsg) = j.a.catalog_datum().geographic_epsg().or_else(|| ca.file_datum.geographic_epsg()) else { continue };
+        let (ab, bb) = (j.a.bounds, j.b.bounds);
+        let pts = if j.ew {
+            let (s, n) = (ab.south.max(bb.south), ab.north.min(bb.north));
+            ([ab.east, s], [ab.east, n])
+        } else {
+            let (w, e) = (ab.west.max(bb.west), ab.east.min(bb.east));
+            ([w, ab.north], [e, ab.north])
+        };
+        by_epsg.entry(epsg).or_default().push((idx, pts.0, pts.1));
+    }
+    for (epsg, items) in by_epsg {
+        let mut pts = Vec::with_capacity(items.len() * 2);
+        for &(_, p0, p1) in &items {
+            pts.push(p0);
+            pts.push(p1);
+        }
+        if let Ok(out_pts) = to_3857(gdal, epsg, &pts) {
+            if out_pts.len() == items.len() * 2 {
+                for (k, &(idx, _, _)) in items.iter().enumerate() {
+                    preprojected[idx] = Some([out_pts[2 * k], out_pts[2 * k + 1]]);
+                }
+            }
+        }
+    }
+    let results: Vec<Result<Option<SeamQa>>> = pool(cfg)?.install(|| {
+        jobs.par_iter()
+            .enumerate()
+            .map(|(i, j)| seam_one(gdal, cfg, layout, plan, j, preprojected[i]))
+            .collect()
+    });
     for r in results {
         if let Some(sq) = r? {
             out.push(sq);

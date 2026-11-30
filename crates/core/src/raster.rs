@@ -133,6 +133,88 @@ pub fn read_band_u8(path: &Path, band_1based: usize) -> Result<(usize, usize, Ve
     Ok((w, h, out))
 }
 
+/// Read dimensions and north-up GeoTIFF extent `[west, south, east, north]` directly from
+/// TIFF header tags (`ModelPixelScaleTag` + `ModelTiepointTag`), avoiding a `gdalinfo` spawn.
+pub fn read_geotiff_bounds(path: &Path) -> Result<(u32, u32, [f64; 4])> {
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    let (w, h) = dec.dimensions()?;
+    anyhow::ensure!(w > 0 && h > 0, "empty TIFF {}", path.display());
+    if dec.get_tag_f64_vec(Tag::ModelTransformationTag).is_ok() {
+        bail!("ModelTransformationTag present in {}; use GDAL fallback", path.display());
+    }
+    let scale = dec.get_tag_f64_vec(Tag::ModelPixelScaleTag).context("missing ModelPixelScaleTag")?;
+    let tie = dec.get_tag_f64_vec(Tag::ModelTiepointTag).context("missing ModelTiepointTag")?;
+    anyhow::ensure!(scale.len() >= 2 && scale[0] > 0.0 && scale[1] > 0.0, "invalid ModelPixelScaleTag");
+    anyhow::ensure!(tie.len() >= 6, "invalid ModelTiepointTag");
+    let (sx, sy) = (scale[0], scale[1]);
+    let ulx = tie[3] - tie[0] * sx;
+    let uly = tie[4] + tie[1] * sy;
+    Ok((w, h, [ulx, uly - sy * h as f64, ulx + sx * w as f64, uly]))
+}
+
+/// Sample the center `frac` window of an 8-bit RGB/RGBA TIFF down to at most `max_px` on the
+/// longer side using nearest-neighbor chunk decoding, skipping outer border and unsampled strips/tiles.
+pub fn sample_rgb_window_u8(path: &Path, frac: f64, max_px: usize) -> Result<Vec<[u8; 3]>> {
+    use std::collections::BTreeMap;
+
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    let (w, h) = dec.dimensions()?;
+    let spp = samples_per_pixel(dec.colortype()?)?;
+    anyhow::ensure!(spp >= 3 && w > 0 && h > 0, "unsupported TIFF {}x{} ({spp} spp) for RGB sample", w, h);
+    check_chunky(&mut dec)?;
+    let (w, h) = (w as usize, h as usize);
+    let (ww, wh) = ((w as f64 * frac).round(), (h as f64 * frac).round());
+    let (x0, y0) = (((w as f64 - ww) / 2.0).round(), ((h as f64 - wh) / 2.0).round());
+    let scale = (max_px as f64 / ww.max(wh)).min(1.0);
+    let (sw, sh) = (((ww * scale).round() as usize).max(1), ((wh * scale).round() as usize).max(1));
+    let (cw, ch) = dec.chunk_dimensions();
+    let (cw, ch) = (cw as usize, ch as usize);
+    anyhow::ensure!(cw > 0 && ch > 0, "zero TIFF chunk size");
+    let tiles_x = w.div_ceil(cw);
+
+    let mut rows_by_ty: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for dy in 0..sh {
+        let sy = ((y0 + (dy as f64 + 0.5) * wh / sh as f64).floor() as isize).clamp(0, h as isize - 1) as usize;
+        rows_by_ty.entry(sy / ch).or_default().push((dy, sy));
+    }
+    let mut cols_by_tx: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for dx in 0..sw {
+        let sx = ((x0 + (dx as f64 + 0.5) * ww / sw as f64).floor() as isize).clamp(0, w as isize - 1) as usize;
+        cols_by_tx.entry(sx / cw).or_default().push((dx, sx));
+    }
+
+    let mut grid = vec![[0u8; 3]; sw * sh];
+    for (&ty, dys) in &rows_by_ty {
+        let cy = ty * ch;
+        for (&tx, dxs) in &cols_by_tx {
+            let cx = tx * cw;
+            let chunk_idx = (ty * tiles_x + tx) as u32;
+            let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
+            let (dw, dh) = (dw as usize, dh as usize);
+            let DecodingResult::U8(chunk) = dec.read_chunk(chunk_idx)? else {
+                bail!("non-u8 chunk");
+            };
+            for &(dy, sy) in dys {
+                let ly = sy - cy;
+                if ly >= dh {
+                    continue;
+                }
+                for &(dx, sx) in dxs {
+                    let lx = sx - cx;
+                    if lx >= dw {
+                        continue;
+                    }
+                    let si = (ly * dw + lx) * spp;
+                    grid[dy * sw + dx] = [chunk[si], chunk[si + 1], chunk[si + 2]];
+                }
+            }
+        }
+    }
+    Ok(grid.into_iter().filter(|p| p[0] as u16 + p[1] as u16 + p[2] as u16 > 0).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +275,51 @@ mod tests {
         let (gw, gh, gband) = read_band_u8(&gray_path, 1).unwrap();
         assert_eq!((gw, gh), (4, 3));
         assert_eq!(gband, (0u8..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sample_rgb_window_skips_black_and_border() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rgb_sample.tif");
+        let (w, h) = (10u32, 10u32);
+        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (2..8).contains(&x) && (2..8).contains(&y) {
+                    pixels.extend_from_slice(&[250, 240, 230]);
+                } else {
+                    pixels.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        let mut buf = Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut buf).unwrap();
+        enc.write_image::<tiff::encoder::colortype::RGB8>(w, h, &pixels).unwrap();
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        let px = sample_rgb_window_u8(&path, 0.7, 6).unwrap();
+        assert!(!px.is_empty());
+        assert!(px.iter().all(|&p| p == [250, 240, 230]));
+    }
+
+    #[test]
+    fn geotiff_bounds_matches_tags() {
+        use tiff::encoder::TiffEncoder;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("geo.tif");
+        let (w, h) = (8u32, 6u32);
+        let pixels = vec![200u8; (w * h * 4) as usize];
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut buf).unwrap();
+            let mut img = enc.new_image::<RGBA8>(w, h).unwrap();
+            img.encoder().write_tag(Tag::ModelPixelScaleTag, &[2.5_f64, 2.5_f64, 0.0][..]).unwrap();
+            img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0_f64, 0.0, 0.0, 100.0, 200.0, 0.0][..]).unwrap();
+            img.write_data(&pixels).unwrap();
+        }
+        std::fs::write(&path, buf.into_inner()).unwrap();
+        let (rw, rh, ext) = read_geotiff_bounds(&path).unwrap();
+        assert_eq!((rw, rh), (8, 6));
+        assert_eq!(ext, [100.0, 200.0 - 15.0, 100.0 + 20.0, 200.0]);
     }
 }

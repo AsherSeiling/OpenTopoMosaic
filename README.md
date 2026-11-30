@@ -647,9 +647,10 @@ Measured on an Apple Silicon laptop (Homebrew GDAL 3.12, `clip.jobs = 4`), downl
 Downloads come on top (about 13 MB per quad from USGS S3; fetch overlaps with clip).
 
 Speed comes from:
-- direct in-process GeoTIFF decoding (`tiff` crate with ZSTD + Predictor=2) for QA collar/offset/seam-alpha checks, distortion edge fitting, and UTM grid removal — eliminating thousands of `gdal_translate` ENVI temp-file subprocesses on external disks;
+- direct in-process GeoTIFF decoding & tag inspection (`tiff` crate with ZSTD + Predictor=2) for center-window colour sampling, clipped output geometry readback, QA collar/offset/seam-alpha checks, distortion edge fitting, and UTM grid removal — eliminating thousands of `gdal_translate` and `gdalinfo` subprocesses and external scratch writes;
 - colour applied as VRTs inside the single warp, with no extra raster pass, plus strided color refinement;
-- batched `gdaltransform` coordinate projection for seam matching and 128-px diagonal-slant strip blending (`MOSAIC_VERSION=9`);
+- batched `gdaltransform` coordinate projection across both QA and mosaic seam matching, plus 128-px diagonal-slant strip blending (`MOSAIC_VERSION=9`);
+- buffered off-thread debug file logging so `rayon`/`tokio` workers never stall on mutex-guarded disk writes;
 - a fixed-standard colour recipe, so no cross-sheet solve;
 - cached raw downloads in `<work>/cache/downloads/` with `.verified/` length markers (zero redundant HTTP `HEAD` requests on cache hits);
 - single-pass `combine` mask patching + native block-COG `<OverviewList>` delegation (avoiding 20+ GB `.vrt.ovr` pyramids);
