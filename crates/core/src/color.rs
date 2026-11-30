@@ -202,13 +202,14 @@ fn dist2(a: &Rgb, b: &Rgb) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
 
-/// Mean-shift refine of a colour towards the local density peak.
+/// Mean-shift refine of a colour towards the local density peak (uniformly strided above 100k px).
 fn refine(px: &[[u8; 3]], mut c: Rgb, radius: f64) -> (Rgb, usize) {
+    let step = (px.len() / 100_000).max(1);
     let mut n = 0;
     for _ in 0..4 {
         let mut sum = [0.0; 3];
         n = 0;
-        for p in px {
+        for p in px.iter().step_by(step) {
             let q = [p[0] as f64, p[1] as f64, p[2] as f64];
             if dist2(&q, &c) <= radius * radius {
                 for i in 0..3 {
@@ -222,7 +223,7 @@ fn refine(px: &[[u8; 3]], mut c: Rgb, radius: f64) -> (Rgb, usize) {
         }
         c = [sum[0] / n as f64, sum[1] / n as f64, sum[2] / n as f64];
     }
-    (c, n)
+    (c, n * step)
 }
 
 /// Measure the anchors of a set of opaque RGB pixels. None if there are too few pixels or no
@@ -492,6 +493,11 @@ pub fn apply(m: &Matrix, c: &Rgb) -> Rgb {
 /// sample resolution. The window keeps the map body and drops the collar and scanner border.
 pub fn sample_window(gdal: &Gdal, path: &Path, frac: f64, tmp_dir: &Path) -> Result<Vec<[u8; 3]>> {
     let info = gdal.info_json(path)?;
+    sample_window_with_info(gdal, path, &info, frac, tmp_dir)
+}
+
+/// Same as `sample_window`, reusing an already-fetched `gdalinfo` JSON to avoid a duplicate subprocess.
+pub fn sample_window_with_info(gdal: &Gdal, path: &Path, info: &serde_json::Value, frac: f64, tmp_dir: &Path) -> Result<Vec<[u8; 3]>> {
     let (w, h) = (info["size"][0].as_u64().unwrap_or(0) as f64, info["size"][1].as_u64().unwrap_or(0) as f64);
     let bands = info["bands"].as_array().map(|b| b.len()).unwrap_or(0);
     anyhow::ensure!(w > 0.0 && h > 0.0 && bands >= 3, "unexpected raster {}x{} with {bands} bands", w, h);

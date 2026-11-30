@@ -450,7 +450,16 @@ fn warp_sheet(
     if ctx.cfg.mosaic.color.enabled {
         let std = color::Standard::from_config(&ctx.cfg.mosaic.color);
         let mut px = Vec::new();
-        let (anchors, note) = match color::sample_window(ctx.gdal, src_rgb.as_path(), 0.7, &scratch.join(format!("{id}_sample"))) {
+        let src_rgb_info = if src_rgb.as_path() == src && info.is_object() {
+            Some(info.clone())
+        } else {
+            ctx.gdal.info_json(src_rgb.as_path()).ok()
+        };
+        let sampled = match &src_rgb_info {
+            Some(si) => color::sample_window_with_info(ctx.gdal, src_rgb.as_path(), si, 0.7, &scratch.join(format!("{id}_sample"))),
+            None => color::sample_window(ctx.gdal, src_rgb.as_path(), 0.7, &scratch.join(format!("{id}_sample"))),
+        };
+        let (anchors, note) = match sampled {
             Ok(p) => {
                 px = p;
                 match color::measure(&px) {

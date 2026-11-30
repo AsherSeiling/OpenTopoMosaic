@@ -20,9 +20,13 @@ const HALF: i64 = 24;
 /// Search the printed line within this many px of the computed edge.
 const SEARCH: i64 = 4;
 /// Segment length along the seam (px) for line detection and repair.
-const CHUNK: usize = 256;
+const CHUNK: usize = 128;
 /// Widest repaired core half-width (px).
 const MAX_CORE: usize = 4;
+/// Max pixels to search outward on each side for an opaque anchor (bridges collar gaps).
+const MAX_BRIDGE: usize = 8;
+/// Half-width (px) for local paper-step feathering when both sides are near-paper.
+const FEATHER_W: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Seam {
@@ -262,6 +266,22 @@ fn paper(s: &Strip, cols: std::ops::Range<usize>) -> Option<[f64; 3]> {
 /// Measure (and, with `fix_px > 0`, repair) one seam. `geo` = layer VRT geotransform.
 #[allow(clippy::too_many_arguments)]
 pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: SeamGeom, fix_px: i64, dir: &Path) -> Result<Seam> {
+    process_with(gdal, vrt, size, gt, seam, fix_px, dir, false)
+}
+
+/// Same as `process`, optionally writing a 3-band + internal-mask GeoTIFF (`-mask 4`) directly
+/// for `combine` so a second `gdal_translate` pass is unnecessary.
+#[allow(clippy::too_many_arguments)]
+pub fn process_with(
+    gdal: &Gdal,
+    vrt: &Path,
+    size: (i64, i64),
+    gt: [f64; 6],
+    seam: SeamGeom,
+    fix_px: i64,
+    dir: &Path,
+    internal_mask: bool,
+) -> Result<Seam> {
     let (a, b, orient, p0, p1) = seam;
     let to_px = |p: [f64; 2]| ((p[0] - gt[0]) / gt[1], (p[1] - gt[3]) / gt[5]);
     let (q0, q1) = (to_px(p0), to_px(p1));
@@ -301,11 +321,92 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
         }
     }
     let edge = (across - c0 as f64).clamp(0.0, (w - 1) as f64);
-    let lo = (edge.floor() as i64 - SEARCH).max(3) as usize;
-    let hi = ((edge.floor() as i64 + SEARCH) as usize).min(w - 4);
+    let length_m = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
+    let (mut out, patched_opt) = analyze_and_repair(&strip, a, b, orient, p0, p1, length_m, edge, fix_px);
+    let Some((patched, fixed_px)) = patched_opt else {
+        cleanup(&stem);
+        return Ok(out);
+    };
+    // write the patch back in raster orientation (ENVI header from gdal_translate keeps georef)
+    let mut bytes = vec![0u8; 4 * n];
+    for band in 0..4 {
+        for y in 0..rh {
+            for x in 0..rw {
+                let (r, c) = if vertical { (y, x) } else { (x, y) };
+                bytes[band * n + y * rw + x] = patched.get(band, r, c);
+            }
+        }
+    }
+    std::fs::write(&bin, bytes)?;
+    // GTiff with an alpha band or internal mask, so the VRT composites only touched pixels.
+    let tif = if internal_mask { stem.with_extension("m.tif") } else { stem.with_extension("tif") };
+    let base_args: Vec<&str> = if internal_mask {
+        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4"]
+    } else {
+        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-colorinterp", "red,green,blue,alpha"]
+    };
+    let args: Vec<std::ffi::OsString> = base_args
+        .into_iter()
+        .map(Into::into)
+        .chain([bin.as_os_str().to_owned(), tif.as_os_str().to_owned()])
+        .collect();
+    gdal.run("gdal_translate", &args).with_context(|| format!("writing seam patch {a}/{b}"))?;
+    cleanup(&stem);
+    out.fixed_px = fixed_px;
+    out.patch = Some(tif.display().to_string());
+    Ok(out)
+}
+
+fn near_paper(c: [f64; 3]) -> bool {
+    let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    let hi = c[0].max(c[1]).max(c[2]);
+    let lo = c[0].min(c[1]).min(c[2]);
+    lum > 175.0 && (hi - lo) < 55.0
+}
+
+fn opaque_anchors_left(s: &Strip, r: usize, cl: usize) -> Vec<usize> {
+    let mut cols = Vec::with_capacity(2);
+    let stop = cl.saturating_sub(MAX_BRIDGE);
+    let mut c = cl;
+    while c > stop && cols.len() < 2 {
+        c -= 1;
+        if s.get(3, r, c) == 255 {
+            cols.push(c);
+        }
+    }
+    cols
+}
+
+fn opaque_anchors_right(s: &Strip, r: usize, cr: usize) -> Vec<usize> {
+    let mut cols = Vec::with_capacity(2);
+    let stop = (cr + MAX_BRIDGE + 1).min(s.w);
+    let mut c = cr + 1;
+    while c < stop && cols.len() < 2 {
+        if s.get(3, r, c) == 255 {
+            cols.push(c);
+        }
+        c += 1;
+    }
+    cols
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_and_repair(
+    strip: &Strip,
+    a: u64,
+    b: u64,
+    orient: char,
+    p0: [f64; 2],
+    p1: [f64; 2],
+    length_m: f64,
+    edge: f64,
+    fix_px: i64,
+) -> (Seam, Option<(Strip, i64)>) {
+    let (w, h) = (strip.w, strip.h);
+    let n = w * h;
+    let lo = (edge.floor() as i64 - SEARCH).max(2) as usize;
+    let hi = ((edge.floor() as i64 + SEARCH) as usize).min(w.saturating_sub(3));
     let r_meas = fix_px.max(2) as usize;
-    // Per segment along the seam (scans can be slightly warped, so the printed line wanders):
-    // line centre, residue, and the core to repair (every dark column in the search window).
     let chunks: Vec<std::ops::Range<usize>> = (0..h).step_by(CHUNK).map(|s| s..(s + CHUNK).min(h)).collect();
     struct Seg {
         rows: std::ops::Range<usize>,
@@ -319,12 +420,12 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
         .into_iter()
         .map(|rows| {
             let col = strip.col_lum_rows(rows.clone());
-            let centre = (lo..=hi).filter(|&c| col[c].is_finite()).min_by(|&x, &y| col[x].total_cmp(&col[y])).unwrap_or(edge.round() as usize);
+            let centre = (lo..=hi).filter(|&c| col[c].is_finite()).min_by(|&x, &y| col[x].total_cmp(&col[y])).unwrap_or((edge.round() as usize).clamp(lo, hi));
             let res = residue(&col, centre, r_meas);
             let side = col[centre] + res;
             let dark: Vec<usize> = (lo..=hi).filter(|&c| res > 8.0 && col[c].is_finite() && col[c] < side - 0.35 * res).collect();
-            let mut cl = dark.iter().copied().min().unwrap_or(centre).min(centre.saturating_sub(fix)).saturating_sub(1).max(3);
-            let mut cr = (dark.iter().copied().max().unwrap_or(centre).max(centre + fix) + 1).min(w - 4);
+            let mut cl = dark.iter().copied().min().unwrap_or(centre).min(centre.saturating_sub(fix)).saturating_sub(1).max(2);
+            let mut cr = (dark.iter().copied().max().unwrap_or(centre).max(centre + fix) + 1).min(w - 3);
             if cr - cl > 2 * MAX_CORE + 2 {
                 cl = cl.max(centre.saturating_sub(MAX_CORE + 1));
                 cr = cr.min(centre + MAX_CORE + 1);
@@ -346,13 +447,12 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
                 .count()
         })
         .sum();
-    let left = paper(&strip, centre.saturating_sub(HALF as usize - 2)..centre.saturating_sub(6));
-    let right = paper(&strip, (centre + 7).min(w)..(centre + HALF as usize - 1).min(w));
+    let left = paper(strip, centre.saturating_sub(HALF as usize - 2)..centre.saturating_sub(6));
+    let right = paper(strip, (centre + 7).min(w)..(centre + HALF as usize - 1).min(w));
     let color_step = match (left, right) {
         (Some(l), Some(r)) => (0..3).map(|k| (l[k] - r[k]).powi(2)).sum::<f64>().sqrt(),
         _ => f64::NAN,
     };
-    let length_m = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
     let mut out = Seam {
         a,
         b,
@@ -372,35 +472,94 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
         jog_segments: 0,
         jog_corr: 0.0,
     };
-    (out.jog_px, out.jog_segments, out.jog_corr) = jog(&strip, centre);
+    (out.jog_px, out.jog_segments, out.jog_corr) = jog(strip, centre);
     if fix == 0 {
-        cleanup(&stem);
-        return Ok(out);
+        return (out, None);
     }
-    // repair: per row, blend the segment's core between the mean of 2 px beyond each side
+
     let mut patched = Strip { w, h, px: vec![vec![0u8; n]; 4] };
+    // Smooth local paper-step feather when both sides are near-paper and have a visible tone step.
+    let feather_half = match (left, right) {
+        (Some(l), Some(r)) if color_step.is_finite() && (3.0..=45.0).contains(&color_step) && near_paper(l) && near_paper(r) => {
+            Some([0, 1, 2].map(|k| ((r[k] - l[k]) * 0.5).clamp(-14.0, 14.0)))
+        }
+        _ => None,
+    };
+
     for s in &segs {
-        let (cl, cr) = (s.cl, s.cr);
         for r in s.rows.clone() {
-            let ok = |c: usize| strip.get(3, r, c) == 255;
-            let (l1, l2, r1, r2) = (cl - 1, cl - 2, cr + 1, cr + 2);
-            if !(ok(l1) && ok(l2) && ok(r1) && ok(r2)) {
+            // Expand per-row over transparent gap pixels near the seam, and tighten around row dark line.
+            let mut rcl = s.cl;
+            let mut rcr = s.cr;
+            while rcl > lo && strip.get(3, r, rcl - 1) == 0 {
+                rcl -= 1;
+            }
+            while rcr < hi && strip.get(3, r, rcr + 1) == 0 {
+                rcr += 1;
+            }
+            let l_anc = opaque_anchors_left(strip, r, rcl);
+            let r_anc = opaque_anchors_right(strip, r, rcr);
+            if l_anc.is_empty() || r_anc.is_empty() {
                 continue;
             }
+            let l1 = l_anc[0];
+            let r1 = r_anc[0];
+            // Slanted feature check (contour/road crossing at an angle): find best row shift k in -2..=2.
+            let best_k = {
+                let l_rgb0 = [0, 1, 2].map(|b| strip.get(b, r, l1) as i32);
+                let r_rgb0 = [0, 1, 2].map(|b| strip.get(b, r, r1) as i32);
+                let d0: i32 = (0..3).map(|b| (l_rgb0[b] - r_rgb0[b]).abs()).sum();
+                let mut best = (0, d0);
+                for k in [-2i64, -1, 1, 2] {
+                    let rl = (r as i64 - k).clamp(0, h as i64 - 1) as usize;
+                    let rr = (r as i64 + k).clamp(0, h as i64 - 1) as usize;
+                    if strip.get(3, rl, l1) == 255 && strip.get(3, rr, r1) == 255 {
+                        let dk: i32 = (0..3).map(|b| (strip.get(b, rl, l1) as i32 - strip.get(b, rr, r1) as i32).abs()).sum();
+                        if dk + 30 < best.1 && dk < 60 {
+                            best = (k, dk);
+                        }
+                    }
+                }
+                if best.1 + 30 < d0 { best.0 } else { 0 }
+            };
+            let rl = (r as i64 - best_k).clamp(0, h as i64 - 1) as usize;
+            let rr = (r as i64 + best_k).clamp(0, h as i64 - 1) as usize;
             for band in 0..3 {
-                let lv = (strip.get(band, r, l1) as f64 + strip.get(band, r, l2) as f64) / 2.0;
-                let rv = (strip.get(band, r, r1) as f64 + strip.get(band, r, r2) as f64) / 2.0;
-                for c in cl..=cr {
+                let lv = l_anc.iter().map(|&c| strip.get(band, rl, c) as f64).sum::<f64>() / l_anc.len() as f64;
+                let rv = r_anc.iter().map(|&c| strip.get(band, rr, c) as f64).sum::<f64>() / r_anc.len() as f64;
+                for c in (l1 + 1)..r1 {
                     let t = (c - l1) as f64 / (r1 - l1) as f64;
-                    patched.set(band, r, c, (lv + (rv - lv) * t).round() as u8);
+                    patched.set(band, r, c, (lv + (rv - lv) * t).round().clamp(0.0, 255.0) as u8);
                 }
             }
-            for c in cl..=cr {
+            for c in (l1 + 1)..r1 {
                 patched.set(3, r, c, 255);
+            }
+            if let Some(df) = feather_half {
+                let mut feather_col = |col: usize, sign: f64, fw: f64| {
+                    if strip.get(3, r, col) == 255 && patched.get(3, r, col) == 0 {
+                        let lum_w = (strip.lum(r, col) / 255.0).powi(2);
+                        for (band, &dval) in df.iter().enumerate() {
+                            let v = (strip.get(band, r, col) as f64 + sign * dval * fw * lum_w).round().clamp(0.0, 255.0) as u8;
+                            patched.set(band, r, col, v);
+                        }
+                        patched.set(3, r, col, 255);
+                    }
+                };
+                for dist in 1..=FEATHER_W {
+                    let fw = 1.0 - dist as f64 / FEATHER_W as f64;
+                    if let Some(lc) = l1.checked_sub(dist - 1) {
+                        feather_col(lc, 1.0, fw);
+                    }
+                    let rc = r1 + dist - 1;
+                    if rc < w {
+                        feather_col(rc, -1.0, fw);
+                    }
+                }
             }
         }
     }
-    // after: measure each segment on the composite (patch over strip)
+
     let mut composite = Strip { w, h, px: strip.px.clone() };
     for r in 0..h {
         for c in 0..w {
@@ -415,29 +574,7 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
     out.residue_after = mean(&after);
     out.residue_after_max = after.iter().copied().fold(0.0, f64::max);
     let (cl, cr) = (segs.iter().map(|s| s.cl).min().unwrap_or(0), segs.iter().map(|s| s.cr).max().unwrap_or(0));
-    // write the patch back in raster orientation (ENVI header from gdal_translate keeps georef)
-    let mut bytes = vec![0u8; 4 * n];
-    for band in 0..4 {
-        for y in 0..rh {
-            for x in 0..rw {
-                let (r, c) = if vertical { (y, x) } else { (x, y) };
-                bytes[band * n + y * rw + x] = patched.get(band, r, c);
-            }
-        }
-    }
-    std::fs::write(&bin, bytes)?;
-    // GTiff with an explicit alpha band, so the VRT composites it via its mask.
-    let tif = stem.with_extension("tif");
-    let args: Vec<std::ffi::OsString> = ["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-colorinterp", "red,green,blue,alpha"]
-        .iter()
-        .map(Into::into)
-        .chain([bin.as_os_str().to_owned(), tif.as_os_str().to_owned()])
-        .collect();
-    gdal.run("gdal_translate", &args).with_context(|| format!("writing seam patch {a}/{b}"))?;
-    cleanup(&stem);
-    out.fixed_px = (cr - cl + 1) as i64;
-    out.patch = Some(tif.display().to_string());
-    Ok(out)
+    (out, Some((patched, (cr - cl + 1) as i64)))
 }
 
 fn cleanup(stem: &Path) {
@@ -447,24 +584,44 @@ fn cleanup(stem: &Path) {
     let _ = std::fs::remove_file(PathBuf::from(format!("{}.bin.aux.xml", stem.display())));
 }
 
-/// Seams of one layer in EPSG:3857 (pairs with matching datum transforms averaged).
+/// Seams of one layer in EPSG:3857, batching `gdaltransform` once per geographic EPSG
+/// (so 1,400+ seam endpoints resolve in 1-2 subprocesses instead of ~1,400).
 pub fn locate(gdal: &Gdal, sheets: &BTreeMap<u64, Sheet>, ids: &[u64]) -> Result<Vec<SeamGeom>> {
     let list: Vec<&Sheet> = ids.iter().filter_map(|id| sheets.get(id)).collect();
     let found = find(&list);
+    if found.is_empty() {
+        return Ok(vec![]);
+    }
+    type EpsgSlot = Option<(u32, usize)>;
+    let mut per_epsg: BTreeMap<u32, Vec<[f64; 2]>> = BTreeMap::new();
+    let mut lookup: Vec<(usize, EpsgSlot, EpsgSlot)> = Vec::with_capacity(found.len());
+    for (idx, &(a, b, _, g0, g1)) in found.iter().enumerate() {
+        let mut push_epsg = |id: u64| -> Option<(u32, usize)> {
+            let epsg = sheets.get(&id).and_then(|s| s.catalog_datum().geographic_epsg())?;
+            let pts = per_epsg.entry(epsg).or_default();
+            let pos = pts.len();
+            pts.push(g0);
+            pts.push(g1);
+            Some((epsg, pos))
+        };
+        lookup.push((idx, push_epsg(a), push_epsg(b)));
+    }
+    let mut transformed: BTreeMap<u32, Vec<[f64; 2]>> = BTreeMap::new();
+    for (epsg, pts) in per_epsg {
+        transformed.insert(epsg, to_3857(gdal, epsg, &pts)?);
+    }
     let mut out = Vec::with_capacity(found.len());
-    for (a, b, o, g0, g1) in found {
-        // transform with each side's datum and average (equal for same-datum neighbours)
+    for (idx, ka, kb) in lookup {
+        let (a, b, o, _, _) = found[idx];
         let mut acc = [[0.0; 2]; 2];
         let mut k = 0.0;
-        for id in [a, b] {
-            if let Some(epsg) = sheets.get(&id).and_then(|s| s.catalog_datum().geographic_epsg()) {
-                let v = to_3857(gdal, epsg, &[g0, g1])?;
-                for i in 0..2 {
-                    acc[i][0] += v[i][0];
-                    acc[i][1] += v[i][1];
-                }
-                k += 1.0;
+        for (epsg, pos) in [ka, kb].into_iter().flatten() {
+            let v = &transformed[&epsg];
+            for i in 0..2 {
+                acc[i][0] += v[pos + i][0];
+                acc[i][1] += v[pos + i][1];
             }
+            k += 1.0;
         }
         if k > 0.0 {
             out.push((a, b, o, [acc[0][0] / k, acc[0][1] / k], [acc[1][0] / k, acc[1][1] / k]));
@@ -538,5 +695,42 @@ mod tests {
         col[25] = 140.0;
         assert!(residue(&col, 24, 2) > 80.0);
         assert!(residue(&vec![230.0; 49], 24, 2) < 1.0);
+    }
+
+    #[test]
+    fn repairs_transparent_gaps_and_feathers_paper_step() {
+        let (w, h) = (49usize, 256usize);
+        let mut s = Strip { w, h, px: vec![vec![255u8; w * h]; 4] };
+        for r in 0..h {
+            for c in 0..w {
+                let left = c < 24;
+                let gap = c == 24 || (r % 20 < 4 && (23..=25).contains(&c));
+                let neat = !gap && (c == 23 || c == 25);
+                if gap {
+                    s.set(3, r, c, 0);
+                } else if neat {
+                    for b in 0..3 {
+                        s.set(b, r, c, 40);
+                    }
+                } else if left {
+                    s.set(0, r, c, 248);
+                    s.set(1, r, c, 248);
+                    s.set(2, r, c, 232);
+                } else {
+                    s.set(0, r, c, 238);
+                    s.set(1, r, c, 240);
+                    s.set(2, r, c, 242);
+                }
+            }
+        }
+        let (seam, patched) = analyze_and_repair(&s, 1, 2, 'V', [0.0, 0.0], [0.0, 100.0], 100.0, 24.0, 2);
+        let (patched, fixed_px) = patched.expect("patch generated");
+        assert!(fixed_px > 0);
+        assert!(seam.residue_after < 10.0, "residue_after {}", seam.residue_after);
+        assert!(seam.residue_after_max < 15.0, "residue_after_max {}", seam.residue_after_max);
+        // Every transparent gap pixel across the seam core is bridged cleanly.
+        assert!((0..h).all(|r| patched.get(3, r, 24) == 255));
+        // Local paper-step feather pulls adjacent blue channel toward the midpoint without clipping black ink.
+        assert!(patched.get(2, 100, 20) > 232);
     }
 }

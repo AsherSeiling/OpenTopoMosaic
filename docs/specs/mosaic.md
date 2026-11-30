@@ -140,3 +140,7 @@ cross-block seam patch, removes any stale `<vrt>.ovr`, and writes `<OverviewList
 into the combined VRT so GDAL/MapServer read each block COG's and patch's internal overviews directly
 (avoiding multi-GB `<vrt>.ovr` pyramids). When `mosaic.combine_external_overviews = true`, `combine`
 runs `gdaladdo -ro -r average` with JPEG (`mosaic.jpeg_quality`) for factors `2..N` into `<vrt>.ovr`.
+
+## Added: seam bridging, slant-aware blend, paper feathering & batched transforms (`MOSAIC_VERSION` 9)
+- `seams.rs`: uses `CHUNK = 128` for curved/slanted neatlines, bridges transparent collar gaps up to `MAX_BRIDGE = 8 px` outward to the nearest opaque anchors instead of skipping gap rows, uses slant-aware linear blending (`k in -2..=2`) to keep diagonal crossing contours/roads sharp, and applies a luminance-weighted local paper-step feather (`FEATHER_W = 16 px`, delta clamped `±14` RGB) only when both sides are near-paper (`lum > 175`, chroma `< 55`, step `3..=45`) so black ink and woodland edges remain untouched.
+- `seams::locate` batches all seam endpoints per unique geographic EPSG (1–2 `gdaltransform` calls instead of 2 per seam); `process_with(..., internal_mask=true)` writes masked seam patches directly in one `gdal_translate` pass for `combine`.

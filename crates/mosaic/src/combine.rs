@@ -89,7 +89,7 @@ pub fn combine_layer_with(
     std::fs::create_dir_all(&dir)?;
     let results: Vec<seams::Seam> = cross
         .par_iter()
-        .filter_map(|s| match seams::process(gdal, &vrt, size, gt, *s, fix_px, &dir) {
+        .filter_map(|s| match seams::process_with(gdal, &vrt, size, gt, *s, fix_px, &dir, true) {
             Ok(r) => Some(r),
             Err(e) => {
                 tracing::warn!(a = s.0, b = s.1, "cross-block seam not processed: {e:#}");
@@ -97,17 +97,13 @@ pub fn combine_layer_with(
             }
         })
         .collect();
-    // patches as 3 bands + internal mask, like the COGs, so one VRT takes both
+    // Patches are written directly as 3-band + internal mask by process_with(..., true);
+    // add internal overviews when building a virtual-overview VRT.
     let patches: Vec<PathBuf> = results
         .par_iter()
         .filter_map(|r| r.patch.as_ref())
         .map(|p| -> Result<PathBuf> {
-            let src = PathBuf::from(p);
-            let dst = src.with_extension("m.tif");
-            let args: Vec<std::ffi::OsString> =
-                ["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4"].iter().map(Into::into).chain([src.clone().into_os_string(), dst.clone().into_os_string()]).collect();
-            gdal.run("gdal_translate", &args)?;
-            let _ = std::fs::remove_file(&src);
+            let dst = PathBuf::from(p);
             if !external_overviews {
                 let ovr_args: Vec<std::ffi::OsString> = ["-q", "-r", "average"].iter().map(Into::into).chain([dst.as_os_str().to_owned()]).chain(["2", "4", "8", "16", "32"].iter().map(Into::into)).collect();
                 let _ = gdal.run("gdaladdo", &ovr_args);
