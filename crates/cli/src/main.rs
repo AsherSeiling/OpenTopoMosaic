@@ -603,7 +603,8 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
 }
 
 fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
-    let (cfg, layout) = (&ctx.cfg, &ctx.layout);
+    let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
+    let (cfg, layout) = (&cfg, &layout);
     let aoi = histopo_select::aoi::load_or_fetch(cfg, layout).context("loading AOI")?;
     if let Some(r) = histopo_catalog::ensure_fresh(cfg, layout, Some(aoi.bbox))? {
         write_report(layout, "catalog", &r)?;
@@ -635,7 +636,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     };
     if !todo.is_empty() {
         use rayon::prelude::*;
-        let gdal = Gdal::detect()?;
+        let gdal = ctx.gdal()?.clone();
         let tmp = layout.reports_dir().join("tmp");
         let measured: Vec<(u64, Result<f64>)> = todo
             .par_iter()
@@ -668,7 +669,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
         match histopo_core::content::ocr_backend(layout) {
             Some(ocr) => {
                 use rayon::prelude::*;
-                let gdal = Gdal::detect()?;
+                let gdal = ctx.gdal()?.clone();
                 let tmp = layout.reports_dir().join("tmp_title");
                 let mut tried = std::collections::HashSet::new();
                 let (mut read, mut mismatched) = (0usize, 0usize);

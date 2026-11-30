@@ -152,7 +152,16 @@ def _edition_layer_meta(item: dict, layer_by: str) -> tuple[str, int | None, int
     return (name, y, imp)
 
 
-def select_editions(db_path: pathlib.Path, params: dict) -> dict:
+def _format_duration(seconds: float) -> str:
+    s = max(1, int(round(seconds)))
+    if s < 60:
+        return f"~{s} sec"
+    if s < 3600:
+        return f"~{s / 60:.0f} min" if s >= 600 else f"~{s / 60:.1f} min"
+    return f"~{s / 3600:.1f} hrs"
+
+
+def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path | None = None) -> dict:
     """Query htmc.sqlite and apply edition filtering + per-cell winner ranking."""
     if not db_path.is_file():
         return {"error": f"Catalog database not found: {db_path}", "cells": [], "stats": {}}
@@ -305,6 +314,7 @@ def select_editions(db_path: pathlib.Path, params: dict) -> dict:
     blocks_agg: dict[tuple[float, float], dict] = {}
     year_hist: collections.Counter[int] = collections.Counter()
     avail_year_hist: collections.Counter[int] = collections.Counter()
+    winner_ids: set[int] = set()
     covered = 0
     total_cells = len(all_cells_bounds)
     render_limit = int(params.get("render_limit") or 2000)
@@ -327,6 +337,7 @@ def select_editions(db_path: pathlib.Path, params: dict) -> dict:
 
         if winner is not None:
             covered += 1
+            winner_ids.add(int(winner["scan_id"]))
             if winner["date_on_map"] is not None:
                 year_hist[int(winner["date_on_map"])] += 1
 
@@ -394,6 +405,27 @@ def select_editions(db_path: pathlib.Path, params: dict) -> dict:
         for g in sorted(ed_groups.values(), key=lambda g: (g["year"] or 0, g["imprint"] or 0, g["epoch"]))
     ]
 
+    # Estimate build duration (accounting for shared download cache, tiff-backed QA/grid,
+    # batched seam transforms, multi-layer all_editions factor, and virtual combine VRT).
+    cached_scans = 0
+    if work_dir is not None and winner_ids:
+        dl_cache = work_dir / "cache" / "downloads"
+        if dl_cache.is_dir():
+            sample_ids = list(winner_ids)[:500]
+            hits = sum(1 for sid in sample_ids if (dl_cache / f"{sid}.tif").is_file())
+            cached_scans = round(hits * len(winner_ids) / len(sample_ids))
+    missing_dl = max(0, covered - cached_scans)
+    selected_epochs = params.get("selected_epochs") or []
+    n_layers = (len(selected_epochs) if selected_epochs else len(edition_layers)) if rule == "all_editions" else 1
+    n_layers = max(1, n_layers)
+    # Multi-layer builds clip each unique scan once when same scan appears, else scale sublinearly.
+    layer_factor = 1.0 + 0.35 * min(n_layers - 1, 20)
+    dl_secs = missing_dl * 0.9 if covered else 0.0
+    # Post-optimization throughput: ~2.6s/quad effective wall (clip+QA+mosaic+publish at 4 jobs)
+    proc_secs = covered * 2.6 * layer_factor if covered else 0.0
+    comb_secs = (covered * 0.12 + 30.0) if (is_country or state_name or use_blocks) and covered else 0.0
+    total_secs = max(dl_secs, proc_secs * 0.35) + proc_secs * 0.65 + comb_secs if covered else 0.0
+
     return {
         "bbox": [w, s, e, n],
         "render_mode": "blocks" if use_blocks else "cells",
@@ -411,6 +443,15 @@ def select_editions(db_path: pathlib.Path, params: dict) -> dict:
             "year_max": years_used[-1] if years_used else None,
             "est_download_mb": round(covered * 8.0, 1),
             "est_cog_mb": round(covered * 13.6, 1),
+            "est_time": {
+                "total_seconds": round(total_secs),
+                "label": _format_duration(total_secs) if covered else "0 sec",
+                "download_seconds": round(dl_secs),
+                "process_seconds": round(proc_secs + comb_secs),
+                "cached_scans": cached_scans,
+                "missing_downloads": missing_dl,
+                "layers_count": n_layers,
+            },
             "year_hist": dict(sorted(year_hist.items())),
             "available_year_hist": dict(sorted(avail_year_hist.items())),
         },
@@ -782,7 +823,10 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/info":
-            db_path = ctx["work"] / "catalog" / "htmc.sqlite"
+            cat_root = ctx["catalog_work"]
+            db_path = cat_root / "catalog" / "htmc.sqlite"
+            if not db_path.is_file():
+                db_path = ctx["work"] / "catalog" / "htmc.sqlite"
             states = []
             catalog_summary = {"exists": db_path.is_file(), "rows": 0, "year_min": None, "year_max": None}
             if db_path.is_file():
@@ -794,13 +838,14 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 finally:
                     conn.close()
             regions_set = set()
-            for rd in (ctx["work"] / "cache" / "regions", ctx["work"] / "regions"):
+            for rd in (ctx["work"] / "cache" / "regions", ctx["work"] / "regions", cat_root / "cache" / "regions", cat_root / "regions"):
                 if rd.is_dir():
                     regions_set.update(p.stem for p in rd.glob("*.geojson"))
             regions = sorted(regions_set)
             configs = sorted(p.name for p in (ctx["repo"] / "configs").glob("*.toml")) if (ctx["repo"] / "configs").is_dir() else []
             self._send_json({
                 "work_dir": str(ctx["work"]),
+                "catalog_work": str(cat_root),
                 "repo_dir": str(ctx["repo"]),
                 "has_binary": (ctx["repo"] / "target" / "release" / "histopo").is_file(),
                 "catalog": catalog_summary,
@@ -953,8 +998,44 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
         body = self._read_json()
 
         if parsed.path == "/api/query":
-            res = select_editions(ctx["work"] / "catalog" / "htmc.sqlite", body)
+            db_path = ctx["catalog_work"] / "catalog" / "htmc.sqlite"
+            if not db_path.is_file():
+                db_path = ctx["work"] / "catalog" / "htmc.sqlite"
+            res = select_editions(db_path, body, work_dir=ctx["work"])
             self._send_json(res, 400 if "error" in res and not res.get("cells") else 200)
+            return
+
+        if parsed.path == "/api/set_work":
+            raw_dir = (body.get("work_dir") or "").strip()
+            if not raw_dir:
+                self._send_json({"error": "Output directory cannot be empty"}, 400)
+                return
+            try:
+                new_work = pathlib.Path(raw_dir).expanduser().resolve()
+                new_work.mkdir(parents=True, exist_ok=True)
+                src_cat = ctx["catalog_work"] / "catalog"
+                dst_cat = new_work / "catalog"
+                if src_cat.is_dir() and not dst_cat.exists():
+                    dst_cat.symlink_to(src_cat)
+                ctx["work"] = new_work
+                self._send_json({"ok": True, "work_dir": str(new_work)})
+            except Exception as exc:
+                self._send_json({"error": f"Failed to set output directory: {exc}"}, 400)
+            return
+
+        if parsed.path == "/api/choose_dir":
+            if sys.platform != "darwin":
+                self._send_json({"error": "Native folder picker is macOS-only; enter path directly."}, 400)
+                return
+            try:
+                out = subprocess.check_output(
+                    ["osascript", "-e", 'POSIX path of (choose folder with prompt "Select OpenTopoMosaic Output Directory")'],
+                    text=True,
+                    timeout=60,
+                ).strip()
+                self._send_json({"ok": True, "path": out.rstrip("/") or "/"})
+            except Exception:
+                self._send_json({"error": "Folder selection cancelled."}, 400)
             return
 
         if parsed.path == "/api/preview_config":
@@ -973,15 +1054,23 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path == "/api/save":
             aoi_name = sanitize_name(body.get("aoi_name") or "custom_aoi")
+            target_work = pathlib.Path(body["work_dir"]).expanduser().resolve() if body.get("work_dir") else ctx["work"]
+            target_work.mkdir(parents=True, exist_ok=True)
+            src_cat = ctx["catalog_work"] / "catalog"
+            if src_cat.is_dir() and not (target_work / "catalog").exists():
+                (target_work / "catalog").symlink_to(src_cat)
+            ctx["work"] = target_work
             cfg_path = ctx["repo"] / "configs" / f"{aoi_name}.toml"
-            aoi_dir = ctx["work"] / aoi_name
+            aoi_dir = target_work / aoi_name
             aoi_dir.mkdir(parents=True, exist_ok=True)
             cfg_path.parent.mkdir(parents=True, exist_ok=True)
 
-            cfg_path.write_text(build_toml(body, str(ctx["work"])))
+            cfg_path.write_text(build_toml(body, str(target_work)))
             (aoi_dir / "aoi.geojson").write_text(json.dumps(build_aoi_geojson(body), indent=2))
             (aoi_dir / "overrides.toml").write_text(build_overrides_toml(body))
-            db_path = ctx["work"] / "catalog" / "htmc.sqlite"
+            db_path = target_work / "catalog" / "htmc.sqlite"
+            if not db_path.is_file():
+                db_path = ctx["catalog_work"] / "catalog" / "htmc.sqlite"
             ds_json, ds_csv, ds_count = (None, None, 0)
             if db_path.is_file():
                 j_p, c_p, ds_count = write_editions_dataset(db_path, body, aoi_dir)
@@ -989,13 +1078,14 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             state_arg = "CONUS" if body.get("is_country") else (body.get("state_name") or "")
             prune_flag = " --prune" if body.get("prune_clipped", True) else ""
             blocks_cmd = (
-                f"python3 scripts/blocks.py --state {json.dumps(state_arg)} --name {aoi_name} --template {cfg_path}{prune_flag}"
+                f"python3 scripts/blocks.py --state {json.dumps(state_arg)} --name {aoi_name} --template {cfg_path} --work {json.dumps(str(target_work))}{prune_flag}"
                 if state_arg
                 else None
             )
             self._send_json({
                 "ok": True,
                 "aoi_name": aoi_name,
+                "work_dir": str(target_work),
                 "config_path": str(cfg_path),
                 "aoi_geojson": str(aoi_dir / "aoi.geojson"),
                 "overrides_path": str(aoi_dir / "overrides.toml"),
@@ -1009,7 +1099,9 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/dataset":
-            db_path = ctx["work"] / "catalog" / "htmc.sqlite"
+            db_path = ctx["catalog_work"] / "catalog" / "htmc.sqlite"
+            if not db_path.is_file():
+                db_path = ctx["work"] / "catalog" / "htmc.sqlite"
             fmt = (body.get("format") or "json").lower()
             ds = build_editions_dataset(db_path, body)
             if "error" in ds and not ds.get("editions"):
@@ -1045,8 +1137,8 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path == "/api/run":
             mode = body.get("mode") or "plan"
-            if mode not in ("plan", "run", "blocks_plan", "blocks_run"):
-                self._send_json({"error": "mode must be 'plan', 'run', 'blocks_plan', or 'blocks_run'"}, 400)
+            if mode not in ("plan", "run", "blocks_plan", "blocks_run", "clean"):
+                self._send_json({"error": "mode must be 'plan', 'run', 'blocks_plan', 'blocks_run', or 'clean'"}, 400)
                 return
             binary = ctx["repo"] / "target" / "release" / "histopo"
             if not binary.is_file():
@@ -1057,7 +1149,11 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             if not cfg_path.is_file():
                 self._send_json({"error": f"Save config first ({cfg_path} missing)."}, 400)
                 return
-            if mode in ("blocks_plan", "blocks_run"):
+            if mode == "clean":
+                cmd = [str(binary), "clean", "--config", str(cfg_path), "--all-aois"]
+                if body.get("prune_clipped", True):
+                    cmd.append("--prune-clipped")
+            elif mode in ("blocks_plan", "blocks_run"):
                 state_arg = "CONUS" if body.get("is_country") else (body.get("state_name") or "").strip()
                 if not state_arg:
                     self._send_json({"error": "Load a State or Entire Country (CONUS) before running blocks.py."}, 400)
@@ -1099,6 +1195,7 @@ def create_server(port: int, work_dir: pathlib.Path, repo_dir: pathlib.Path) -> 
     srv = ReusableThreadingServer(("127.0.0.1", port), GuiHandler)
     srv.ctx = {  # type: ignore[attr-defined]
         "work": work_dir,
+        "catalog_work": work_dir,
         "repo": repo_dir,
         "runner": RunnerState(),
     }

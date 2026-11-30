@@ -216,8 +216,16 @@ fn expected(gdal: &Gdal, info: &serde_json::Value, b: &Bounds, datum: &Datum) ->
     Ok(edges)
 }
 
-/// Read band `band` of `src` at full resolution into memory (via a temporary ENVI file).
+/// Read band `band` of `src` at full resolution into memory (direct `tiff` decode first,
+/// falling back to GDAL ENVI for VRTs or paletted/non-u8 sources).
 fn read_gray(gdal: &Gdal, src: &Path, band: usize, w: usize, h: usize, tmp: &Path) -> Result<Gray> {
+    if src.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+        if let Ok((tw, th, px)) = crate::raster::read_band_u8(src, band) {
+            if tw == w && th == h && px.len() >= w * h {
+                return Ok(Gray { w, h, px });
+            }
+        }
+    }
     gdal.run("gdal_translate", &[std::ffi::OsStr::new("-q"), "-of".as_ref(), "ENVI".as_ref(), "-ot".as_ref(), "Byte".as_ref(), "-b".as_ref(), band.to_string().as_ref(), src.as_os_str(), tmp.as_os_str()])?;
     let px = std::fs::read(tmp);
     for ext in ["", ".hdr", ".aux.xml"] {

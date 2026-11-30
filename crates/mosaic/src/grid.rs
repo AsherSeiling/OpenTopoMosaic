@@ -207,6 +207,12 @@ struct FullRgba {
 
 impl FullRgba {
     fn read(gdal: &Gdal, src: &Path, size: (i64, i64), stem: &Path) -> Result<Self> {
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        if let Ok((tw, th, raw)) = histopo_core::raster::read_rgba_bsq(src) {
+            if tw == w && th == h && raw.len() >= 4 * w * h {
+                return Ok(Self { w, h, raw });
+            }
+        }
         let bin = stem.with_extension("full.bin");
         let args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-ot", "Byte", "-b", "1", "-b", "2", "-b", "3", "-b", "4"]
             .iter()
@@ -221,7 +227,6 @@ impl FullRgba {
         let _ = std::fs::remove_file(PathBuf::from(format!("{}.full.bin.aux.xml", stem.display())));
         res?;
         let raw = raw?;
-        let (w, h) = (size.0 as usize, size.1 as usize);
         anyhow::ensure!(raw.len() >= 4 * w * h, "short full raster read");
         Ok(Self { w, h, raw })
     }
@@ -252,16 +257,26 @@ impl FullRgba {
 /// Read a raster window as RGBA (ENVI BSQ); returns the strip (transposed when `!vertical`)
 /// and the ENVI stem, whose header keeps the georeference for the patch.
 fn read_window(gdal: &Gdal, src: &Path, win: (i64, i64, i64, i64), vertical: bool, stem: &Path) -> Result<Strip> {
-    let bin = stem.with_extension("bin");
     let (x, y, w, h) = win;
-    let args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-ot", "Byte", "-b", "1", "-b", "2", "-b", "3", "-b", "4", "-srcwin"]
-        .iter()
-        .map(Into::into)
-        .chain([x, y, w, h].iter().map(|v| v.to_string().into()))
-        .chain([src.as_os_str().to_owned(), bin.as_os_str().to_owned()])
-        .collect();
-    gdal.run("gdal_translate", &args).with_context(|| format!("reading grid strip of {}", src.display()))?;
-    let raw = std::fs::read(&bin)?;
+    let raw = if x >= 0 && y >= 0 && w > 0 && h > 0 {
+        histopo_core::raster::read_rgba_window_bsq(src, x as usize, y as usize, w as usize, h as usize).ok()
+    } else {
+        None
+    };
+    let raw = match raw {
+        Some(r) => r,
+        None => {
+            let bin = stem.with_extension("bin");
+            let args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-ot", "Byte", "-b", "1", "-b", "2", "-b", "3", "-b", "4", "-srcwin"]
+                .iter()
+                .map(Into::into)
+                .chain([x, y, w, h].iter().map(|v| v.to_string().into()))
+                .chain([src.as_os_str().to_owned(), bin.as_os_str().to_owned()])
+                .collect();
+            gdal.run("gdal_translate", &args).with_context(|| format!("reading grid strip of {}", src.display()))?;
+            std::fs::read(&bin)?
+        }
+    };
     let (w, h) = (w as usize, h as usize);
     let n = w * h;
     anyhow::ensure!(raw.len() >= 4 * n, "short strip read");

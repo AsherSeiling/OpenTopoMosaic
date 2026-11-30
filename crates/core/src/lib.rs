@@ -11,6 +11,7 @@ pub mod hash;
 pub mod model;
 pub mod overrides;
 pub mod paths;
+pub mod raster;
 pub mod report;
 
 pub use config::{BandConfig, Config, DecadePolicy, EpochConfig, EpochRule};

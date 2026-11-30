@@ -32,7 +32,7 @@
     .tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
     .tabs button { padding: 4px 8px; font-size: 11.5px; }
     .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; text-align: center; }
+    .stat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; text-align: center; }
     .stat-box { background: #111820; border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
     .stat-val { font-size: 15px; font-weight: 700; color: var(--accent); }
     .stat-lbl { font-size: 10.5px; color: var(--muted); }
@@ -231,29 +231,42 @@
         <div class="stat-box"><div class="stat-val" id="st-cells">0</div><div class="stat-lbl">Quads</div></div>
         <div class="stat-box"><div class="stat-val" id="st-cov">0%</div><div class="stat-lbl">Coverage</div></div>
         <div class="stat-box"><div class="stat-val" id="st-size">0 MB</div><div class="stat-lbl">Est. COG</div></div>
+        <div class="stat-box"><div class="stat-val" id="st-time">0s</div><div class="stat-lbl">Est. Build Time</div></div>
       </div>
       <div class="muted" style="margin-top:6px" id="st-years">Select an area to inspect editions.</div>
+      <div class="muted" style="margin-top:2px" id="st-time-detail"></div>
     </div>
 
     <div class="card">
-      <h2>4. Export &amp; Run</h2>
-      <div class="grid2">
+      <h2>4. Output Directory &amp; Run</h2>
+      <label>Output / Work Directory</label>
+      <div class="row" style="margin-top:2px">
+        <input id="inp-workdir" placeholder="/Users/.../histopo-work" style="flex:1" />
+        <button id="btn-browse-dir" title="Pick output folder">Browse…</button>
+        <button id="btn-set-dir" title="Apply output folder">Apply</button>
+      </div>
+      <div class="grid2" style="margin-top:6px">
         <div><label>AOI Name</label><input id="inp-aoiname" value="putnam_gui" /></div>
         <div><label>GEOID</label><input id="inp-geoid" value="00000" /></div>
       </div>
       <div style="margin-top:6px; display:flex; flex-direction:column; gap:4px; font-size:12px;">
         <label style="margin:0; display:flex; gap:5px; align-items:center; color:var(--text);">
-          <input type="checkbox" id="chk-prune" /> Prune clips after mosaic
+          <input type="checkbox" id="chk-prune" /> Prune intermediate clips after mosaic (saves disk)
         </label>
         <label style="margin:0; display:flex; gap:5px; align-items:center; color:var(--text);">
           <input type="checkbox" id="chk-blocks-mode" /> Use block runner (<code>scripts/blocks.py</code> for States/CONUS)
         </label>
       </div>
-      <div class="row" style="margin-top:8px">
-        <button id="btn-save" class="good" style="flex:1">Save Dataset + TOML</button>
-        <button id="btn-plan">Run Plan</button>
-        <button id="btn-run" class="primary">Run Mosaic</button>
-        <button id="btn-stop" style="display:none; border-color:var(--bad); color:var(--bad);">Stop</button>
+      <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
+        <button id="btn-save" class="good" style="width:100%">1. Save Config, AOI &amp; Dataset Files</button>
+        <div class="row">
+          <button id="btn-plan" style="flex:1" title="Select scans &amp; compute cost without downloading GeoTIFFs">2a. Preview Plan Only (Dry)</button>
+          <button id="btn-run" class="primary" style="flex:1" title="Fetch, clip, QA, seam-match, and write final COG">2b. Build Final Mosaic</button>
+        </div>
+        <div class="row">
+          <button id="btn-clean" style="flex:1" title="Deduplicate shared downloads and remove pruned scratch files">Clean &amp; Dedupe Storage</button>
+          <button id="btn-stop" style="display:none; border-color:var(--bad); color:var(--bad);">Stop Running Job</button>
+        </div>
       </div>
       <div class="row" style="margin-top:4px; justify-content:space-between;">
         <div id="status-msg" class="muted"></div>
@@ -312,8 +325,8 @@
       </ul>
       <h3>3. Inspect &amp; Override Single Quads</h3>
       <p style="margin:4px 0">Click any 7.5′ quad on the map to list all historical scans in the bottom-right inspector. Use <strong>Pin</strong> (writes <code>[[force_edition]]</code>) or <strong>Ban</strong> (writes <code>blacklist</code>) into <code>overrides.toml</code>.</p>
-      <h3>4. Export Datasets &amp; Run</h3>
-      <p style="margin:4px 0">Click <strong>Save Dataset + TOML</strong> to write <code>configs/&lt;name&gt;.toml</code>, <code>&lt;work&gt;/&lt;name&gt;/aoi.geojson</code>, <code>overrides.toml</code>, and <code>editions_dataset.{json,csv}</code>. When a State or CONUS is loaded, <strong>Use block runner</strong> automatically uses <code>scripts/blocks.py</code> and streams progress live (with a <strong>Stop</strong> button to cancel anytime).</p>
+      <h3>4. Output Directory, Estimate &amp; Execution</h3>
+      <p style="margin:4px 0">Pick any <strong>Output / Work Directory</strong> (with <strong>Browse…</strong> or by typing a path + <strong>Apply</strong>); cached GeoTIFF downloads stay shared in <code>&lt;work&gt;/cache/downloads/</code>, and the catalog stays linked automatically. Card 3 shows the estimated wall-clock build time accounting for scans already cached on disk. Click <strong>1. Save Config, AOI &amp; Dataset Files</strong> first, then <strong>2a. Preview Plan Only (Dry)</strong> to verify without downloading, or <strong>2b. Build Final Mosaic</strong> to run end-to-end (automatically using <code>scripts/blocks.py</code> for States/CONUS). Use <strong>Clean &amp; Dedupe Storage</strong> to reclaim disk space anytime.</p>
     </div>
   </div>
 
@@ -416,6 +429,7 @@
         pinned: state.pinned,
         blacklisted: Array.from(state.blacklisted),
         prune_clipped: document.getElementById("chk-prune").checked,
+        work_dir: document.getElementById("inp-workdir").value.trim() || null,
       };
     }
 
@@ -512,9 +526,19 @@
       document.getElementById("st-cells").textContent = `${st.covered_cells}/${st.total_cells}`;
       document.getElementById("st-cov").textContent = `${st.coverage_pct}%`;
       document.getElementById("st-size").textContent = `${st.est_cog_mb} MB`;
+      const et = st.est_time || {};
+      document.getElementById("st-time").textContent = et.label || (st.covered_cells ? "<1s" : "0s");
       document.getElementById("st-years").textContent = st.year_min
         ? `Editions ${st.year_min}–${st.year_max} · ${st.total_candidates} catalog scans · ~${st.est_download_mb} MB raw`
         : "No matching editions for current filter.";
+      if (et.total_seconds) {
+        const layerNote = et.layers_count > 1 ? ` · ${et.layers_count} layers` : "";
+        document.getElementById("st-time-detail").textContent =
+          `Est. time breakdown: ${et.cached_scans || 0} cached / ${et.missing_downloads || 0} to fetch` +
+          ` (~${Math.round(et.download_seconds || 0)}s fetch + ~${Math.round(et.process_seconds || 0)}s process${layerNote})`;
+      } else {
+        document.getElementById("st-time-detail").textContent = "";
+      }
     }
 
     function renderHistogram(hist) {
@@ -707,6 +731,7 @@
       const useBlocks = state.isCountry || Boolean(state.stateName);
       document.getElementById("chk-blocks-mode").checked = useBlocks;
       if (useBlocks) document.getElementById("chk-prune").checked = true;
+      syncRunButtonLabels();
       syncBboxInputs();
       aoiLayer.clearLayers();
       if (res.geojson) aoiLayer.addData(res.geojson);
@@ -788,17 +813,46 @@
     document.getElementById("btn-dl-json").onclick = () => downloadDataset("json");
     document.getElementById("btn-dl-pdf").onclick = () => downloadDataset("pdf");
 
+    // Output dir & Run labels
+    function syncRunButtonLabels() {
+      const useBlocks = document.getElementById("chk-blocks-mode").checked;
+      document.getElementById("btn-plan").textContent = useBlocks
+        ? "2a. Plan State/CONUS Blocks (Dry)"
+        : "2a. Preview Plan Only (Dry)";
+      document.getElementById("btn-run").textContent = useBlocks
+        ? "2b. Build Entire Area in Blocks"
+        : "2b. Build Final Mosaic";
+    }
+    document.getElementById("chk-blocks-mode").onchange = syncRunButtonLabels;
+
+    async function applyWorkDir(rawDir) {
+      const res = await api("/api/set_work", { work_dir: rawDir });
+      if (!res.ok) { setStatus(res.error || "Failed to set output directory", true); return; }
+      document.getElementById("inp-workdir").value = res.work_dir;
+      setStatus(`Output directory set to ${res.work_dir}`);
+      refreshQuery();
+    }
+    document.getElementById("btn-set-dir").onclick = () => {
+      applyWorkDir(document.getElementById("inp-workdir").value.trim());
+    };
+    document.getElementById("btn-browse-dir").onclick = async () => {
+      const res = await api("/api/choose_dir", {});
+      if (!res.ok) { setStatus(res.error || "Folder picker cancelled", true); return; }
+      await applyWorkDir(res.path);
+    };
+
     // Save & Run
     document.getElementById("btn-save").onclick = async () => {
       const res = await api("/api/save", currentPayload());
       if (res.error) { setStatus(res.error, true); return; }
+      if (res.work_dir) document.getElementById("inp-workdir").value = res.work_dir;
       setStatus(`Saved ${res.config_path} (${res.dataset_scans} dataset scans)`);
       const pre = document.getElementById("cli-out");
       pre.style.display = "block";
       document.getElementById("btn-copy-cli").style.display = "inline-block";
       const ds = res.dataset_csv ? `\nDataset: ${res.dataset_csv}` : "";
       const extra = res.blocks_cmd ? `\n\n# State / CONUS block build:\n${res.blocks_cmd}` : "";
-      pre.textContent = `Config: ${res.config_path}\nAOI:    ${res.aoi_geojson}${ds}\n\n${res.plan_cmd}\n${res.run_cmd}${extra}`;
+      pre.textContent = `Work:   ${res.work_dir}\nConfig: ${res.config_path}\nAOI:    ${res.aoi_geojson}${ds}\n\n${res.plan_cmd}\n${res.run_cmd}${extra}`;
     };
     document.getElementById("btn-copy-cli").onclick = async () => {
       const txt = document.getElementById("cli-out").textContent;
@@ -807,9 +861,13 @@
     };
 
     async function launch(baseMode) {
-      const useBlocks = document.getElementById("chk-blocks-mode").checked;
-      const mode = useBlocks ? (baseMode === "plan" ? "blocks_plan" : "blocks_run") : baseMode;
-      await api("/api/save", currentPayload());
+      let mode = baseMode;
+      if (baseMode !== "clean") {
+        const useBlocks = document.getElementById("chk-blocks-mode").checked;
+        mode = useBlocks ? (baseMode === "plan" ? "blocks_plan" : "blocks_run") : baseMode;
+      }
+      const saved = await api("/api/save", currentPayload());
+      if (saved.error) { setStatus(saved.error, true); return; }
       const res = await api("/api/run", { ...currentPayload(), mode });
       if (!res.ok) { setStatus(res.error || res.message, true); return; }
       setStatus(`Started: ${res.message}`);
@@ -830,6 +888,7 @@
     }
     document.getElementById("btn-plan").onclick = () => launch("plan");
     document.getElementById("btn-run").onclick = () => launch("run");
+    document.getElementById("btn-clean").onclick = () => launch("clean");
     document.getElementById("btn-stop").onclick = async () => {
       const res = await api("/api/run/stop", {});
       setStatus(res.message, !res.ok);
@@ -837,12 +896,14 @@
 
     (async () => {
       const info = await api("/api/info");
+      if (info.work_dir) document.getElementById("inp-workdir").value = info.work_dir;
       const badge = document.getElementById("cat-badge");
       badge.textContent = info.catalog.exists ? `${info.catalog.rows.toLocaleString()} scans` : "no catalog";
       const stSel = document.getElementById("sel-state");
       info.states.forEach(s => { const o = document.createElement("option"); o.value = s; o.textContent = s; stSel.appendChild(o); });
       const svSel = document.getElementById("sel-saved");
       info.saved_regions.forEach(r => { const o = document.createElement("option"); o.value = r; o.textContent = r; svSel.appendChild(o); });
+      syncRunButtonLabels();
       syncBboxInputs();
       refreshQuery();
     })();

@@ -11,7 +11,7 @@ decade covers any region, so only `latest` is built. The engine still supports m
 ## Architecture (cargo workspace, `crates/*`)
 | crate | role |
 |---|---|
-| core | shared contract: `Config` (TOML), model (`Sheet`, `Plan`, `ClippedSheet`), `Layout` (paths), `Gdal` runner + PROJ preflight, reports/quarantine, overrides, geom (zoom res, cutlines) |
+| core | shared contract: `Config` (TOML), model (`Sheet`, `Plan`, `ClippedSheet`), `Layout` (paths), `Gdal` runner + PROJ preflight, pure-Rust GeoTIFF decoder (`raster.rs` via `tiff` + ZSTD), reports/quarantine, overrides, geom (zoom res, cutlines) |
 | catalog | bulk HTMC CSV -> SQLite + R*Tree; schema check on every sync; TNM Access API fallback |
 | select | AOI (TIGER county) + epoch/band selection -> `Plan`, coverage.json |
 | fetch | tokio+reqwest parallel resumable downloads, size-checked against Content-Length |

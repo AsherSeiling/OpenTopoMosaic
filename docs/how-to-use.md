@@ -105,19 +105,21 @@ In **2. Narrow Editions**, refine which historical edition wins each cell:
 
 ---
 
-## 5. Exporting Configs & Running Builds
+## 5. Choosing an Output Directory, Estimating Time & Running Builds
 
-In **4. Export & Run**:
+In **4. Output Directory & Run**:
 
-1. Set **AOI Name** (e.g. `putnam_50s` or `conus`) and **GEOID** (`00000` for custom polygons/BBoxes, 5-digit FIPS for counties, `CONUS` for countrywide).
-2. Click **Save TOML + AOI**. This writes:
+1. **(Optional) Output / Work Directory:** Enter any output path and click **Apply** (or click **Browse…** on macOS). Shared downloads remain linked to `<catalog_work>/catalog/htmc.sqlite`, and Card 3 (**Est. Build Time**) updates dynamically based on how many selected scans are already cached in `<work>/cache/downloads/`.
+2. Set **AOI Name** (e.g. `putnam_50s` or `conus`) and **GEOID** (`00000` for custom polygons/BBoxes, 5-digit FIPS for counties, `CONUS` for countrywide).
+3. Click **1. Save Config, AOI & Dataset Files**. This writes:
    - `configs/<aoi_name>.toml` — validated `histopo` config
    - `<work>/<aoi_name>/aoi.geojson` — exact polygon / BBox / selected-cells MultiPolygon
    - `<work>/<aoi_name>/overrides.toml` — your pinned `[[force_edition]]` and `blacklist` choices
+   - `<work>/<aoi_name>/editions_dataset.{json,csv}` and `reports/pdf/editions_dataset_report.pdf`
 
 ### Running Small, State, or Countrywide (CONUS) Builds
-- **Single AOIs (BBox, Quads, County, GeoJSON):** Click **Run Plan**, **Run Mosaic**, or **Stop** directly in the GUI to stream live logs, or use **Copy CLI** to paste `./target/release/histopo run --config configs/<aoi_name>.toml --resume` into a terminal.
-- **States & Entire Country (CONUS):** Check **Run State / CONUS in 1°×0.5° blocks (blocks.py)** in **4. Export & Run** to preview or execute `scripts/blocks.py` directly from the GUI with live output and **Stop** support, or run from the CLI:
+- **Single AOIs (BBox, Quads, County, GeoJSON):** Click **2a. Preview Plan Only (Dry)** to inspect selected quads without downloading GeoTIFFs, or **2b. Build Final Mosaic** to run fetch, clip, QA, seam matching, COG export, and PDF reports live in the browser (use **Clean & Dedupe Storage** to consolidate legacy downloads and drop scratch clips, or **Stop Running Job** to cancel). Use **Copy CLI** to paste commands into a terminal.
+- **States & Entire Country (CONUS):** Check **Use block runner (`scripts/blocks.py` for States/CONUS)** to update the buttons to **2a. Plan State/CONUS Blocks (Dry)** and **2b. Build Entire Area in Blocks**, or run from the CLI:
 
 ```bash
 # Single state (example: Tennessee 1950s series)

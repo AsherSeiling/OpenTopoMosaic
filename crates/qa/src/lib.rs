@@ -232,11 +232,15 @@ fn check_dir(layout: &Layout) -> Result<PathBuf> {
 pub fn check_sheet(gdal: &Gdal, cfg: &Config, layout: &Layout, sheet: &Sheet, clipped: &ClippedSheet) -> Result<SheetQa> {
     let id = sheet.scan_id;
     let (w, h) = (clipped.width as usize, clipped.height as usize);
-    let scratch = Scratch(check_dir(layout)?.join(format!("qa_{id}.bin")));
     let src = PathBuf::from(&clipped.path);
-    gdal.run("gdal_translate", &[s(Path::new("-q")), s(Path::new("-of")), s(Path::new("ENVI")), s(Path::new("-ot")), s(Path::new("Byte")), s(Path::new("-co")), s(Path::new("INTERLEAVE=BSQ")), s(&src), s(&scratch.0)])?;
-    let rgba = std::fs::read(&scratch.0)?;
-    drop(scratch);
+    let rgba = match histopo_core::raster::read_rgba_bsq(&src) {
+        Ok((tw, th, buf)) if tw == w && th == h => buf,
+        _ => {
+            let scratch = Scratch(check_dir(layout)?.join(format!("qa_{id}.bin")));
+            gdal.run("gdal_translate", &[s(Path::new("-q")), s(Path::new("-of")), s(Path::new("ENVI")), s(Path::new("-ot")), s(Path::new("Byte")), s(Path::new("-co")), s(Path::new("INTERLEAVE=BSQ")), s(&src), s(&scratch.0)])?;
+            std::fs::read(&scratch.0)?
+        }
+    };
     if rgba.len() != 4 * w * h {
         bail!("sheet {id}: raw size {} != 4*{w}*{h} (is the clipped file RGBA?)", rgba.len());
     }
@@ -315,9 +319,24 @@ struct SeamJob<'a> {
 }
 
 /// Extract the alpha band of `clipped` for a window; returns (cols, rows, bytes).
+/// Uses direct tile-window TIFF decode when the window lies cleanly inside the raster grid,
+/// avoiding spawning `gdal_translate` and writing scratch files.
 fn read_alpha(gdal: &Gdal, scratch_dir: &Path, tag: &str, clipped: &ClippedSheet, win: [f64; 4]) -> Result<(usize, usize, Vec<u8>)> {
-    let sc = Scratch(scratch_dir.join(format!("{tag}.bin")));
     let src = PathBuf::from(&clipped.path);
+    if clipped.res > 0.0 && clipped.width > 0 && clipped.height > 0 {
+        let x0 = ((win[0] - clipped.extent[0]) / clipped.res).round() as i64;
+        let y0 = ((clipped.extent[3] - win[1]) / clipped.res).round() as i64;
+        let x1 = ((win[2] - clipped.extent[0]) / clipped.res).round() as i64;
+        let y1 = ((clipped.extent[3] - win[3]) / clipped.res).round() as i64;
+        if x0 >= 0 && y0 >= 0 && x1 > x0 && y1 > y0 && x1 <= clipped.width as i64 && y1 <= clipped.height as i64 {
+            let (ww, wh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+            if let Ok(bsq) = histopo_core::raster::read_rgba_window_bsq(&src, x0 as usize, y0 as usize, ww, wh) {
+                let n = ww * wh;
+                return Ok((ww, wh, bsq[3 * n..4 * n].to_vec()));
+            }
+        }
+    }
+    let sc = Scratch(scratch_dir.join(format!("{tag}.bin")));
     let wins: Vec<String> = win.iter().map(|v| format!("{v:.6}")).collect();
     let mut args: Vec<&std::ffi::OsStr> = ["-q", "-of", "ENVI", "-ot", "Byte", "-b", "4", "-projwin"].iter().map(|a| std::ffi::OsStr::new(*a)).collect();
     args.extend(wins.iter().map(|a| std::ffi::OsStr::new(a.as_str())));

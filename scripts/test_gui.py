@@ -117,6 +117,7 @@ class GuiTests(unittest.TestCase):
                 info = json.loads(resp.read().decode())
                 self.assertTrue(info["catalog"]["exists"])
                 self.assertEqual(info["states"], ["Tennessee"])
+                self.assertEqual(pathlib.Path(info["work_dir"]).resolve(), self.work.resolve())
 
             payload = {
                 "aoi_name": "my_test_area",
@@ -128,6 +129,50 @@ class GuiTests(unittest.TestCase):
                 "year_to": 1959,
                 "blacklisted": [103],
             }
+            q_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/query",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(q_req) as resp:
+                q_res = json.loads(resp.read().decode())
+                et = q_res["stats"]["est_time"]
+                self.assertGreater(et["total_seconds"], 0)
+                self.assertIn("label", et)
+                self.assertEqual(et["cached_scans"], 0)
+
+            alt_work = self.work.parent / "alt_work"
+            sw_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/set_work",
+                data=json.dumps({"work_dir": str(alt_work)}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(sw_req) as resp:
+                sw_res = json.loads(resp.read().decode())
+                self.assertTrue(sw_res["ok"])
+                self.assertTrue((alt_work / "catalog" / "htmc.sqlite").exists())
+            sw_back = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/set_work",
+                data=json.dumps({"work_dir": str(self.work)}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(sw_back) as resp:
+                self.assertTrue(json.loads(resp.read().decode())["ok"])
+
+            # /api/run rejects bad mode cleanly (400)
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/run",
+                data=json.dumps({**payload, "mode": "bogus"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                urllib.request.urlopen(bad_req)
+            self.assertEqual(ctx_err.exception.code, 400)
+
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/save",
                 data=json.dumps(payload).encode(),

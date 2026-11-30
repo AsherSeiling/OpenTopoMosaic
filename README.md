@@ -647,12 +647,13 @@ Measured on an Apple Silicon laptop (Homebrew GDAL 3.12, `clip.jobs = 4`), downl
 Downloads come on top (about 13 MB per quad from USGS S3; fetch overlaps with clip).
 
 Speed comes from:
-- colour applied as VRTs inside the single warp, with no extra raster pass;
+- direct in-process GeoTIFF decoding (`tiff` crate with ZSTD + Predictor=2) for QA collar/offset/seam-alpha checks, distortion edge fitting, and UTM grid removal — eliminating thousands of `gdal_translate` ENVI temp-file subprocesses on external disks;
+- colour applied as VRTs inside the single warp, with no extra raster pass, plus strided color refinement;
+- batched `gdaltransform` coordinate projection for seam matching and 128-px diagonal-slant strip blending (`MOSAIC_VERSION=9`);
 - a fixed-standard colour recipe, so no cross-sheet solve;
-- strip-only reads for grid detection;
-- pipelined fetch/clip;
-- rayon parallelism;
-- `--resume` hashing.
+- cached raw downloads in `<work>/cache/downloads/` with `.verified/` length markers (zero redundant HTTP `HEAD` requests on cache hits);
+- single-pass `combine` mask patching + native block-COG `<OverviewList>` delegation (avoiding 20+ GB `.vrt.ovr` pyramids);
+- pipelined fetch/clip, rayon parallelism, and `--resume` hashing.
 
 ---
 
@@ -660,7 +661,7 @@ Speed comes from:
 
 | Script | Purpose |
 |---|---|
-| `scripts/gui.sh` / `scripts/gui.py` | Launch the localhost Area & Edition Planner GUI (`http://127.0.0.1:8765`) for BBox/State/County/CONUS selection, `.geojson` upload, exact edition / every-edition dataset export, quad pinning, and live single-AOI or State/CONUS block builds. |
+| `scripts/gui.sh` / `scripts/gui.py` | Launch the localhost Area & Edition Planner GUI (`http://127.0.0.1:8765`) for BBox/State/County/CONUS selection, `.geojson` upload, exact edition / every-edition dataset export, **Output / Work Directory** selection, cache-aware **Est. Build Time**, quad pinning, and single-click Plan / Build / Clean runs. |
 | `scripts/doctor.sh` | Environment preflight check: Rust/Cargo, release binary, GDAL release vs debug, PROJ NADCON5 grid, Python 3, Tesseract, and work dir / catalog SQLite. |
 | `scripts/blocks.py` | Build a whole state or `--state CONUS` as 1°×0.5° blocks, then combine (with O(1) disk-budget tracking). |
 | `scripts/bench_compare.py` | Compare wall time, GDAL subprocess counts, QA metrics, and seam metrics between two runs. |
