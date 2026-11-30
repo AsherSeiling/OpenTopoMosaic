@@ -85,6 +85,7 @@ cargo build --release
 ./target/release/histopo run --config configs/putnam.toml [--resume] [--stage clip]
 ./target/release/histopo qa --config configs/putnam.toml
 ./target/release/histopo publish --config configs/putnam.toml --target qgis
+scripts/build.sh --state Tennessee --name tn50s --template configs/tn_1950s.toml   # whole state + progress bar
 ./scripts/make_fixtures.sh      # regenerate synthetic GeoTIFF fixtures
 scripts/years.py --region putnam=~/histopo-work/regions/putnam.geojson --region conus=conus --out years.md
 ```

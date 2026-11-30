@@ -117,7 +117,9 @@ def draw(st):
         cur_cells = cells
         cur_txt = f"block {n}/{st['total']} {aoi}: {stage} ({detail}), {fmt(now - t_start)} in"
     if st["combine"]:
-        cur_txt = f"combining blocks: seams across blocks, overviews ({fmt(now - st['combine'])} in)"
+        ovr = glob.glob(os.path.join(work, a.name, "*.vrt.ovr"))
+        step = f"building statewide overviews, {os.path.getsize(ovr[0]) / 1e9:.1f} GB written" if ovr else "repairing seams across blocks"
+        cur_txt = f"combining blocks: {step} ({fmt(now - st['combine'])} in)"
     block_share = 1.0 - a.combine_share
     frac = block_share * (done_cells + cur_frac * cur_cells) / total_cells
     if st["combine"]:
@@ -132,11 +134,15 @@ def draw(st):
         left_cells = total_cells - done_cells - cur_frac * cur_cells
         eta_blocks = rate * left_cells
         eta_combine = sum(b[3] for b in built) / max(len(built), 1) * 1.5
-        eta = (eta_blocks + eta_combine) if not st["combine"] else max(eta_combine - (now - st["combine"]), 60)
+        # combine has no progress signal: show its estimate until it runs over, then "--:--"
+        eta = (eta_blocks + eta_combine) if not st["combine"] else (eta_combine - (now - st["combine"]))
+        if eta is not None and eta <= 0:
+            eta = None
     out.append(f"\033[1mhistopo build: {a.name}\033[0m   ({time.strftime('%H:%M:%S')})")
     out.append("")
     out.append(f"  {bar(frac)}  {frac * 100:5.1f}%")
-    out.append(f"  elapsed {fmt(elapsed)}   remaining ~{fmt(eta)}" + (f"   (done about {time.strftime('%H:%M', time.localtime(now + eta))})" if eta else ""))
+    rem = fmt(eta) if eta or not st["combine"] else "unknown (final step, no progress signal)"
+    out.append(f"  elapsed {fmt(elapsed)}   remaining ~{rem}" + (f"   (done about {time.strftime('%H:%M', time.localtime(now + eta))})" if eta else ""))
     out.append("")
     out.append(f"  \033[1mNow:\033[0m {cur_txt}")
     out.append("")

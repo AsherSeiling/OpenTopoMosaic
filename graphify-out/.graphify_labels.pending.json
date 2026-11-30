@@ -42,5 +42,12 @@
   "40": "Quarantine",
   "41": "path",
   "42": "summary.rs",
-  "43": "pathbuf"
+  "43": "pathbuf",
+  "44": "clip.rs",
+  "45": "Overrides",
+  "46": "geom.rs",
+  "47": "Datum",
+  "48": "process",
+  "49": "WarpError",
+  "50": "build.sh"
 }

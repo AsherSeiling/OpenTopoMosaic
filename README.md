@@ -183,6 +183,9 @@ python3 scripts/blocks.py --state Tennessee --name tn --template configs/putnam.
   merges the block plans into one catalog (`<work>/<name>/catalog_<epoch>.{csv,json,md}`), e.g.
   `--name tn50s --epoch 1950s --from 1950 --to 1959 --compare tn` for the 1950s series
   (template `configs/tn_1950s.toml`).
+- **One command:** `scripts/build.sh --state Tennessee --name tn50s --template configs/tn_1950s.toml`
+  builds the release binary, runs `blocks.py` in the background, shows the progress bar and opens
+  `<work>/<name>` in Finder when done. Other options go to `blocks.py`; Ctrl-C stops the build.
 - `scripts/progress.py --name <name> [--pid N] [--open]` shows a live progress bar for a block
   build (percent, time left, current block and stage, blocks completed).
 - The work directory can live on another drive: make `~/histopo-work` a symlink to it (or pass
