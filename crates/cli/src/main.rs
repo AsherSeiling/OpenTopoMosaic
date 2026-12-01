@@ -60,17 +60,21 @@ enum Cmd {
         #[arg(long, num_args = 2.., required = true)]
         states: Vec<std::path::PathBuf>,
     },
-    /// Export a built COG or combined VRT layer into a static PMTiles v3 or MBTiles archive.
+    /// Export a built COG / combined VRT layer into PMTiles v3, MBTiles, or a deployable web
+    /// edition explorer + EPSG:4326 GeoJSON/FlatGeobuf index (`--format web`).
     Export {
         #[arg(long, value_enum, default_value = "pmtiles")]
-        format: TileExportFormat,
-        /// Epoch name (defaults to the first configured epoch).
+        format: ExportFormat,
+        /// Epoch name (defaults to the first configured epoch; ignored when `--all` or `--format web`).
         #[arg(long)]
         epoch: Option<String>,
         /// Band name (defaults to the first configured band, or 24k).
         #[arg(long)]
         band: Option<String>,
-        /// Output archive path (defaults to `<aoi>/histopo_<epoch>_<band>_<aoi>.pmtiles|mbtiles`).
+        /// Export all published `(epoch, band)` layers when writing PMTiles/MBTiles.
+        #[arg(long)]
+        all: bool,
+        /// Output archive file (for pmtiles/mbtiles) or directory (for web; defaults to `<aoi>/web`).
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -128,9 +132,11 @@ enum Target {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum TileExportFormat {
+enum ExportFormat {
     Pmtiles,
     Mbtiles,
+    #[value(alias = "web-index")]
+    Web,
 }
 
 impl Stage {
@@ -383,21 +389,63 @@ fn real_main(cli: Cli) -> Result<u8> {
             }
             combine(&mut ctx, &expanded)
         }
-        Cmd::Export { format, epoch, band, out } => {
-            let epoch = epoch.or_else(|| ctx.cfg.epochs.first().map(|e| e.name.clone())).unwrap_or_else(|| "latest".into());
-            let band = band.or_else(|| ctx.cfg.bands.last().map(|b| b.name.clone())).unwrap_or_else(|| "24k".into());
-            let cog = ctx.layout.cog_path(&epoch, &band);
-            let vrt = ctx.layout.aoi_dir().join(format!("histopo_{epoch}_{band}_{}.vrt", ctx.layout.aoi_name));
-            let src = if cog.exists() { cog } else { vrt };
-            let (fmt, ext) = match format {
-                TileExportFormat::Pmtiles => (histopo_mosaic::pmtiles::TileFormat::Pmtiles, "pmtiles"),
-                TileExportFormat::Mbtiles => (histopo_mosaic::pmtiles::TileFormat::Mbtiles, "mbtiles"),
-            };
-            let dst = out.unwrap_or_else(|| ctx.layout.aoi_dir().join(format!("histopo_{epoch}_{band}_{}.{ext}", ctx.layout.aoi_name)));
+        Cmd::Export { format, epoch, band, all, out } => {
             let gdal = ctx.gdal()?.clone();
-            let sum = histopo_mosaic::pmtiles::export_raster(&gdal, &src, &dst, fmt, &format!("{}_{epoch}_{band}", ctx.layout.aoi_name), ctx.cfg.mosaic.jpeg_quality)?;
-            write_report(&ctx.layout, &format!("export_{epoch}_{band}"), &sum)?;
-            println!("[export] {} ({} tiles, {} unique blobs, zooms {}..{}, {:.1} MB) -> {}", sum.source, sum.tiles, sum.unique_blobs, sum.min_zoom, sum.max_zoom, sum.bytes as f64 / 1e6, sum.output);
+            if matches!(format, ExportFormat::Web) {
+                let out_dir = out.unwrap_or_else(|| ctx.layout.aoi_dir().join("web"));
+                let rep = histopo_publish::web::export_web_from_layout(&gdal, &ctx.cfg, &ctx.layout, &out_dir)?;
+                write_report(&ctx.layout, "export_web", &rep)?;
+                println!(
+                    "[export] web viewer ({} layers, {} outlines) -> {}",
+                    rep.layers.len(),
+                    rep.features,
+                    rep.index_html
+                );
+                println!("  geojson:    {}", rep.geojson);
+                println!("  flatgeobuf: {}", rep.flatgeobuf);
+                println!("  manifest:   {}", rep.manifest);
+                return Ok(0);
+            }
+            let (fmt, ext) = match format {
+                ExportFormat::Pmtiles => (histopo_mosaic::pmtiles::TileFormat::Pmtiles, "pmtiles"),
+                ExportFormat::Mbtiles => (histopo_mosaic::pmtiles::TileFormat::Mbtiles, "mbtiles"),
+                ExportFormat::Web => unreachable!(),
+            };
+            let targets: Vec<(String, String)> = if all {
+                let mut pairs: Vec<(String, String)> = if let Ok(plan) = ctx.plan() {
+                    plan.layers.iter().filter(|l| l.publish).map(|l| (l.epoch.clone(), l.band.clone())).collect()
+                } else {
+                    Vec::new()
+                };
+                if pairs.is_empty() {
+                    for e in &ctx.cfg.epochs {
+                        for b in &ctx.cfg.bands {
+                            pairs.push((e.name.clone(), b.name.clone()));
+                        }
+                    }
+                }
+                pairs
+            } else {
+                let ep = epoch.or_else(|| ctx.cfg.epochs.first().map(|e| e.name.clone())).unwrap_or_else(|| "latest".into());
+                let bd = band.or_else(|| ctx.cfg.bands.last().map(|b| b.name.clone())).unwrap_or_else(|| "24k".into());
+                vec![(ep, bd)]
+            };
+            for (ep, bd) in targets {
+                let cog = ctx.layout.cog_path(&ep, &bd);
+                let vrt = ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.vrt", ctx.layout.aoi_name));
+                let src = if cog.exists() { cog } else { vrt };
+                if all && !src.exists() {
+                    continue;
+                }
+                let dst = if !all {
+                    out.clone().unwrap_or_else(|| ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.{ext}", ctx.layout.aoi_name)))
+                } else {
+                    ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.{ext}", ctx.layout.aoi_name))
+                };
+                let sum = histopo_mosaic::pmtiles::export_raster(&gdal, &src, &dst, fmt, &format!("{}_{ep}_{bd}", ctx.layout.aoi_name), ctx.cfg.mosaic.jpeg_quality)?;
+                write_report(&ctx.layout, &format!("export_{ep}_{bd}"), &sum)?;
+                println!("[export] {} ({} tiles, {} unique blobs, zooms {}..{}, {:.1} MB) -> {}", sum.source, sum.tiles, sum.unique_blobs, sum.min_zoom, sum.max_zoom, sum.bytes as f64 / 1e6, sum.output);
+            }
             Ok(0)
         }
         Cmd::Clean { dedupe_downloads, all_aois, prune_clipped, drop_ovr, dry_run } => {

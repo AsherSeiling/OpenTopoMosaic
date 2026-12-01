@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>OpenTopoMosaic — Edition Explorer</title>
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" crossorigin="" />
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #161d24;
+      --card: #1d2630;
+      --border: #2c3846;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #38bdf8;
+      --good: #22c55e;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    body { display: grid; grid-template-columns: 360px 1fr; overflow: hidden; }
+    aside { background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+    header { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+    header h1 { font-size: 15px; margin: 0 0 2px; }
+    header .sub { font-size: 11.5px; color: var(--muted); }
+    .scroll { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin: 0 0 8px; }
+    .row { display: flex; gap: 6px; align-items: center; }
+    .between { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    select, button, input[type="range"] { font: inherit; }
+    select, button {
+      background: #0f1419; color: var(--text); border: 1px solid var(--border); border-radius: 5px;
+      padding: 4px 8px; font-size: 12px; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.active { background: rgba(56,189,248,0.16); border-color: var(--accent); color: var(--accent); }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .edition-list { display: flex; flex-direction: column; gap: 5px; max-height: 330px; overflow-y: auto; }
+    .ed-item {
+      background: #121820; border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+      display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px;
+    }
+    .ed-item:hover { border-color: var(--accent); }
+    .ed-item.hidden-by-year { opacity: 0.45; }
+    .ed-left { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+    .ed-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+    .ed-meta { min-width: 0; }
+    .ed-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ed-sub { font-size: 11px; color: var(--muted); }
+    .ed-btns { display: flex; gap: 3px; flex-shrink: 0; }
+    .ed-btns button { padding: 2px 5px; font-size: 11px; line-height: 1.1; }
+    .muted { color: var(--muted); font-size: 11.5px; }
+    .pill { background: #0f1419; border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; font-size: 11px; color: var(--accent); }
+    #map { width: 100%; height: 100%; position: relative; }
+    .legend {
+      position: absolute; bottom: 24px; right: 12px; z-index: 5;
+      background: rgba(22,29,36,0.92); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 11px; pointer-events: none;
+    }
+    .leg-row { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
+    .leg-box { width: 11px; height: 11px; border-radius: 2px; }
+    .popup-list { max-height: 180px; overflow-y: auto; margin: 6px 0 0; padding: 0; list-style: none; font-size: 12px; }
+    .popup-list li { padding: 3px 0; border-top: 1px solid #26313d; display: flex; justify-content: space-between; gap: 8px; }
+    .popup-list a { color: #38bdf8; text-decoration: none; }
+    .maplibregl-popup-content { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px; }
+    .maplibregl-popup-close-button { color: var(--muted); }
+    @media (max-width: 820px) {
+      body { grid-template-columns: 1fr; grid-template-rows: 48% 52%; }
+      aside { border-right: none; border-bottom: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <header>
+      <div class="between">
+        <h1 id="hdr-title">OpenTopoMosaic Edition Explorer</h1>
+        <span class="pill" id="hdr-count">0 editions</span>
+      </div>
+      <div class="sub" id="hdr-sub">Loading spatial edition index…</div>
+    </header>
+    <div class="scroll">
+      <div class="card">
+        <div class="between" style="margin-bottom:6px">
+          <h2 style="margin:0">Year Control</h2>
+          <span class="pill" id="lbl-year">All years</span>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <select id="sel-mode" style="flex:1">
+            <option value="all">Manual check &amp; order</option>
+            <option value="upto">Up to year (≤ slider)</option>
+            <option value="exact">Exact year (= slider)</option>
+            <option value="nearest">Nearest target year (+ bias)</option>
+          </select>
+          <select id="sel-bias" style="display:none; width:130px">
+            <option value="-1">Strictly Older</option>
+            <option value="-0.5">Bias Older</option>
+            <option value="0" selected>Balanced</option>
+            <option value="0.5">Bias Newer</option>
+            <option value="1">Strictly Newer</option>
+          </select>
+        </div>
+        <input id="rng-year" type="range" min="1900" max="2010" value="2010" />
+        <div class="between" style="margin-top:6px">
+          <button id="btn-yr-prev" title="Previous year in view">◀ Prev</button>
+          <button id="btn-yr-all" class="active">All Years</button>
+          <button id="btn-yr-next" title="Next year in view">Next ▶</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="between" style="margin-bottom:6px">
+          <h2 style="margin:0">In-View Editions</h2>
+          <div class="row">
+            <button id="btn-ed-all" style="padding:2px 6px; font-size:11px">All</button>
+            <button id="btn-ed-none" style="padding:2px 6px; font-size:11px">None</button>
+          </div>
+        </div>
+        <div class="muted" id="inview-summary" style="margin-bottom:6px">Pan or zoom the map to update visible editions.</div>
+        <div class="edition-list" id="edition-list"></div>
+      </div>
+
+      <div class="card">
+        <h2>Display &amp; Index</h2>
+        <div class="row" style="margin-bottom:6px">
+          <label class="row" style="font-size:12px; cursor:pointer">
+            <input id="chk-outlines" type="checkbox" checked /> Show quad outlines
+          </label>
+          <label class="row" style="font-size:12px; cursor:pointer; margin-left:auto">
+            <input id="chk-tiles" type="checkbox" checked /> Show PMTiles rasters
+          </label>
+        </div>
+        <div class="muted" id="tile-status">Checking raster PMTiles archives…</div>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <div id="map"></div>
+    <div class="legend">
+      <strong>Edition Base Year</strong>
+      <div class="leg-row"><span class="leg-box" style="background:#7c3aed"></span> &lt; 1940</div>
+      <div class="leg-row"><span class="leg-box" style="background:#2563eb"></span> 1940–1954</div>
+      <div class="leg-row"><span class="leg-box" style="background:#10b981"></span> 1955–1969</div>
+      <div class="leg-row"><span class="leg-box" style="background:#f59e0b"></span> 1970–1984</div>
+      <div class="leg-row"><span class="leg-box" style="background:#ec4899"></span> 1985+</div>
+    </div>
+  </main>
+
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js" crossorigin=""></script>
+  <script src="https://unpkg.com/pmtiles@3.2.0/dist/pmtiles.js" crossorigin=""></script>
+  <script>
+    const state = {
+      manifest: null,
+      features: [],
+      layerOrder: [],
+      enabled: new Set(),
+      hoverEpoch: null,
+      inViewEpochs: new Map(),
+      inViewYears: [],
+      minYear: 1930,
+      maxYear: 2006,
+      sliderYear: 2006,
+      mode: "all",
+      bias: 0,
+      tileLayers: new Map(),
+    };
+
+    function yearColor(y) {
+      if (!y) return "#94a3b8";
+      if (y < 1940) return "#7c3aed";
+      if (y < 1955) return "#2563eb";
+      if (y < 1970) return "#10b981";
+      if (y < 1985) return "#f59e0b";
+      return "#ec4899";
+    }
+
+    function nearestScore(yr, isRev, target, bias) {
+      const delta = yr - target;
+      let wrong = 0, dist = Math.abs(delta);
+      if (delta === 0) {
+        wrong = 0; dist = 0;
+      } else if (bias <= -0.999) {
+        wrong = delta > 0 ? 1 : 0;
+      } else if (bias >= 0.999) {
+        wrong = delta < 0 ? 1 : 0;
+      } else if (bias < 0) {
+        dist = delta < 0 ? -delta : delta / (1 + bias);
+      } else if (bias > 0) {
+        dist = delta > 0 ? delta : (-delta) / (1 - bias);
+      }
+      return [wrong, Math.round(dist * 1e6), isRev ? 1 : 0, bias < 0 ? -yr : yr];
+    }
+
+    function pickNearestWinnerPerQuad(visibleFeats, target, bias) {
+      const bestByQuad = new Map();
+      for (const f of visibleFeats) {
+        const p = f.properties;
+        const key = `${p.name}|${p.state}|${Math.round((p.west || 0) * 1000)}|${Math.round((p.south || 0) * 1000)}`;
+        const cands = [];
+        if (p.year != null) cands.push(nearestScore(Number(p.year), false, target, bias));
+        if (p.imprint != null && Number(p.imprint) !== Number(p.year)) cands.push(nearestScore(Number(p.imprint), true, target, bias));
+        if (!cands.length) continue;
+        cands.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]);
+        const k = cands[0];
+        const prev = bestByQuad.get(key);
+        if (!prev || (k[0] - prev.k[0] || k[1] - prev.k[1] || k[2] - prev.k[2] || k[3] - prev.k[3]) < 0) {
+          bestByQuad.set(key, { k, f });
+        }
+      }
+      return new Set(Array.from(bestByQuad.values()).map(v => `${v.f.properties.epoch}|${v.f.properties.scan_id}`));
+    }
+
+    const protocol = new pmtiles.Protocol();
+    maplibregl.addProtocol("pmtiles", protocol.tile);
+
+    const map = new maplibregl.Map({
+      container: "map",
+      style: {
+        version: 8,
+        sources: {
+          osm: {
+            type: "raster",
+            tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+            tileSize: 256,
+            attribution: "&copy; OpenStreetMap",
+          },
+        },
+        layers: [{ id: "osm", type: "raster", source: "osm" }],
+      },
+      center: [-85.5, 36.1],
+      zoom: 8,
+    });
+    map.addControl(new maplibregl.NavigationControl(), "top-left");
+
+    function effectiveVisibleEpochs() {
+      const yr = state.sliderYear;
+      const out = new Set();
+      for (const ep of state.layerOrder) {
+        if (!state.enabled.has(ep)) continue;
+        const info = state.inViewEpochs.get(ep);
+        if (!info) continue;
+        if (state.mode === "all") out.add(ep);
+        else if (state.mode === "upto") {
+          if (info.years.some(y => y <= yr) || info.imprints.some(y => y <= yr)) out.add(ep);
+        } else if (state.mode === "exact") {
+          if (info.years.includes(yr) || info.imprints.includes(yr)) out.add(ep);
+        } else {
+          out.add(ep);
+        }
+      }
+      return out;
+    }
+
+    function updateMapDisplay() {
+      if (!map.getSource("editions-src")) return;
+      const showOutlines = document.getElementById("chk-outlines").checked;
+      const showTiles = document.getElementById("chk-tiles").checked;
+      const activeEpochs = effectiveVisibleEpochs();
+
+      let nearestKeys = null;
+      if (state.mode === "nearest") {
+        const b = map.getBounds();
+        const inView = state.features.filter(f => {
+          const p = f.properties;
+          return activeEpochs.has(p.epoch) && p.east > b.getWest() && p.west < b.getEast() && p.north > b.getSouth() && p.south < b.getNorth();
+        });
+        nearestKeys = pickNearestWinnerPerQuad(inView, state.sliderYear, state.bias);
+      }
+
+      const filtered = [];
+      for (const ep of state.layerOrder) {
+        if (!activeEpochs.has(ep)) continue;
+        for (const f of state.features) {
+          if (f.properties.epoch !== ep) continue;
+          if (nearestKeys && !nearestKeys.has(`${ep}|${f.properties.scan_id}`)) continue;
+          if (state.mode === "upto") {
+            const p = f.properties;
+            const ok = (p.year != null && p.year <= state.sliderYear) || (p.imprint != null && p.imprint <= state.sliderYear);
+            if (!ok) continue;
+          } else if (state.mode === "exact") {
+            const p = f.properties;
+            if (p.year !== state.sliderYear && p.imprint !== state.sliderYear) continue;
+          }
+          filtered.push(f);
+        }
+      }
+
+      map.getSource("editions-src").setData({ type: "FeatureCollection", features: filtered });
+      const vis = showOutlines ? "visible" : "none";
+      if (map.getLayer("editions-fill")) map.setLayoutProperty("editions-fill", "visibility", vis);
+      if (map.getLayer("editions-line")) map.setLayoutProperty("editions-line", "visibility", vis);
+      if (map.getLayer("editions-hover")) {
+        map.setFilter("editions-hover", state.hoverEpoch ? ["==", ["get", "epoch"], state.hoverEpoch] : ["==", ["get", "epoch"], "__none__"]);
+        map.setLayoutProperty("editions-hover", "visibility", state.hoverEpoch ? "visible" : "none");
+      }
+
+      // Sync optional PMTiles raster stack order (first item in layerOrder draws on top).
+      const ordered = [...state.layerOrder].reverse();
+      for (const ep of ordered) {
+        const lid = state.tileLayers.get(ep);
+        if (!lid || !map.getLayer(lid)) continue;
+        const on = showTiles && activeEpochs.has(ep);
+        map.setLayoutProperty(lid, "visibility", on ? "visible" : "none");
+        if (map.getLayer("editions-fill")) map.moveLayer(lid, "editions-fill");
+      }
+    }
+
+    function refreshInView() {
+      const b = map.getBounds();
+      const [w, s, e, n] = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
+      const mapEpochs = new Map();
+      const yearsSet = new Set();
+
+      for (const f of state.features) {
+        const p = f.properties;
+        if (p.east <= w || p.west >= e || p.north <= s || p.south >= n) continue;
+        let rec = mapEpochs.get(p.epoch);
+        if (!rec) {
+          rec = { epoch: p.epoch, quads: 0, years: new Set(), imprints: new Set(), minY: 9999 };
+          mapEpochs.set(p.epoch, rec);
+        }
+        rec.quads += 1;
+        if (p.year != null) { rec.years.add(Number(p.year)); yearsSet.add(Number(p.year)); rec.minY = Math.min(rec.minY, Number(p.year)); }
+        if (p.imprint != null) { rec.imprints.add(Number(p.imprint)); yearsSet.add(Number(p.imprint)); }
+      }
+
+      state.inViewEpochs.clear();
+      for (const [k, v] of mapEpochs.entries()) {
+        state.inViewEpochs.set(k, {
+          epoch: k,
+          quads: v.quads,
+          years: Array.from(v.years).sort((a, b) => a - b),
+          imprints: Array.from(v.imprints).sort((a, b) => a - b),
+          minY: v.minY < 9999 ? v.minY : null,
+        });
+      }
+      state.inViewYears = Array.from(yearsSet).sort((a, b) => a - b);
+
+      const listEl = document.getElementById("edition-list");
+      listEl.innerHTML = "";
+      const visibleOrder = state.layerOrder.filter(ep => state.inViewEpochs.has(ep));
+      document.getElementById("inview-summary").textContent =
+        `${visibleOrder.length} edition layers intersect current view (${state.inViewYears.length} distinct years). Top item draws on top.`;
+
+      const eff = effectiveVisibleEpochs();
+      visibleOrder.forEach((ep, idx) => {
+        const info = state.inViewEpochs.get(ep);
+        const yText = info.years.length ? info.years.join(",") : "?";
+        const impText = info.imprints.length ? ` (rev ${info.imprints.join(",")})` : "";
+        const row = document.createElement("div");
+        row.className = "ed-item" + (state.enabled.has(ep) && !eff.has(ep) ? " hidden-by-year" : "");
+        row.innerHTML = `
+          <label class="ed-left" style="cursor:pointer">
+            <input type="checkbox" ${state.enabled.has(ep) ? "checked" : ""} />
+            <span class="ed-swatch" style="background:${yearColor(info.minY)}"></span>
+            <span class="ed-meta">
+              <div class="ed-title">${ep}</div>
+              <div class="ed-sub">${yText}${impText} · ${info.quads} quads</div>
+            </span>
+          </label>
+          <span class="ed-btns">
+            <button class="btn-up" title="Move layer up">↑</button>
+            <button class="btn-dn" title="Move layer down">↓</button>
+          </span>`;
+        row.querySelector("input").onchange = ev => {
+          if (ev.target.checked) state.enabled.add(ep);
+          else state.enabled.delete(ep);
+          refreshInView();
+          updateMapDisplay();
+        };
+        row.querySelector(".btn-up").onclick = () => {
+          const cur = state.layerOrder.indexOf(ep);
+          if (cur > 0) {
+            [state.layerOrder[cur - 1], state.layerOrder[cur]] = [state.layerOrder[cur], state.layerOrder[cur - 1]];
+            refreshInView();
+            updateMapDisplay();
+          }
+        };
+        row.querySelector(".btn-dn").onclick = () => {
+          const cur = state.layerOrder.indexOf(ep);
+          if (cur >= 0 && cur + 1 < state.layerOrder.length) {
+            [state.layerOrder[cur + 1], state.layerOrder[cur]] = [state.layerOrder[cur], state.layerOrder[cur + 1]];
+            refreshInView();
+            updateMapDisplay();
+          }
+        };
+        row.onmouseenter = () => { state.hoverEpoch = ep; updateMapDisplay(); };
+        row.onmouseleave = () => { state.hoverEpoch = null; updateMapDisplay(); };
+        listEl.appendChild(row);
+      });
+
+      updateMapDisplay();
+    }
+
+    function syncYearUI() {
+      const mode = document.getElementById("sel-mode").value;
+      state.mode = mode;
+      state.sliderYear = parseInt(document.getElementById("rng-year").value, 10);
+      state.bias = parseFloat(document.getElementById("sel-bias").value || "0");
+      document.getElementById("sel-bias").style.display = mode === "nearest" ? "block" : "none";
+      document.getElementById("btn-yr-all").classList.toggle("active", mode === "all");
+      const lbl = document.getElementById("lbl-year");
+      if (mode === "all") lbl.textContent = "All years";
+      else if (mode === "upto") lbl.textContent = `≤ ${state.sliderYear}`;
+      else if (mode === "exact") lbl.textContent = `Year ${state.sliderYear}`;
+      else lbl.textContent = `Nearest ${state.sliderYear}`;
+      refreshInView();
+    }
+
+    document.getElementById("sel-mode").onchange = syncYearUI;
+    document.getElementById("sel-bias").onchange = syncYearUI;
+    document.getElementById("rng-year").oninput = () => {
+      if (document.getElementById("sel-mode").value === "all") document.getElementById("sel-mode").value = "upto";
+      syncYearUI();
+    };
+    document.getElementById("btn-yr-all").onclick = () => {
+      document.getElementById("sel-mode").value = "all";
+      syncYearUI();
+    };
+    function stepYear(delta) {
+      const yrs = state.inViewYears;
+      if (!yrs.length) return;
+      const modeEl = document.getElementById("sel-mode");
+      if (modeEl.value === "all") modeEl.value = "exact";
+      const cur = parseInt(document.getElementById("rng-year").value, 10);
+      let idx = yrs.findIndex(y => y >= cur);
+      if (idx === -1) idx = yrs.length - 1;
+      const next = Math.max(0, Math.min(yrs.length - 1, idx + delta));
+      document.getElementById("rng-year").value = yrs[next];
+      syncYearUI();
+    }
+    document.getElementById("btn-yr-prev").onclick = () => stepYear(-1);
+    document.getElementById("btn-yr-next").onclick = () => stepYear(1);
+    document.getElementById("btn-ed-all").onclick = () => {
+      for (const ep of state.inViewEpochs.keys()) state.enabled.add(ep);
+      refreshInView();
+    };
+    document.getElementById("btn-ed-none").onclick = () => {
+      for (const ep of state.inViewEpochs.keys()) state.enabled.delete(ep);
+      refreshInView();
+    };
+    document.getElementById("chk-outlines").onchange = updateMapDisplay;
+    document.getElementById("chk-tiles").onchange = updateMapDisplay;
+
+    map.on("load", async () => {
+      try {
+        const [mRes, gRes] = await Promise.all([fetch("./manifest.json"), fetch("./editions.geojson")]);
+        state.manifest = await mRes.json();
+        const gj = await gRes.json();
+        state.features = gj.features || [];
+
+        const layers = state.manifest.layers || [];
+        state.layerOrder = layers.map(l => l.epoch);
+        layers.forEach(l => state.enabled.add(l.epoch));
+
+        const allY = [];
+        for (const f of state.features) {
+          if (f.properties.year != null) allY.push(Number(f.properties.year));
+          if (f.properties.imprint != null) allY.push(Number(f.properties.imprint));
+        }
+        if (allY.length) {
+          state.minYear = Math.min(...allY);
+          state.maxYear = Math.max(...allY);
+          const rng = document.getElementById("rng-year");
+          rng.min = state.minYear;
+          rng.max = state.maxYear;
+          rng.value = state.maxYear;
+          state.sliderYear = state.maxYear;
+        }
+
+        document.getElementById("hdr-title").textContent = `${state.manifest.aoi} — Edition Explorer`;
+        document.getElementById("hdr-count").textContent = `${layers.length} layers`;
+        document.getElementById("hdr-sub").textContent = `${state.features.length} quad outlines · ${state.minYear}–${state.maxYear}`;
+
+        // Mount any exported PMTiles archives present alongside the index.
+        let pmCount = 0;
+        for (const l of layers) {
+          if (!l.pmtiles) continue;
+          const sid = `pm-src-${l.epoch}`;
+          const lid = `pm-lyr-${l.epoch}`;
+          map.addSource(sid, { type: "pmtiles", url: `pmtiles://${l.pmtiles}` });
+          map.addLayer({ id: lid, type: "raster", source: sid });
+          state.tileLayers.set(l.epoch, lid);
+          pmCount += 1;
+        }
+        document.getElementById("tile-status").textContent = pmCount > 0
+          ? `${pmCount} PMTiles raster archive(s) mounted.`
+          : "Outline-only mode (run `histopo export --format pmtiles --all` to mount raster tiles).";
+
+        map.addSource("editions-src", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+        map.addLayer({
+          id: "editions-fill",
+          type: "fill",
+          source: "editions-src",
+          paint: {
+            "fill-color": [
+              "step", ["coalesce", ["get", "year"], 0],
+              "#94a3b8", 1900, "#7c3aed", 1940, "#2563eb", 1955, "#10b981", 1970, "#f59e0b", 1985, "#ec4899"
+            ],
+            "fill-opacity": pmCount > 0 ? 0.14 : 0.28,
+          },
+        });
+        map.addLayer({
+          id: "editions-line",
+          type: "line",
+          source: "editions-src",
+          paint: { "line-color": "#e6edf3", "line-width": 1.1, "line-opacity": 0.7 },
+        });
+        map.addLayer({
+          id: "editions-hover",
+          type: "line",
+          source: "editions-src",
+          layout: { visibility: "none" },
+          paint: { "line-color": "#38bdf8", "line-width": 3 },
+        });
+
+        map.on("click", "editions-fill", ev => {
+          const hits = map.queryRenderedFeatures(ev.point, { layers: ["editions-fill"] });
+          if (!hits.length) return;
+          const first = hits[0].properties;
+          const items = hits.map(h => {
+            const p = h.properties;
+            const imp = p.imprint ? ` rev ${p.imprint}` : "";
+            const link = p.url ? `<a href="${p.url}" target="_blank" rel="noopener">USGS TIF</a>` : "";
+            return `<li><span><strong>${p.epoch}</strong> (${p.year || "?"}${imp})</span>${link}</li>`;
+          }).join("");
+          new maplibregl.Popup({ maxWidth: "340px" })
+            .setLngLat(ev.lngLat)
+            .setHTML(`<strong>${first.name}</strong> <span class="muted">${first.state || ""}</span><ul class="popup-list">${items}</ul>`)
+            .addTo(map);
+        });
+        map.on("mouseenter", "editions-fill", () => { map.getCanvas().style.cursor = "pointer"; });
+        map.on("mouseleave", "editions-fill", () => { map.getCanvas().style.cursor = ""; });
+
+        if (state.manifest.bbox) {
+          const [w, s, e, n] = state.manifest.bbox;
+          map.fitBounds([[w, s], [e, n]], { padding: 24, duration: 0 });
+        }
+        map.on("moveend", refreshInView);
+        refreshInView();
+      } catch (err) {
+        document.getElementById("hdr-sub").textContent = `Load failed (${err}). Serve via HTTP (not file://).`;
+      }
+    });
+  </script>
+</body>
+</html>

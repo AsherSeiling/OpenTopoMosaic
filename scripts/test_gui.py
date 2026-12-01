@@ -244,7 +244,24 @@ class GuiTests(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/outputs?aoi=my_test_area") as resp:
                 outs = json.loads(resp.read().decode())
                 self.assertTrue(outs["exists"])
+                self.assertFalse(outs["has_web"])
                 self.assertTrue(any(p["label"] == "editions_dataset_report.pdf" for p in outs["pdfs"]))
+
+            # /web/<aoi>/... serving + HTTP Range support for FlatGeobuf/PMTiles
+            (self.work / "my_test_area" / "web").mkdir(parents=True, exist_ok=True)
+            (self.work / "my_test_area" / "web" / "index.html").write_text("<html>web</html>")
+            (self.work / "my_test_area" / "sample.pmtiles").write_bytes(b"0123456789ABCDEF")
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/outputs?aoi=my_test_area") as resp:
+                self.assertTrue(json.loads(resp.read().decode())["has_web"])
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/web/my_test_area/web/index.html") as resp:
+                self.assertEqual(resp.read().decode(), "<html>web</html>")
+            rng_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/web/my_test_area/sample.pmtiles",
+                headers={"Range": "bytes=4-7"},
+            )
+            with urllib.request.urlopen(rng_req) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(resp.read(), b"4567")
 
             ms_toml = gui.build_toml({**payload, "band": "multiscale", "remove_red_grid": True})
             self.assertIn('name = "250k"', ms_toml)

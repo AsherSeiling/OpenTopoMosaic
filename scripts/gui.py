@@ -1164,7 +1164,56 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 "pdfs": pdfs,
                 "quarantine": q_items,
                 "has_alignment": align_path.is_file(),
+                "has_web": (aoi_dir / "web" / "index.html").is_file(),
             })
+            return
+
+        if parsed.path.startswith("/web/"):
+            parts = urllib.parse.unquote(parsed.path[5:]).split("/", 1)
+            aoi_name = sanitize_name(parts[0] if parts else "")
+            rel = parts[1] if len(parts) > 1 and parts[1] else "web/index.html"
+            aoi_dir = (ctx["work"] / aoi_name).resolve()
+            target = (aoi_dir / rel).resolve()
+            if not target.is_file() or not target.is_relative_to(aoi_dir):
+                self._send_json({"error": "Web asset not found"}, 404)
+                return
+            ext = target.suffix.lower()
+            ctype = {
+                ".html": "text/html; charset=utf-8",
+                ".json": "application/json",
+                ".geojson": "application/geo+json",
+                ".fgb": "application/octet-stream",
+                ".pmtiles": "application/vnd.pmtiles",
+                ".js": "application/javascript",
+                ".css": "text/css",
+            }.get(ext, "application/octet-stream")
+            size = target.stat().st_size
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                m_r = re.match(r"bytes=(\d*)-(\d*)", rng)
+                if m_r:
+                    start = int(m_r.group(1)) if m_r.group(1) else 0
+                    end = int(m_r.group(2)) if m_r.group(2) else size - 1
+                    end = min(end, size - 1)
+                    if 0 <= start <= end < size:
+                        with target.open("rb") as fh:
+                            fh.seek(start)
+                            chunk = fh.read(end - start + 1)
+                        self.send_response(206)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
+            raw = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
 
         if parsed.path == "/api/file":
@@ -1406,13 +1455,13 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
             mode = body.get("mode") or "plan"
             allowed = (
                 "plan", "run", "blocks_plan", "blocks_run", "clean",
-                "align_check", "align_apply", "export_pmtiles", "years_audit", "bench_compare",
+                "align_check", "align_apply", "export_pmtiles", "export_web", "years_audit", "bench_compare",
             )
             if mode not in allowed:
                 self._send_json({"error": f"Unsupported mode '{mode}'"}, 400)
                 return
             binary = ctx["repo"] / "target" / "release" / "histopo"
-            if not binary.is_file() and mode in ("plan", "run", "blocks_plan", "blocks_run", "clean", "export_pmtiles"):
+            if not binary.is_file() and mode in ("plan", "run", "blocks_plan", "blocks_run", "clean", "export_pmtiles", "export_web"):
                 self._send_json({"error": f"Release binary not found at {binary}; run 'cargo build --release' first."}, 400)
                 return
             aoi_name = sanitize_name(body.get("aoi_name") or "custom_aoi")
@@ -1425,7 +1474,9 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 if body.get("prune_clipped", True):
                     cmd.append("--prune-clipped")
             elif mode == "export_pmtiles":
-                cmd = [str(binary), "export", "--config", str(cfg_path), "--format", "pmtiles"]
+                cmd = [str(binary), "export", "--config", str(cfg_path), "--format", "pmtiles", "--all"]
+            elif mode == "export_web":
+                cmd = [str(binary), "export", "--config", str(cfg_path), "--format", "web"]
             elif mode in ("align_check", "align_apply"):
                 cmd = [sys.executable, "-u", str(ctx["repo"] / "scripts" / "align_check.py"), "--config", str(cfg_path)]
                 if mode == "align_apply":

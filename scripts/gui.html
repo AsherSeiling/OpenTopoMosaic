@@ -318,7 +318,8 @@
       <div id="out-quarantine" style="display:flex; flex-direction:column; gap:6px; margin-bottom:6px;"></div>
       <div style="display:flex; flex-direction:column; gap:5px; margin-top:4px;">
         <div class="row">
-          <button id="btn-export-pmtiles" style="flex:1; font-size:11.5px;">Export PMTiles v3</button>
+          <button id="btn-export-pmtiles" style="flex:1; font-size:11.5px;">Export PMTiles</button>
+          <button id="btn-export-web" style="flex:1; font-size:11.5px;">Export Web Viewer</button>
           <button id="btn-years-audit" style="flex:1; font-size:11.5px;">Years Matrix</button>
         </div>
         <div class="row">
@@ -935,7 +936,7 @@
       const qEl = document.getElementById("out-quarantine");
       pEl.innerHTML = "";
       qEl.innerHTML = "";
-      if (!out.exists || (!out.rasters.length && !out.pdfs.length && !out.quarantine.length)) {
+      if (!out.exists || (!out.rasters.length && !out.pdfs.length && !out.quarantine.length && !out.has_web)) {
         rEl.innerHTML = '<span class="muted">No built outputs found for current AOI yet.</span>';
         return;
       }
@@ -964,6 +965,12 @@
         pmNote.className = "muted";
         pmNote.textContent = `Tiles: ${out.pmtiles.join(", ")}`;
         rEl.appendChild(pmNote);
+      }
+      if (out.has_web) {
+        const webRow = document.createElement("div");
+        webRow.style.marginTop = "4px";
+        webRow.innerHTML = `<a href="/web/${encodeURIComponent(out.aoi)}/web/index.html" target="_blank" rel="noopener" style="color:var(--accent); font-size:12px; font-weight:600; text-decoration:none;">Open Web Edition Explorer ↗</a>`;
+        rEl.appendChild(webRow);
       }
       for (const pdf of out.pdfs || []) {
         const a = document.createElement("a");
@@ -1050,6 +1057,7 @@
     document.getElementById("btn-run").onclick = () => launch("run", true);
     document.getElementById("btn-clean").onclick = () => launch("clean", true);
     document.getElementById("btn-export-pmtiles").onclick = () => launch("export_pmtiles", false);
+    document.getElementById("btn-export-web").onclick = () => launch("export_web", false);
     document.getElementById("btn-align-check").onclick = () => launch("align_check", false);
     document.getElementById("btn-align-apply").onclick = () => launch("align_apply", false);
     document.getElementById("btn-years-audit").onclick = () => launch("years_audit", true);

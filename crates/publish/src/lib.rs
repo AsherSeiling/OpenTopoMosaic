@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 pub mod shapes;
+pub mod web;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PublishedLayer {

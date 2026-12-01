@@ -87,3 +87,9 @@ seams}.shp.zip` in EPSG:4269 (GeoJSON -> ogr2ogr ESRI Shapefile .shp.zip).
   area_km2, url, built.
 - quads_all: every catalog edition in the AOI with a `used` flag.
 - seams: sheet pair, orientation, length, residue before/after/max, gap rows, colour step.
+
+## Added: web explorer & spatial index (`web.rs`, `histopo export --format web`)
+`export_web_from_layout` exports `<aoi>/web/` (from `plan.json` or combined `frames.shp.zip`):
+- `editions.geojson` & `editions.fgb` (EPSG:4326, spatially indexed FlatGeobuf + GeoJSON per `(epoch, sheet)` polygon with `scan_id`, `name`, `state`, `year`, `imprint`, `epoch`, `band`, `west/south/east/north`, `pmtiles`, `raster`, `url`).
+- `manifest.json`: AOI bbox, index paths, and per-layer metadata + relative PMTiles/COG paths.
+- `index.html` (`web_viewer.html`): standalone MapLibre GL + PMTiles viewer with viewport-synced "In-View Editions" selection box (checkboxes + z-order ↑/↓ controls + hover highlight), year slider (`all`, `<=`, `==`, and `nearest` + age bias), and click-popup inspector.
