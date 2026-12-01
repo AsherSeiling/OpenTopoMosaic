@@ -11,7 +11,7 @@ used, so rebuilding histopo mid-run is safe.
   scripts/blocks.py --state Tennessee --name tn --template configs/putnam.toml \\
       --budget-gb 34
 """
-import argparse, json, math, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse, concurrent.futures, json, math, os, re, shutil, sqlite3, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pdf_report import PdfReport  # noqa: E402
@@ -31,6 +31,7 @@ ap.add_argument("--min-free-gb", type=float, default=50.0, help="stop before a b
 ap.add_argument("--prune", action="store_true", help="delete clipped sheets after each block's mosaic (for areas whose clips do not fit, e.g. CONUS at ~80 MB/quad); default keeps them so colour/seam changes only re-run the mosaic")
 ap.add_argument("--peak-mb-per-sheet", type=float, default=180.0)
 ap.add_argument("--bin", default="target/release/histopo")
+ap.add_argument("--jobs", type=int, default=1, help="max concurrent blocks to build (overlapping downloads, clips, and COG encoding)")
 ap.add_argument("--dry-run", action="store_true")
 ap.add_argument("--plan-only", action="store_true", help="only run `histopo plan` per block (selection catalog, no downloads or build) and skip combine")
 a = ap.parse_args()
@@ -203,7 +204,13 @@ os.replace(binary + ".new", binary)
 done, configs, block_rows = [], [], []
 combine_status = "skipped"
 run_t0 = time.time()
-for i, key in enumerate(order):
+_state_lock = threading.Lock()
+_reserved_bytes = 0
+_stop_budget = False
+
+
+def _prepare_block(i, key):
+    global _reserved_bytes, _stop_budget
     cs = blocks[key]
     aoi = f"{a.name}_{key[0]:+07.2f}_{key[1]:05.2f}".replace("+", "e").replace("-", "w").replace(".", "")
     cfg = make_config(aoi, aoi_dir=f"blocks/{a.name}/aois/{aoi}")
@@ -214,33 +221,97 @@ for i, key in enumerate(order):
     json.dump({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"block": aoi},
                "geometry": {"type": "MultiPolygon", "coordinates": feats}}]}, open(os.path.join(d, "aoi.geojson"), "w"))
     need = len(cs) * a.peak_mb_per_sheet * 1e6
-    used, free = area_bytes(), free_bytes()
-    if (a.budget_gb > 0 and used + need > a.budget_gb * 1e9) or free - need < a.min_free_gb * 1e9:
-        log(f"STOP before block {i + 1}/{len(order)} {aoi}: area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB, block needs ~{need / 1e9:.1f} GB")
-        block_rows.append([aoi, len(cs), "budget_stop", "-", f"{_block_sizes.get(aoi, 0) / 1e6:.0f} MB"])
-        break
-    if a.dry_run:
-        log(f"would build {aoi} ({len(cs)} cells)")
-        configs.append(cfg)
-        block_rows.append([aoi, len(cs), "dry_run", "-", "-"])
-        continue
-    log(f"block {i + 1}/{len(order)} {aoi}: {len(cs)} cells (area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB)")
+    with _state_lock:
+        if _stop_budget:
+            return None
+        used, free = area_bytes(), free_bytes()
+        if (a.budget_gb > 0 and used + _reserved_bytes + need > a.budget_gb * 1e9) or free - _reserved_bytes - need < a.min_free_gb * 1e9:
+            log(f"STOP before block {i + 1}/{len(order)} {aoi}: area {used / 1e9:.1f} GB, free {free / 1e9:.1f} GB, block needs ~{need / 1e9:.1f} GB")
+            _stop_budget = True
+            return ("budget_stop", i, aoi, len(cs), cfg, d, need)
+        _reserved_bytes += need
+    return ("ready", i, aoi, len(cs), cfg, d, need)
+
+
+def _run_block(item):
+    global _reserved_bytes
+    _, i, aoi, n_cells, cfg, d, need = item
+    with _state_lock:
+        log(f"block {i + 1}/{len(order)} {aoi}: {n_cells} cells (area {area_bytes() / 1e9:.1f} GB, free {free_bytes() / 1e9:.1f} GB)")
     t0 = time.time()
     cmd = [binary, "plan", "--config", cfg] if a.plan_only else [binary, "run", "--config", cfg, "--resume"]
     r = subprocess.run(cmd, capture_output=True, text=True)
     dt = time.time() - t0
-    tail = [l for l in r.stdout.splitlines() if l.startswith("[")]
-    log(f"  exit {r.returncode} in {dt:.0f}s")
-    for l in tail:
-        log("    " + l[:160])
-    if r.returncode == 2:
-        log("  HARD FAILURE: " + (r.stderr.strip().splitlines() or ["?"])[-1][:300])
-        block_rows.append([aoi, len(cs), "FAILED (2)", f"{dt:.0f}s", "-"])
-        continue
-    configs.append(cfg)
-    done.append(aoi)
-    update_block_size(aoi, d)
-    block_rows.append([aoi, len(cs), f"ok ({r.returncode})", f"{dt:.0f}s", f"{_block_sizes.get(aoi, 0) / 1e6:.0f} MB"])
+    with _state_lock:
+        _reserved_bytes = max(0, _reserved_bytes - need)
+        tail = [l for l in r.stdout.splitlines() if l.startswith("[")]
+        log(f"  {aoi}: exit {r.returncode} in {dt:.0f}s")
+        for l in tail:
+            log("    " + l[:160])
+        if r.returncode == 2:
+            log("  HARD FAILURE: " + (r.stderr.strip().splitlines() or ["?"])[-1][:300])
+            return (i, aoi, n_cells, False, cfg, [aoi, n_cells, "FAILED (2)", f"{dt:.0f}s", "-"])
+        update_block_size(aoi, d)
+        return (i, aoi, n_cells, True, cfg, [aoi, n_cells, f"ok ({r.returncode})", f"{dt:.0f}s", f"{_block_sizes.get(aoi, 0) / 1e6:.0f} MB"])
+
+
+if a.dry_run:
+    for i, key in enumerate(order):
+        res = _prepare_block(i, key)
+        if res is None:
+            break
+        status, _, aoi, n_cells, cfg, _, _ = res
+        if status == "budget_stop":
+            block_rows.append([aoi, n_cells, "budget_stop", "-", f"{_block_sizes.get(aoi, 0) / 1e6:.0f} MB"])
+            break
+        log(f"would build {aoi} ({n_cells} cells)")
+        configs.append(cfg)
+        block_rows.append([aoi, n_cells, "dry_run", "-", "-"])
+else:
+    jobs = max(1, int(a.jobs))
+    results_by_idx = {}
+    if jobs == 1:
+        for i, key in enumerate(order):
+            res = _prepare_block(i, key)
+            if res is None:
+                break
+            if res[0] == "budget_stop":
+                block_rows.append([res[2], res[3], "budget_stop", "-", f"{_block_sizes.get(res[2], 0) / 1e6:.0f} MB"])
+                break
+            r = _run_block(res)
+            results_by_idx[i] = r
+    else:
+        log(f"running up to {jobs} blocks concurrently")
+        pending = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+            for i, key in enumerate(order):
+                res = _prepare_block(i, key)
+                if res is None:
+                    break
+                if res[0] == "budget_stop":
+                    results_by_idx[i] = (i, res[2], res[3], False, res[4], [res[2], res[3], "budget_stop", "-", f"{_block_sizes.get(res[2], 0) / 1e6:.0f} MB"])
+                    break
+                pending.append(ex.submit(_run_block, res))
+                # Bound concurrent in-flight blocks to `jobs` so budget checks see completed pruning.
+                while len(pending) >= jobs:
+                    done_f, not_done = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                    for fut in done_f:
+                        r = fut.result()
+                        results_by_idx[r[0]] = r
+                    pending = list(not_done)
+                    if _stop_budget:
+                        break
+                if _stop_budget:
+                    break
+            for fut in concurrent.futures.as_completed(pending):
+                r = fut.result()
+                results_by_idx[r[0]] = r
+    for i in sorted(results_by_idx):
+        _, aoi, _, ok, cfg, row = results_by_idx[i]
+        block_rows.append(row)
+        if ok:
+            configs.append(cfg)
+            done.append(aoi)
 
 if configs and not a.dry_run and not a.plan_only:
     combined = make_config(a.name, "04")

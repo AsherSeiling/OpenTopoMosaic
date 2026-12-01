@@ -119,8 +119,5 @@ Failed sheet (not in qa_accept) → Quarantine.add(id, "qa", <first failing chec
   `Match` is excluded (if exactly one is confirmed), then one Plan/Fetch/Clip/QA pass; otherwise
   counted for review (exit 1). Pruned sheets are fingerprinted from the layer COG window.
 
-## Precomputed `qa_stats` & pure-Rust reads (added)
-`check_sheet` reuses `ClippedSheet.qa_stats` when `qa_stats.white_threshold == cfg.qa.white_threshold`,
-skipping clipped raster decompression completely. Otherwise (e.g., threshold override or legacy sidecar),
-and for seam alpha checks, `raster.rs` decodes the clipped TIFF/ZSTD window directly in Rust without
-spawning `gdal_translate` subprocesses.
+## Precomputed `qa_stats`, pure-Rust padded reads, & batched rings (added)
+`check_sheet` reuses `ClippedSheet.qa_stats` when `qa_stats.white_threshold == cfg.qa.white_threshold`, skipping clipped raster decompression completely. Otherwise (e.g., threshold override or legacy sidecar), `raster::read_rgba_bsq` decodes in Rust. For seam alpha checks—including `±4 px` strips whose window overhangs a sheet edge—`raster::read_alpha_window_padded` reads overlapping TIFF chunks and zero-pads out-of-bounds pixels in Rust without falling back to `gdal_translate -projwin` subprocesses, and `run_qa` batches all pending sheets' 25-point densified neatline `to_3857` transforms once per EPSG instead of spawning `gdaltransform` per sheet.

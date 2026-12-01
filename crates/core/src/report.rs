@@ -1,18 +1,21 @@
 use crate::paths::Layout;
 use anyhow::Result;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Write `v` as pretty JSON to `<reports>/<stage>.json` (atomic rename).
 pub fn write_report<T: Serialize>(layout: &Layout, stage: &str, v: &T) -> Result<()> {
     write_json(&layout.report(stage), v)
 }
 
+static JSON_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn write_json<T: Serialize>(path: &Path, v: &T) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = JSON_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = PathBuf::from(format!("{}.tmp.{}.{}", path.display(), std::process::id(), seq));
     std::fs::write(&tmp, serde_json::to_vec_pretty(v)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())

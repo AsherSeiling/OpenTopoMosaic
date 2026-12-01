@@ -74,7 +74,7 @@ re-decoding ZSTD or writing grid patch TIFFs (`MOSAIC_VERSION = 12`). Seams also
 jog across each edge (`jog_px`).
 
 Large areas: `scripts/blocks.py` cuts a state into 1x0.5 deg blocks of 7.5' cells (one AOI each,
-pruning on, fixed colour targets, disk budget via cached `<name>_sizes.json`), then `histopo combine --blocks <cfgs>` makes one
+pruning on, fixed colour targets, `--jobs N` concurrent block runner with thread-safe disk budget via cached `<name>_sizes.json` and PID/seq-unique atomic JSON writes in `core::report::write_json`), then `histopo combine --blocks <cfgs>` makes one
 VRT over the block COGs with the seams between blocks repaired (with internal overviews on each
 patch and `<OverviewList>` delegating to block COGs; set `mosaic.combine_external_overviews = true` to
 materialize `<vrt>.ovr`), merged shapefiles and one QGIS project. Alignment vs 3DEP contours / NHD flowlines (measurement only):

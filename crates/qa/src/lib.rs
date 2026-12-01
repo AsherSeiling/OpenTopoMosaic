@@ -147,6 +147,17 @@ fn check_dir(layout: &Layout) -> Result<PathBuf> {
 }
 
 pub fn check_sheet(gdal: &Gdal, cfg: &Config, layout: &Layout, sheet: &Sheet, clipped: &ClippedSheet) -> Result<SheetQa> {
+    check_sheet_with(gdal, cfg, layout, sheet, clipped, None)
+}
+
+fn check_sheet_with(
+    gdal: &Gdal,
+    cfg: &Config,
+    layout: &Layout,
+    sheet: &Sheet,
+    clipped: &ClippedSheet,
+    projected_ring: Option<&[[f64; 2]]>,
+) -> Result<SheetQa> {
     let id = sheet.scan_id;
     let st = if let Some(pre) = clipped.qa_stats.as_ref().filter(|s| s.white_threshold == cfg.qa.white_threshold) {
         pre.clone()
@@ -178,8 +189,15 @@ pub fn check_sheet(gdal: &Gdal, cfg: &Config, layout: &Layout, sheet: &Sheet, cl
     let epsg = sheet.catalog_datum().geographic_epsg().or_else(|| clipped.file_datum.geographic_epsg());
     let (mut offset_px, mut valid_fraction) = (0.0, 0.0);
     if let (Some(epsg), Some(vb)) = (epsg, st.valid_bbox) {
-        let ring = densified_ring(&sheet.bounds, 25);
-        let t = to_3857(gdal, epsg, &ring)?;
+        let owned;
+        let t = match projected_ring {
+            Some(r) => r,
+            None => {
+                let ring = densified_ring(&sheet.bounds, 25);
+                owned = to_3857(gdal, epsg, &ring)?;
+                owned.as_slice()
+            }
+        };
         let ex0 = t.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
         let ex1 = t.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
         let ey0 = t.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
@@ -239,8 +257,8 @@ struct SeamJob<'a> {
 }
 
 /// Extract the alpha band of `clipped` for a window; returns (cols, rows, bytes).
-/// Uses direct tile-window TIFF decode when the window lies cleanly inside the raster grid,
-/// avoiding spawning `gdal_translate` and writing scratch files.
+/// Uses direct padded tile-window TIFF decode whenever geometry is known, zero-padding out-of-bounds
+/// edge pixels to match GDAL `-projwin` without spawning `gdal_translate` or scratch files.
 fn read_alpha(gdal: &Gdal, scratch_dir: &Path, tag: &str, clipped: &ClippedSheet, win: [f64; 4]) -> Result<(usize, usize, Vec<u8>)> {
     let src = PathBuf::from(&clipped.path);
     if clipped.res > 0.0 && clipped.width > 0 && clipped.height > 0 {
@@ -248,11 +266,10 @@ fn read_alpha(gdal: &Gdal, scratch_dir: &Path, tag: &str, clipped: &ClippedSheet
         let y0 = ((clipped.extent[3] - win[1]) / clipped.res).round() as i64;
         let x1 = ((win[2] - clipped.extent[0]) / clipped.res).round() as i64;
         let y1 = ((clipped.extent[3] - win[3]) / clipped.res).round() as i64;
-        if x0 >= 0 && y0 >= 0 && x1 > x0 && y1 > y0 && x1 <= clipped.width as i64 && y1 <= clipped.height as i64 {
+        if x1 > x0 && y1 > y0 {
             let (ww, wh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-            if let Ok(bsq) = histopo_core::raster::read_rgba_window_bsq(&src, x0 as usize, y0 as usize, ww, wh) {
-                let n = ww * wh;
-                return Ok((ww, wh, bsq[3 * n..4 * n].to_vec()));
+            if let Ok(alpha) = histopo_core::raster::read_alpha_window_padded(&src, x0, y0, ww, wh) {
+                return Ok((ww, wh, alpha));
             }
         }
     }
@@ -531,10 +548,37 @@ pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides
         }
     }
 
+    // Batch all densified neatline rings once per EPSG instead of spawning gdaltransform per sheet.
+    type RingBatchMap = std::collections::BTreeMap<u32, Vec<(usize, Vec<[f64; 2]>)>>;
+    let mut pre_rings: Vec<Option<Vec<[f64; 2]>>> = vec![None; todo.len()];
+    let mut ring_batches: RingBatchMap = std::collections::BTreeMap::new();
+    for (idx, (sh, c)) in todo.iter().enumerate() {
+        if let Some(epsg) = sh.catalog_datum().geographic_epsg().or_else(|| c.file_datum.geographic_epsg()) {
+            ring_batches.entry(epsg).or_default().push((idx, densified_ring(&sh.bounds, 25)));
+        }
+    }
+    for (epsg, items) in ring_batches {
+        let mut flat = Vec::with_capacity(items.len() * 100);
+        for (_, r) in &items {
+            flat.extend_from_slice(r);
+        }
+        if let Ok(out_pts) = to_3857(gdal, epsg, &flat) {
+            let mut off = 0usize;
+            for (idx, r) in items {
+                let len = r.len();
+                if off + len <= out_pts.len() {
+                    pre_rings[idx] = Some(out_pts[off..off + len].to_vec());
+                }
+                off += len;
+            }
+        }
+    }
+
     let checked: Vec<(SheetQa, ClippedSheet)> = pool(cfg)?.install(|| {
         todo.par_iter()
-            .map(|(sh, c)| {
-                let mut q = check_sheet(gdal, cfg, layout, sh, c).unwrap_or_else(|e| SheetQa {
+            .enumerate()
+            .map(|(idx, (sh, c))| {
+                let mut q = check_sheet_with(gdal, cfg, layout, sh, c, pre_rings[idx].as_deref()).unwrap_or_else(|e| SheetQa {
                     scan_id: sh.scan_id,
                     band: c.band.clone(),
                     map_name: sh.map_name.clone(),

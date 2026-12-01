@@ -32,11 +32,15 @@ fn check_chunky(dec: &mut Decoder<BufReader<File>>) -> Result<()> {
 pub fn read_rgba_bsq(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
     let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    decode_rgba_bsq_from_dec(&mut dec, path)
+}
+
+fn decode_rgba_bsq_from_dec(dec: &mut Decoder<BufReader<File>>, path: &Path) -> Result<(usize, usize, Vec<u8>)> {
     let (w, h) = dec.dimensions()?;
     if dec.colortype()? != ColorType::RGBA(8) {
         bail!("{} is not 8-bit RGBA", path.display());
     }
-    check_chunky(&mut dec)?;
+    check_chunky(dec)?;
     let (w, h) = (w as usize, h as usize);
     let n = w * h;
     let DecodingResult::U8(raw) = dec.read_image()? else {
@@ -54,6 +58,92 @@ pub fn read_rgba_bsq(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
         a_p[i] = px[3];
     }
     Ok((w, h, bsq))
+}
+
+fn bounds_from_dec(dec: &mut Decoder<BufReader<File>>, path: &Path, w: u32, h: u32) -> Result<[f64; 4]> {
+    anyhow::ensure!(w > 0 && h > 0, "empty TIFF {}", path.display());
+    if dec.get_tag_f64_vec(Tag::ModelTransformationTag).is_ok() {
+        bail!("ModelTransformationTag present in {}; use GDAL fallback", path.display());
+    }
+    let scale = dec.get_tag_f64_vec(Tag::ModelPixelScaleTag).context("missing ModelPixelScaleTag")?;
+    let tie = dec.get_tag_f64_vec(Tag::ModelTiepointTag).context("missing ModelTiepointTag")?;
+    anyhow::ensure!(scale.len() >= 2 && scale[0] > 0.0 && scale[1] > 0.0, "invalid ModelPixelScaleTag");
+    anyhow::ensure!(tie.len() >= 6, "invalid ModelTiepointTag");
+    let (sx, sy) = (scale[0], scale[1]);
+    let ulx = tie[3] - tie[0] * sx;
+    let uly = tie[4] + tie[1] * sy;
+    Ok([ulx, uly - sy * h as f64, ulx + sx * w as f64, uly])
+}
+
+/// Read dimensions, north-up GeoTIFF bounds, and 8-bit RGBA BSQ pixels in a single file open.
+pub fn read_rgba_bsq_and_bounds(path: &Path) -> Result<(usize, usize, [f64; 4], Vec<u8>)> {
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    let (w, h) = dec.dimensions()?;
+    let extent = bounds_from_dec(&mut dec, path, w, h)?;
+    let (rw, rh, bsq) = decode_rgba_bsq_from_dec(&mut dec, path)?;
+    Ok((rw, rh, extent, bsq))
+}
+
+/// Read only the alpha band (band 4) for signed window `[x0..x0+ww, y0..y0+wh]`,
+/// zero-padding any out-of-bounds pixels (matching GDAL `-projwin` behavior on nodata).
+pub fn read_alpha_window_padded(path: &Path, x0: i64, y0: i64, ww: usize, wh: usize) -> Result<Vec<u8>> {
+    anyhow::ensure!(ww > 0 && wh > 0, "empty alpha window");
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    let (w, h) = dec.dimensions()?;
+    let (wi, hi) = (w as i64, h as i64);
+    if dec.colortype()? != ColorType::RGBA(8) {
+        bail!("{} is not 8-bit RGBA", path.display());
+    }
+    check_chunky(&mut dec)?;
+    let (cw, ch) = dec.chunk_dimensions();
+    let (cw, ch) = (cw as usize, ch as usize);
+    anyhow::ensure!(cw > 0 && ch > 0, "zero TIFF chunk size");
+
+    let mut alpha = vec![0u8; ww * wh];
+    let ix0 = x0.max(0);
+    let iy0 = y0.max(0);
+    let ix1 = (x0 + ww as i64).min(wi);
+    let iy1 = (y0 + wh as i64).min(hi);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return Ok(alpha);
+    }
+
+    let (cx0, cy0, cx1, cy1) = (ix0 as usize, iy0 as usize, ix1 as usize, iy1 as usize);
+    let tiles_x = (w as usize).div_ceil(cw);
+    let tx0 = cx0 / cw;
+    let tx1 = (cx1 - 1) / cw;
+    let ty0 = cy0 / ch;
+    let ty1 = (cy1 - 1) / ch;
+    for ty in ty0..=ty1 {
+        let cy = ty * ch;
+        for tx in tx0..=tx1 {
+            let cx = tx * cw;
+            let chunk_idx = (ty * tiles_x + tx) as u32;
+            let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
+            let (dw, dh) = (dw as usize, dh as usize);
+            let DecodingResult::U8(chunk) = dec.read_chunk(chunk_idx)? else {
+                bail!("non-u8 chunk");
+            };
+            let rx0 = cx0.max(cx);
+            let rx1 = cx1.min(cx + dw);
+            let ry0 = cy0.max(cy);
+            let ry1 = cy1.min(cy + dh);
+            for yy in ry0..ry1 {
+                let sy = yy - cy;
+                let dy = (yy as i64 - y0) as usize;
+                let dst_row = &mut alpha[dy * ww..];
+                let src_row = &chunk[(sy * dw) * 4..];
+                for xx in rx0..rx1 {
+                    let sx = xx - cx;
+                    let dx = (xx as i64 - x0) as usize;
+                    dst_row[dx] = src_row[sx * 4 + 3];
+                }
+            }
+        }
+    }
+    Ok(alpha)
 }
 
 /// Read a pixel window `[x0..x0+ww, y0..y0+wh]` of an 8-bit RGBA TIFF by decoding only overlapping chunks.
@@ -486,12 +576,12 @@ pub fn write_rgba_bsq_geotiff_compressed(path: &Path, w: usize, h: usize, bsq: &
     let (r, rest) = bsq.split_at(n);
     let (g, rest) = rest.split_at(n);
     let (b, a) = rest.split_at(n);
-    let mut interleaved = Vec::with_capacity(4 * n);
-    for i in 0..n {
-        interleaved.push(r[i]);
-        interleaved.push(g[i]);
-        interleaved.push(b[i]);
-        interleaved.push(a[i]);
+    let mut interleaved = vec![0u8; 4 * n];
+    for (i, dst) in interleaved.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        dst[0] = r[i];
+        dst[1] = g[i];
+        dst[2] = b[i];
+        dst[3] = a[i];
     }
     if deflate {
         return write_rgba_geotiff(path, w, h, &interleaved, extent);
@@ -640,6 +730,41 @@ mod tests {
         let sp = read_band_boxes_u8(&path, 2, &[(3, 4, 6, 7)]).unwrap();
         assert_eq!(sp.at(4, 5), Some((100 + 4 + 5) as u8));
         assert_eq!(sp.at(5, 6), Some((100 + 5 + 6) as u8));
+    }
+
+    #[test]
+    fn padded_alpha_and_bsq_with_bounds_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pad.tif");
+        let (w, h) = (4u32, 3u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            pixels[i * 4] = (10 + i) as u8;
+            pixels[i * 4 + 1] = 20;
+            pixels[i * 4 + 2] = 30;
+            pixels[i * 4 + 3] = if i % 2 == 0 { 255 } else { 128 };
+        }
+        {
+            use tiff::encoder::colortype::RGBA8;
+            use tiff::encoder::TiffEncoder;
+            let f = File::create(&path).unwrap();
+            let mut enc = TiffEncoder::new(std::io::BufWriter::new(f)).unwrap();
+            let mut img = enc.new_image::<RGBA8>(w, h).unwrap();
+            img.encoder().write_tag(Tag::ExtraSamples, &[2u16][..]).unwrap();
+            img.encoder().write_tag(Tag::ModelPixelScaleTag, &[2.0_f64, 2.0_f64, 0.0][..]).unwrap();
+            img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0_f64, 0.0, 0.0, 100.0, 200.0, 0.0][..]).unwrap();
+            img.write_data(&pixels).unwrap();
+        }
+        let (rw, rh, ext, bsq) = read_rgba_bsq_and_bounds(&path).unwrap();
+        assert_eq!((rw, rh), (4, 3));
+        assert_eq!(ext, [100.0, 194.0, 108.0, 200.0]);
+        assert_eq!(bsq[0], 10);
+
+        let alpha = read_alpha_window_padded(&path, -1, -1, 4, 3).unwrap();
+        assert_eq!(alpha.len(), 12);
+        assert_eq!(alpha[0], 0); // (-1, -1) padded
+        assert_eq!(alpha[5], 255); // (0, 0)
+        assert_eq!(alpha[6], 128); // (1, 0)
     }
 
     #[test]

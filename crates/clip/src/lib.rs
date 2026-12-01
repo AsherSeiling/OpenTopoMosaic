@@ -563,7 +563,60 @@ fn warp_sheet(
     let mut qa_stats = None;
     let mut grid_rec = None;
     if use_raw {
-        if has_lut {
+        let mut handled_in_mem = false;
+        if let Ok((bw, bh, ext, mut bsq)) = histopo_core::raster::read_rgba_bsq_and_bounds(&warp_target) {
+            handled_in_mem = true;
+            if has_lut {
+                let lut = color_corr.as_ref().map(|c| c.build_lut());
+                let n = bw * bh;
+                let (r_p, rest) = bsq.split_at_mut(n);
+                let (g_p, rest) = rest.split_at_mut(n);
+                let (b_p, a_p) = rest.split_at_mut(n);
+                let inv_w = if bw > 1 { 2.0 / (bw as f64 - 1.0) } else { 0.0 };
+                let inv_h = if bh > 1 { 2.0 / (bh as f64 - 1.0) } else { 0.0 };
+                for y in 0..bh {
+                    let v = y as f64 * inv_h - 1.0;
+                    let row = y * bw;
+                    for x in 0..bw {
+                        let idx = row + x;
+                        if a_p[idx] == 0 {
+                            continue;
+                        }
+                        let u = x as f64 * inv_w - 1.0;
+                        let mut px = [r_p[idx], g_p[idx], b_p[idx]];
+                        if let Some(sp) = &color_plane {
+                            px = sp.apply(u, v, px);
+                        }
+                        if let Some(l) = &lut {
+                            px = l.eval_u8(px);
+                        }
+                        r_p[idx] = px[0];
+                        g_p[idx] = px[1];
+                        b_p[idx] = px[2];
+                    }
+                }
+            }
+            qa_stats = Some(histopo_core::model::analyze_rgba_bsq(&bsq, bw, bh, ctx.cfg.qa.white_threshold));
+            let mut grid_changed = false;
+            if ctx.cfg.mosaic.remove_grid {
+                match histopo_core::grid::process_bsq_in_place(ctx.gdal, &mut bsq, bw, bh, ext, zoom_m, sheet, ctx.cfg.mosaic.remove_red_grid) {
+                    Ok((rep, changed)) => {
+                        grid_changed = changed;
+                        grid_rec = Some(histopo_core::model::ClippedGridRecord {
+                            version: histopo_core::grid::GRID_VERSION,
+                            allow_red: ctx.cfg.mosaic.remove_red_grid,
+                            report: rep,
+                        });
+                    }
+                    Err(e) => tracing::warn!(sheet = id, "grid removal in clip failed, deferring to mosaic: {e:#}"),
+                }
+            }
+            if has_lut || grid_changed {
+                histopo_core::raster::write_rgba_bsq_geotiff_compressed(&warp_target, bw, bh, &bsq, ext, false)
+                    .map_err(|e| other(e.context("writing calibrated/cleaned raster")))?;
+            }
+        }
+        if !handled_in_mem && has_lut {
             let lut = color_corr.as_ref().map(|c| c.build_lut());
             histopo_core::raster::transform_uncompressed_rgba_tif(&warp_target, |u, v, px| {
                 let p = match &color_plane {
@@ -576,29 +629,6 @@ fn warp_sheet(
                 }
             })
             .map_err(|e| other(e.context("applying 3D colour LUT")))?;
-        }
-        if let Ok((rw, rh, ext)) = histopo_core::raster::read_geotiff_bounds(&warp_target) {
-            if let Ok((bw, bh, mut bsq)) = histopo_core::raster::read_rgba_bsq(&warp_target) {
-                if bw == rw as usize && bh == rh as usize {
-                    qa_stats = Some(histopo_core::model::analyze_rgba_bsq(&bsq, bw, bh, ctx.cfg.qa.white_threshold));
-                    if ctx.cfg.mosaic.remove_grid {
-                        match histopo_core::grid::process_bsq_in_place(ctx.gdal, &mut bsq, bw, bh, ext, zoom_m, sheet, ctx.cfg.mosaic.remove_red_grid) {
-                            Ok((rep, changed)) => {
-                                if changed {
-                                    histopo_core::raster::write_rgba_bsq_geotiff_compressed(&warp_target, bw, bh, &bsq, ext, false)
-                                        .map_err(|e| other(e.context("writing grid-cleaned raster")))?;
-                                }
-                                grid_rec = Some(histopo_core::model::ClippedGridRecord {
-                                    version: histopo_core::grid::GRID_VERSION,
-                                    allow_red: ctx.cfg.mosaic.remove_red_grid,
-                                    report: rep,
-                                });
-                            }
-                            Err(e) => tracing::warn!(sheet = id, "grid removal in clip failed, deferring to mosaic: {e:#}"),
-                        }
-                    }
-                }
-            }
         }
         let t_args: Vec<std::ffi::OsString> = vec![
             os("-q"),
