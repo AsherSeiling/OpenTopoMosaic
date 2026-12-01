@@ -119,7 +119,14 @@ pub fn probe_native_res(gdal: &Gdal, src: &Path, sheet: &Sheet) -> Result<(f64, 
 /// Hash of everything that determines the output except the zoom.
 pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>, force_datum: Option<&Datum>) -> String {
     let c = &cfg.clip;
-    let color = cfg.mosaic.color.enabled.then(|| (color::COLOR_VERSION, color::Standard::from_config(&cfg.mosaic.color), color::woodland_target(&cfg.mosaic.color)));
+    let color = cfg.mosaic.color.enabled.then(|| {
+        (
+            color::COLOR_VERSION,
+            color::Standard::from_config(&cfg.mosaic.color),
+            color::woodland_target(&cfg.mosaic.color),
+            color::water_target(&cfg.mosaic.color),
+        )
+    });
     let dist = (c.distortion && shift.is_none()).then_some(distortion::DISTORTION_VERSION);
     hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist))
 }
@@ -445,46 +452,62 @@ fn warp_sheet(
             Err(e) => tracing::warn!(sheet = id, "distortion check failed, georeferencing kept: {e:#}"),
         }
     }
-    // Colour correction to the fixed standard (first step after cropping, inside this warp).
+    // Colour correction parameters (measured from center 70% + margin collar before warping;
+    // applied as an in-place 2D flat-field + 33x33x33 tetrahedral 3D LUT right after gdalwarp).
     let mut color_rec = None;
+    let mut color_corr: Option<color::Correction> = None;
+    let mut color_plane: Option<color::SpatialPlane> = None;
     if ctx.cfg.mosaic.color.enabled {
         let std = color::Standard::from_config(&ctx.cfg.mosaic.color);
-        let mut px = Vec::new();
         let src_rgb_info = if src_rgb.as_path() == src && info.is_object() {
-            Some(info.clone())
+            Ok(info.clone())
         } else {
-            ctx.gdal.info_json(src_rgb.as_path()).ok()
+            ctx.gdal.info_json(src_rgb.as_path())
         };
-        let sampled = match &src_rgb_info {
-            Some(si) => color::sample_window_with_info(ctx.gdal, src_rgb.as_path(), si, 0.7, &scratch.join(format!("{id}_sample"))),
-            None => color::sample_window(ctx.gdal, src_rgb.as_path(), 0.7, &scratch.join(format!("{id}_sample"))),
-        };
-        let (anchors, note) = match sampled {
-            Ok(p) => {
-                px = p;
-                match color::measure(&px) {
-                    Some(a) => (Some(a), String::new()),
-                    None => (None, "no plausible paper colour; left unchanged".into()),
-                }
-            }
-            Err(e) => (None, format!("sampling failed: {e:#}; left unchanged")),
-        };
+        let sampled = src_rgb_info.and_then(|si| color::sample_scan_with_info(ctx.gdal, src_rgb.as_path(), &si, 0.7, &scratch.join(format!("{id}_sample"))));
         let _ = std::fs::remove_dir_all(scratch.join(format!("{id}_sample")));
-        let corr = anchors.as_ref().and_then(|a| color::fix(a, &std, color::woodland_target(&ctx.cfg.mosaic.color), &px));
-        if let Some(c) = &corr {
-            let vrt = scratch.join(format!("{id}_color.vrt"));
-            scratch_files.push(vrt.clone());
-            scratch_files.push(vrt.with_extension("lin.vrt"));
-            input = color::write_vrt(ctx.gdal, &input, Some(c), &vrt).map_err(other)?;
-        }
-        let (matrix, curve) = (corr.map(|c| c.matrix), corr.and_then(|c| c.curve));
-        let note = match corr.and_then(|c| c.tint_scale) {
-            Some(t) if note.is_empty() => format!("woodland step x{t:.2}"),
-            _ => note,
+        let (anchors, mut note, plane, corr) = match sampled {
+            Ok(scan) => match color::measure_with_collar(&scan.interior, scan.collar) {
+                Some(a) => {
+                    let plane = color::fit_spatial_plane(&scan, &a.paper);
+                    let corr = color::fix(
+                        &a,
+                        &std,
+                        color::woodland_target(&ctx.cfg.mosaic.color),
+                        color::water_target(&ctx.cfg.mosaic.color),
+                        &scan.interior,
+                    );
+                    let used_collar = scan.collar.is_some_and(|col| {
+                        (0..3).map(|i| (a.paper[i] - col[i]).powi(2)).sum::<f64>() < 1e-6
+                    });
+                    let mut tags = Vec::new();
+                    if used_collar {
+                        tags.push("collar");
+                    }
+                    if corr.as_ref().is_some_and(|c| c.has_tint) {
+                        tags.push("woodland");
+                    }
+                    if corr.as_ref().is_some_and(|c| c.has_water) {
+                        tags.push("water");
+                    }
+                    if plane.is_some() {
+                        tags.push("flat-field");
+                    }
+                    (Some(a), tags.join("+"), plane, corr)
+                }
+                None => (None, "no plausible paper colour; left unchanged".into(), None, None),
+            },
+            Err(e) => (None, format!("sampling failed: {e:#}; left unchanged"), None, None),
         };
-        if !note.is_empty() && !note.starts_with("woodland") {
+        if note.starts_with("no plausible") || note.starts_with("sampling failed") {
             tracing::warn!(sheet = id, "colour: {note}");
         }
+        if corr.is_none() && plane.is_some() && !note.is_empty() {
+            note = "flat-field".into();
+        }
+        let (matrix, curve) = (corr.as_ref().map(|c| c.matrix), corr.as_ref().and_then(|c| c.curve));
+        color_plane = plane;
+        color_corr = corr;
         color_rec = Some(color::SheetColor { scan_id: id, anchors, matrix, curve, note });
     }
 
@@ -493,6 +516,12 @@ fn warp_sheet(
     let final_path = ctx.layout.clipped_path(band, id);
     let tmp = dir.join(format!("{id}.tmp.tif"));
     let r = format!("{:.12}", geom::zoom_res(zoom));
+    let has_lut = color_corr.is_some() || color_plane.is_some();
+    let warp_target = if has_lut { dir.join(format!("{id}.raw.tmp.tif")) } else { tmp.clone() };
+    if has_lut {
+        scratch_files.push(warp_target.clone());
+    }
+    let threads_opt = format!("NUM_THREADS={}", ctx.cfg.clip.threads_per_job.max(1));
     let mut args: Vec<std::ffi::OsString> = vec![
         os("-overwrite"),
         os("-q"),
@@ -512,22 +541,53 @@ fn warp_sheet(
         os("-dstalpha"),
         os("-multi"),
         os("-wo"),
-        os(&format!("NUM_THREADS={}", ctx.cfg.clip.threads_per_job.max(1))),
+        os(&threads_opt),
         os("-co"),
-        os("COMPRESS=ZSTD"),
-        os("-co"),
-        os("PREDICTOR=2"),
+        os(if has_lut { "COMPRESS=NONE" } else { "COMPRESS=ZSTD" }),
         os("-co"),
         os("TILED=YES"),
         os("-co"),
         os("BIGTIFF=IF_SAFER"),
-        input.as_os_str().into(),
-        tmp.as_os_str().into(),
     ];
+    if !has_lut {
+        args.extend([os("-co"), os("PREDICTOR=2")]);
+    }
+    args.extend([input.as_os_str().into(), warp_target.as_os_str().into()]);
     if order > 0 {
         args.splice(0..0, [os("-order"), os(&order.to_string())]);
     }
     ctx.gdal.run("gdalwarp", &args).map_err(WarpError::Warp)?;
+    if has_lut {
+        let lut = color_corr.as_ref().map(|c| c.build_lut());
+        histopo_core::raster::transform_uncompressed_rgba_tif(&warp_target, |u, v, px| {
+            let p = match &color_plane {
+                Some(sp) => sp.apply(u, v, px),
+                None => px,
+            };
+            match &lut {
+                Some(l) => l.eval_u8(p),
+                None => p,
+            }
+        })
+        .map_err(|e| other(e.context("applying 3D colour LUT")))?;
+        let t_args: Vec<std::ffi::OsString> = vec![
+            os("-q"),
+            os("-co"),
+            os("COMPRESS=ZSTD"),
+            os("-co"),
+            os("PREDICTOR=2"),
+            os("-co"),
+            os("TILED=YES"),
+            os("-co"),
+            os("BIGTIFF=IF_SAFER"),
+            os("-co"),
+            os(&threads_opt),
+            warp_target.as_os_str().into(),
+            tmp.as_os_str().into(),
+        ];
+        ctx.gdal.run("gdal_translate", &t_args).map_err(WarpError::Warp)?;
+        let _ = std::fs::remove_file(&warp_target);
+    }
     std::fs::rename(&tmp, &final_path).map_err(|e| other(e.into()))?;
 
     let (w, h, extent) = if let Ok((tw, th, ext)) = histopo_core::raster::read_geotiff_bounds(&final_path) {

@@ -1,38 +1,67 @@
 //! Colour correction to a fixed standard: the colours of the USGS "Topographic Map Symbols"
-//! sheet (white paper, black line work, woodland tint), not to the other sheets of a layer.
-//! Applied in the clip stage, as the first step after cropping: the raw scan is sampled (centre
-//! window, so collar and scanner border are excluded), paper, ink and woodland are measured, and
-//! each sheet gets
-//!   1. white balance: per-channel gains that make its paper neutral;
-//!   2. woodland hue: a small capped cross-channel term moving its woodland tint towards the
-//!      standard's (paper and ink stay fixed), so faded yellow or over-strong green woodland
-//!      prints all read as one green;
-//!   3. a brightness curve: paper -> standard white, ink -> standard black, slope 1 at paper
-//!      so light tints keep their strength (perceptual, not a hard linear stretch).
+//! sheet (white paper, black line work, woodland tint, and cyan water), not relative to
+//! neighbouring sheets of a layer. Applied in the clip stage: the raw scan is sampled (interior
+//! 70% window plus margin collar strips), paper, ink, woodland, and water are measured, an
+//! optional low-order 2D spatial paper flat-field removes illumination gradients, and a smooth
+//! 33x33x33 tetrahedral 3D LUT calibrates:
+//!   1. white balance & tonal curve: paper -> neutral standard white, neutral black linework ->
+//!      standard black (faint prints protected against over-darkening), slope 1 at paper;
+//!   2. woodland hue-cone & chroma calibration -> standard woodland tint;
+//!   3. water hue-cone & chroma calibration -> standard USGS water cyan-blue;
 //!
-//! Steps 1-2 are one affine matrix, step 3 a 256-entry LUT; both are VRTs read by the clip
-//! gdalwarp (no extra pass). Water is measured for the report only.
+//! Leaving brown contours, red highways, and intermediate shading untouched.
 
 use anyhow::{Context, Result};
 use crate::Gdal;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Bump when the measurement or curve recipe changes.
-pub const COLOR_VERSION: u32 = 19;
+/// Bump when the measurement or LUT calibration recipe changes.
+pub const COLOR_VERSION: u32 = 22;
 
-/// Long side of the sample image (px). Nearest-neighbour, so thin ink lines keep their colour.
-const SAMPLE_PX: u32 = 1536;
-/// A colour cluster must hold at least this share of the opaque pixels to count as a peak.
+/// Long side of the sample grid (px). Nearest-neighbour, so thin ink lines keep their colour.
+const SAMPLE_PX: u32 = 1600;
+/// A colour cluster must hold at least this share of opaque pixels to count as a dense peak.
 const PEAK_SHARE: f64 = 0.02;
 /// Share of opaque pixels that must be water-coloured for a water anchor.
 const WATER_SHARE: f64 = 0.001;
-/// Minimum share of the sample for the sparse-paper cluster (forested sheets).
-const SPARSE_SHARE: f64 = 0.003;
-/// Minimum share of woodland-coloured pixels for the scattered-woodland tint.
+/// Minimum share of opaque pixels for crisp neutral-clearing paper.
+const NEUTRAL_SPARSE_SHARE: f64 = 0.0005;
+/// Minimum share of opaque pixels for the fallback paper tier.
+const SPARSE_SHARE: f64 = 0.001;
+/// Minimum share of woodland-coloured pixels for a woodland tint anchor.
 const TINT_SPARSE_SHARE: f64 = 0.005;
 
 pub type Rgb = [f64; 3];
+
+/// Interior samples + optional margin collar paper + downsampled full grid for spatial flattening.
+#[derive(Debug, Clone)]
+pub struct ScanSample {
+    pub interior: Vec<[u8; 3]>,
+    pub collar: Option<Rgb>,
+    pub grid_w: usize,
+    pub grid_h: usize,
+    pub full: Vec<[u8; 3]>,
+}
+
+/// Low-order 2D linear illumination plane over normalized sheet coords `(u, v) in [-1, 1]^2`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct SpatialPlane {
+    pub center: Rgb,
+    pub dx: Rgb,
+    pub dy: Rgb,
+}
+
+impl SpatialPlane {
+    /// Flatten local scanner illumination/vignetting drift back towards the global paper tone.
+    pub fn apply(&self, u: f64, v: f64, rgb: [u8; 3]) -> [u8; 3] {
+        [0, 1, 2].map(|c| {
+            let local = (self.center[c] + self.dx[c] * u + self.dy[c] * v).clamp(120.0, 265.0);
+            let ratio = (self.center[c] / local).clamp(0.85, 1.18);
+            (rgb[c] as f64 * ratio).round().clamp(0.0, 255.0) as u8
+        })
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Anchors {
@@ -51,10 +80,10 @@ pub struct Anchors {
 pub struct SheetColor {
     pub scan_id: u64,
     pub anchors: Option<Anchors>,
-    /// Affine colour transform applied to the sheet (None = unchanged).
+    /// Linear white-balance matrix summary applied to the sheet (None = unchanged).
     #[serde(default)]
     pub matrix: Option<Matrix>,
-    /// Brightness curve applied after the matrix (None = none).
+    /// Brightness curve applied after white balance (None = none).
     #[serde(default)]
     pub curve: Option<Curve>,
     pub note: String,
@@ -78,6 +107,10 @@ pub struct Standard {
 }
 
 pub const USGS_STANDARD: Standard = Standard { paper: [255.0, 255.0, 255.0], ink: [35.0, 31.0, 32.0] };
+/// Woodland tint of the USGS symbol sheet (sampled from the published PDF).
+pub const USGS_WOODLAND: Rgb = [236.0, 245.0, 233.0];
+/// Standard USGS hydrography water tint (legible sky cyan-blue matching clean quads).
+pub const USGS_WATER: Rgb = [208.0, 240.0, 248.0];
 
 impl Standard {
     /// The USGS standard with optional overrides from `[mosaic.color]`.
@@ -87,134 +120,79 @@ impl Standard {
     }
 }
 
+/// Woodland target from `[mosaic.color]`: `tint` if set, else the symbol sheet's woodland
+/// with its depth below white scaled by `tint_strength` (0 = no woodland step).
+pub fn woodland_target(cfg: &crate::config::ColorConfig) -> Option<Rgb> {
+    if let Some(t) = cfg.tint {
+        return Some(t.map(|v| v as f64));
+    }
+    (cfg.tint_strength > 0.0).then(|| USGS_WOODLAND.map(|v| 255.0 - cfg.tint_strength * (255.0 - v)))
+}
+
+/// Water target from `[mosaic.color]`: `water` override if set, else [`USGS_WATER`].
+pub fn water_target(cfg: &crate::config::ColorConfig) -> Option<Rgb> {
+    Some(cfg.water.map(|c| c.map(|v| v as f64)).unwrap_or(USGS_WATER))
+}
+
 fn lum(c: &Rgb) -> f64 {
     0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
-}
-
-/// Green to yellow-green: much more green than blue, green not well below red. Excludes
-/// water (blue), pinks/reds, browns and yellowed paper (too little chroma).
-fn woodland(c: &Rgb) -> bool {
-    c[1] - c[2] > 40.0 && c[1] >= c[0] - 15.0
-}
-
-/// Any woodland shade after white balance: green clearly above blue and not below red
-/// (looser than `woodland`, which picks the anchor peak).
-fn woodland_like(c: &Rgb) -> bool {
-    c[1] - c[2] > 20.0 && c[1] >= c[0] - 5.0 && lum(c) > 120.0
-}
-
-/// Water fill: clearly more blue and green than red, and light (not ink, line work or dark
-/// blue-green print).
-fn is_water(c: &Rgb) -> bool {
-    c[2] - c[0] > 20.0 && c[1] - c[0] > 20.0 && lum(c) > 170.0
 }
 
 fn chroma(c: &Rgb) -> f64 {
     c.iter().cloned().fold(f64::MIN, f64::max) - c.iter().cloned().fold(f64::MAX, f64::min)
 }
 
-/// Pale woodland green: the brightest large cluster on mostly forested sheets.
-fn pale_green(c: &Rgb) -> bool {
-    c[1] - c[0] > 10.0 && c[1] - c[2] > 40.0
-}
-
-/// Plausible paper peak: near neutral (yellowed paper allowed: red ~ green, blue lower), not
-/// pale woodland green.
-fn paper_like(c: &Rgb) -> bool {
-    chroma(c) < 70.0 && !pale_green(c) && !cyan(c)
-}
-
-/// Lake / water fill tone: red clearly below both green and blue (paper never is).
-fn cyan(c: &Rgb) -> bool {
-    c[1] - c[0] > 20.0 && c[2] - c[0] > 20.0
-}
-
-/// Fallback paper when no histogram peak qualifies (noisy scans spread paper over many bins,
-/// or strongly yellowed paper): median of the brightest 5% of pixels. Yellowing up to a
-/// chroma of 90 is accepted here, since that is exactly what the correction should remove.
-fn paper_fallback(px: &[[u8; 3]]) -> Option<Rgb> {
-    let mut ls: Vec<(f64, usize)> = px.iter().enumerate().map(|(i, p)| (lum(&[p[0] as f64, p[1] as f64, p[2] as f64]), i)).collect();
-    let k = (px.len() / 20).max(1);
-    let n = ls.len();
-    ls.select_nth_unstable_by(n - k, |a, b| a.0.total_cmp(&b.0));
-    let top = &ls[n - k..];
-    let c = [0, 1, 2].map(|ch| median(top.iter().map(|&(_, i)| px[i][ch] as f64).collect()));
-    let (c, _) = refine(px, c, 20.0);
-    (chroma(&c) < 90.0 && !pale_green(&c) && !cyan(&c)).then_some(c)
-}
-
-/// Paper on mostly forested sheets, where paper (clearings, roads) is under `PEAK_SHARE`
-/// and the bright-pixel fallback lands in pale woodland: the brightest cluster of
-/// paper-like pixels holding at least `SPARSE_SHARE` of the sample, refined over those
-/// pixels only so it cannot drift into the green.
-fn paper_sparse(px: &[[u8; 3]]) -> Option<Rgb> {
-    let cand: Vec<[u8; 3]> = px
-        .iter()
-        .copied()
-        .filter(|p| {
-            let c = [p[0] as f64, p[1] as f64, p[2] as f64];
-            lum(&c) > 150.0 && paper_like(&c)
-        })
-        .collect();
-    let min = ((px.len() as f64 * SPARSE_SHARE) as usize).max(20);
-    if cand.len() < min {
-        return None;
-    }
-    let mut hist = vec![0usize; 4096];
-    for p in &cand {
-        hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
-    }
-    let centre = |i: usize| -> Rgb { [((i >> 8) * 16 + 8) as f64, (((i >> 4) & 15) * 16 + 8) as f64, ((i & 15) * 16 + 8) as f64] };
-    let best = (0..4096).filter(|&i| hist[i] >= min).map(centre).filter(paper_like).max_by(|a, b| lum(a).total_cmp(&lum(b)))?;
-    let (c, n) = refine(&cand, best, 20.0);
-    (n >= min && paper_like(&c)).then_some(c)
-}
-
-/// Woodland tint on sheets with scattered woodland (no single histogram bin reaches
-/// `PEAK_SHARE`, typically saturated green patches): the modal colour of the woodland
-/// pixels that are clearly greener than the sheet's own paper (so a yellowed paper cast does
-/// not count), refined over those pixels only.
-fn tint_sparse(px: &[[u8; 3]], paper: &Rgb, ink: &Rgb) -> Option<Rgb> {
-    let pgb = paper[1] - paper[2];
-    let cand: Vec<[u8; 3]> = px
-        .iter()
-        .copied()
-        .filter(|p| {
-            let c = [p[0] as f64, p[1] as f64, p[2] as f64];
-            woodland(&c) && c[1] - c[2] > pgb + 25.0 && dist2(&c, paper) > 400.0 && lum(&c) > lum(ink) + 40.0
-        })
-        .collect();
-    let min = ((px.len() as f64 * TINT_SPARSE_SHARE) as usize).max(20);
-    if cand.len() < min {
-        return None;
-    }
-    let mut hist = vec![0usize; 4096];
-    for p in &cand {
-        hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
-    }
-    let bin = (0..4096).max_by_key(|&i| hist[i])?;
-    let start = [((bin >> 8) * 16 + 8) as f64, (((bin >> 4) & 15) * 16 + 8) as f64, ((bin & 15) * 16 + 8) as f64];
-    let (c, n) = refine(&cand, start, 16.0);
-    (n * 4 >= min && woodland(&c) && dist2(&c, paper) > 300.0).then_some(c)
-}
-
 fn dist2(a: &Rgb, b: &Rgb) -> f64 {
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
 
-/// Mean-shift refine of a colour towards the local density peak (uniformly strided above 100k px).
-fn refine(px: &[[u8; 3]], mut c: Rgb, radius: f64) -> (Rgb, usize) {
-    let step = (px.len() / 100_000).max(1);
+/// Strict paper-plausibility predicate for an interior cluster/pixel above `lum_floor`:
+/// rejects woodland greens, cyan water (even on yellowed sheets where B is depressed), and
+/// contour-contaminated midtones well below sheet brightness.
+fn paper_like(c: &Rgb, lum_floor: f64, max_chroma: f64) -> bool {
+    if lum(c) < lum_floor || chroma(c) >= max_chroma {
+        return false;
+    }
+    if c[1] - c[0] > 22.0 || (c[2] - c[0] > 14.0 && c[1] - c[0] > 10.0) || c[2] - c[0] > 20.0 {
+        return false;
+    }
+    // Pale woodland (green > red + 8.5 and green well above blue) is not paper.
+    !(c[1] - c[0] > 8.5 && c[1] - c[2] > 28.0)
+}
+
+/// Woodland pixel classifier in paper-normalized WB space (`paper = [255, 255, 255]`).
+fn is_woodland_wb(wb: &Rgb) -> bool {
+    let l = lum(wb);
+    if l <= 120.0 || dist2(wb, &[255.0; 3]) <= 140.0 {
+        return false;
+    }
+    let strong_yg = wb[1] - wb[2] > 22.0 && wb[1] >= wb[0] - 5.0 && (wb[1] - wb[0] > 4.0 || wb[1] - wb[2] > 35.0);
+    let pale_mint = wb[1] - wb[0] > 10.0 && wb[1] - wb[2] > 8.0;
+    strong_yg || pale_mint
+}
+
+/// Water pixel classifier in paper-normalized WB space (`paper = [255, 255, 255]`):
+/// invariant to yellowed scans where raw B-R is small.
+fn is_water_wb(wb: &Rgb) -> bool {
+    lum(wb) > 120.0 && wb[2] - wb[0] > 16.0 && wb[1] - wb[0] > 9.0 && wb[2] >= wb[1] - 12.0
+}
+
+/// Mean-shift refine towards the local density peak over a candidate slice (strided above 100k px).
+fn refine_f64(pts: &[Rgb], mut c: Rgb, radius: f64) -> (Rgb, usize) {
+    if pts.is_empty() {
+        return (c, 0);
+    }
+    let step = (pts.len() / 100_000).max(1);
+    let r2 = radius * radius;
     let mut n = 0;
     for _ in 0..4 {
         let mut sum = [0.0; 3];
         n = 0;
-        for p in px.iter().step_by(step) {
-            let q = [p[0] as f64, p[1] as f64, p[2] as f64];
-            if dist2(&q, &c) <= radius * radius {
-                for i in 0..3 {
-                    sum[i] += q[i];
-                }
+        for q in pts.iter().step_by(step) {
+            if dist2(q, &c) <= r2 {
+                sum[0] += q[0];
+                sum[1] += q[1];
+                sum[2] += q[2];
                 n += 1;
             }
         }
@@ -226,71 +204,426 @@ fn refine(px: &[[u8; 3]], mut c: Rgb, radius: f64) -> (Rgb, usize) {
     (c, n * step)
 }
 
-/// Measure the anchors of a set of opaque RGB pixels. None if there are too few pixels or no
-/// plausible paper colour.
+fn percentile_lum(px: &[[u8; 3]], pct: f64) -> f64 {
+    let step = (px.len() / 100_000).max(1);
+    let mut ls: Vec<f64> = px.iter().step_by(step).map(|p| lum(&p.map(|v| v as f64))).collect();
+    if ls.is_empty() {
+        return 0.0;
+    }
+    let idx = (((ls.len() - 1) as f64 * pct.clamp(0.0, 1.0)).round() as usize).min(ls.len() - 1);
+    *ls.select_nth_unstable_by(idx, f64::total_cmp).1
+}
+
+/// Extract printed margin paper from the outer collar strips of a full scan grid (`2.5%..6.5%`
+/// inset along the middle 70% of each border). Rejects black scanner margins and dark text;
+/// tolerates mild scanner green/cyan casts when at least 2 (or 3 for strong casts) borders agree.
+pub fn extract_collar_paper(grid_w: usize, grid_h: usize, full: &[[u8; 3]]) -> Option<Rgb> {
+    if grid_w < 32 || grid_h < 32 || full.len() != grid_w * grid_h {
+        return None;
+    }
+    let x0 = (grid_w * 15) / 100;
+    let x1 = (grid_w * 85) / 100;
+    let y0 = (grid_h * 15) / 100;
+    let y1 = (grid_h * 85) / 100;
+    let strip_boxes = [
+        (x0, (grid_h * 25) / 1000, x1, (grid_h * 65) / 1000),
+        (x0, (grid_h * 935) / 1000, x1, (grid_h * 975) / 1000),
+        ((grid_w * 25) / 1000, y0, (grid_w * 65) / 1000, y1),
+        ((grid_w * 935) / 1000, y0, (grid_w * 975) / 1000, y1),
+    ];
+
+    let mut strip_meds: Vec<Rgb> = Vec::new();
+    for (sx0, sy0, sx1, sy1) in strip_boxes {
+        let mut bright: Vec<(f64, Rgb)> = Vec::new();
+        for yy in sy0..sy1.min(grid_h) {
+            let row = &full[yy * grid_w..yy * grid_w + grid_w];
+            for px in &row[sx0..sx1.min(grid_w)] {
+                let c = px.map(|v| v as f64);
+                let l = lum(&c);
+                if l >= 140.0 {
+                    bright.push((l, c));
+                }
+            }
+        }
+        if bright.len() < 40 {
+            continue;
+        }
+        let cut_idx = (bright.len() * 70) / 100;
+        bright.select_nth_unstable_by(cut_idx, |a, b| a.0.total_cmp(&b.0));
+        let top = &bright[cut_idx..];
+        let med = [0, 1, 2].map(|ch| median(top.iter().map(|(_, c)| c[ch]).collect()));
+        if lum(&med) >= 155.0 && chroma(&med) < 75.0 && med[1] - med[0] <= 38.0 && med[2] - med[0] <= 30.0 {
+            strip_meds.push(med);
+        }
+    }
+    if strip_meds.len() < 2 {
+        return None;
+    }
+    let out = [0, 1, 2].map(|ch| median(strip_meds.iter().map(|m| m[ch]).collect()));
+    // Strong green/cyan casts (G - R > 24) require >= 3 consistent borders so uncropped woodland/ocean cannot mimic a collar.
+    if out[1] - out[0] > 24.0 && strip_meds.len() < 3 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Measure the anchors of opaque RGB pixels without a collar fallback.
 pub fn measure(px: &[[u8; 3]]) -> Option<Anchors> {
+    measure_with_collar(px, None)
+}
+
+/// Measure paper, ink, woodland tint, and water anchors from interior pixels plus an optional
+/// physical collar paper prior (rescues 99% forested / 99% ocean quads where interior clearings
+/// are below threshold). None if too few samples or no plausible paper colour.
+pub fn measure_with_collar(px: &[[u8; 3]], collar: Option<Rgb>) -> Option<Anchors> {
     if px.len() < 1000 {
         return None;
     }
-    // Coarse 3-D histogram, 16 levels per channel.
-    let mut hist = vec![0usize; 4096];
-    for p in px {
-        hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
-    }
-    let min = (px.len() as f64 * PEAK_SHARE) as usize;
-    let centre = |i: usize| -> Rgb { [((i >> 8) * 16 + 8) as f64, (((i >> 4) & 15) * 16 + 8) as f64, ((i & 15) * 16 + 8) as f64] };
-    let peaks: Vec<(Rgb, usize)> = (0..4096).filter(|&i| hist[i] >= min).map(|i| (centre(i), hist[i])).collect();
+    let lum_p98 = percentile_lum(px, 0.98);
+    let lum_floor = (lum_p98 - 22.0).max(140.0);
 
-    // Paper: the brightest paper-like peak, else the bright-pixel fallback.
-    let peak = peaks.iter().map(|p| p.0).filter(|c| paper_like(c) && lum(c) >= 140.0).max_by(|a, b| lum(a).total_cmp(&lum(b))).map(|c| refine(px, c, 20.0).0).filter(|c| paper_like(c) && lum(c) >= 140.0);
-    let paper = peak.or_else(|| paper_fallback(px)).or_else(|| paper_sparse(px))?;
+    // Tier 1: Crisp near-neutral bright clearings (down to 0.05%) — strict chroma < 12 excludes
+    // pale cyan lake fills (e.g. [237, 252, 252]) that would otherwise add a warm peach cast.
+    let neut_floor = (lum_p98 - 18.0).max(160.0);
+    let neut_cand: Vec<(u8, u8, u8, Rgb)> = px
+        .iter()
+        .filter_map(|p| {
+            let c = p.map(|v| v as f64);
+            (chroma(&c) < 12.0 && lum(&c) >= neut_floor && c[1] - c[0] <= 10.0 && c[2] - c[0] <= 10.0)
+                .then_some((p[0], p[1], p[2], c))
+        })
+        .collect();
+    let mut paper: Option<Rgb> = None;
+    let neut_min = ((px.len() as f64 * NEUTRAL_SPARSE_SHARE) as usize).max(60);
+    if neut_cand.len() >= neut_min {
+        let mut hist = vec![0usize; 4096];
+        for &(r, g, b, _) in &neut_cand {
+            hist[((r as usize >> 4) << 8) | ((g as usize >> 4) << 4) | (b as usize >> 4)] += 1;
+        }
+        let bin_min = (neut_cand.len() / 20).max(30);
+        let centre = |i: usize| -> Rgb { [((i >> 8) * 16 + 8) as f64, (((i >> 4) & 15) * 16 + 8) as f64, ((i & 15) * 16 + 8) as f64] };
+        let best_bin = (0..4096)
+            .filter(|&i| hist[i] >= bin_min)
+            .max_by(|&a, &b| lum(&centre(a)).total_cmp(&lum(&centre(b))));
+        let seed = match best_bin {
+            Some(bin) => {
+                let mut sum = [0.0; 3];
+                let mut n = 0.0_f64;
+                for &(r, g, b, c) in &neut_cand {
+                    if (((r as usize >> 4) << 8) | ((g as usize >> 4) << 4) | (b as usize >> 4)) == bin {
+                        sum[0] += c[0];
+                        sum[1] += c[1];
+                        sum[2] += c[2];
+                        n += 1.0;
+                    }
+                }
+                sum.map(|v| v / n.max(1.0))
+            }
+            None => [0, 1, 2].map(|ch| median(neut_cand.iter().map(|x| x.3[ch]).collect())),
+        };
+        let neut_pts: Vec<Rgb> = neut_cand.into_iter().map(|x| x.3).collect();
+        let (refined, _) = refine_f64(&neut_pts, seed, 9.0);
+        if lum(&refined) >= lum_floor {
+            paper = Some(refined);
+        }
+    }
+
+    // Tier 2: Dense (>= 2%) histogram peak passing strict paper_like, refined ONLY inside paper_like
+    // pixels with tight radius 9.0 so nearby large water/woodland peaks cannot drag paper down.
+    if paper.is_none() {
+        let mut hist = vec![0usize; 4096];
+        for p in px {
+            hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
+        }
+        let min_peak = (px.len() as f64 * PEAK_SHARE) as usize;
+        let centre = |i: usize| -> Rgb { [((i >> 8) * 16 + 8) as f64, (((i >> 4) & 15) * 16 + 8) as f64, ((i & 15) * 16 + 8) as f64] };
+        let mut cand_peaks: Vec<Rgb> = (0..4096)
+            .filter(|&i| hist[i] >= min_peak)
+            .map(centre)
+            .filter(|c| paper_like(c, lum_floor, 75.0))
+            .collect();
+        cand_peaks.sort_by(|a, b| lum(b).total_cmp(&lum(a)));
+        if !cand_peaks.is_empty() {
+            let pl_pts: Vec<Rgb> = px.iter().map(|p| p.map(|v| v as f64)).filter(|c| paper_like(c, lum_floor, 75.0)).collect();
+            for seed in cand_peaks {
+                let (refined, n) = refine_f64(&pl_pts, seed, 9.0);
+                if n * 2 >= min_peak && paper_like(&refined, lum_floor, 75.0) {
+                    paper = Some(refined);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Tier 3: Physical collar paper from outer printed margin when interior clearings are scarce/obscured.
+    if paper.is_none() {
+        if let Some(c) = collar {
+            if lum(&c) >= 150.0 && chroma(&c) < 75.0 && c[1] - c[0] <= 38.0 && c[2] - c[0] <= 30.0 {
+                paper = Some(c);
+            }
+        }
+    }
+
+    // Tier 4: Brightest 20% of interior paper-like pixels (handles noisy or sparse yellowed scans).
+    if paper.is_none() {
+        let mut pl: Vec<(f64, Rgb)> = px
+            .iter()
+            .filter_map(|p| {
+                let c = p.map(|v| v as f64);
+                paper_like(&c, lum_floor, 85.0).then_some((lum(&c), c))
+            })
+            .collect();
+        let min_sp = ((px.len() as f64 * SPARSE_SHARE) as usize).max(50);
+        if pl.len() >= min_sp {
+            let cut = (pl.len() * 80) / 100;
+            pl.select_nth_unstable_by(cut, |a, b| a.0.total_cmp(&b.0));
+            let top = &pl[cut..];
+            let med = [0, 1, 2].map(|ch| median(top.iter().map(|(_, c)| c[ch]).collect()));
+            let pts: Vec<Rgb> = pl.into_iter().map(|(_, c)| c).collect();
+            let (refined, _) = refine_f64(&pts, med, 10.0);
+            if paper_like(&refined, lum_floor, 85.0) {
+                paper = Some(refined);
+            }
+        }
+    }
+
+    let paper = paper?;
     if lum(&paper) < 140.0 {
         return None;
     }
 
-    // Ink: mean of the darkest 1%.
-    let mut ls: Vec<(f64, usize)> = px.iter().enumerate().map(|(i, p)| (lum(&[p[0] as f64, p[1] as f64, p[2] as f64]), i)).collect();
-    let k = (px.len() / 100).max(1);
-    ls.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
-    let mut ink = [0.0; 3];
-    for &(_, i) in &ls[..k] {
-        for c in 0..3 {
-            ink[c] += px[i][c] as f64 / k as f64;
+    // Paper-normalize all samples so ink, woodland, and water classification is invariant to yellowed
+    // or scanner-cast paper.
+    let g_norm = paper.map(|p| (255.0 / p.max(1.0)).clamp(0.55, 1.85));
+    let to_wb = |p: &[u8; 3]| -> Rgb { [p[0] as f64 * g_norm[0], p[1] as f64 * g_norm[1], p[2] as f64 * g_norm[2]] };
+
+    // Ink: darkest ~1% of pixels, preferring near-neutral dark linework when available so dark forest
+    // or brown contours do not pollute black-point neutralization.
+    let mut dark_neut: Vec<(f64, [u8; 3])> = Vec::new();
+    let mut all_ls: Vec<(f64, usize)> = Vec::with_capacity(px.len());
+    for (i, p) in px.iter().enumerate() {
+        let wb = to_wb(p);
+        let l = lum(&wb);
+        all_ls.push((l, i));
+        if l < 145.0 && chroma(&wb) < 40.0 {
+            dark_neut.push((l, *p));
         }
     }
+    let neut_ink_min = (px.len() / 1000).max(50);
+    let ink = if dark_neut.len() >= neut_ink_min && px.len() >= 1000 {
+        let k = ((px.len() * 15) / 1000).min(dark_neut.len()).max(1);
+        dark_neut.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
+        let mut sum = [0.0; 3];
+        for &(_, p) in &dark_neut[..k] {
+            for c in 0..3 {
+                sum[c] += p[c] as f64 / k as f64;
+            }
+        }
+        sum
+    } else {
+        let k = (px.len() / 100).max(1);
+        all_ls.select_nth_unstable_by(k - 1, |a, b| a.0.total_cmp(&b.0));
+        let mut sum = [0.0; 3];
+        for &(_, i) in &all_ls[..k] {
+            for c in 0..3 {
+                sum[c] += px[i][c] as f64 / k as f64;
+            }
+        }
+        sum
+    };
 
-    // Tint: largest woodland-coloured peak (green to yellow-green; old scans and inks drift
-    // towards yellow) that is not the paper.
-    let tint = peaks
-        .iter()
-        .filter(|(c, _)| woodland(c) && dist2(c, &paper) > 400.0 && lum(c) > lum(&ink) + 40.0)
-        .max_by_key(|p| p.1)
-        .map(|p| refine(px, p.0, 16.0))
-        .filter(|(c, n)| *n >= min && woodland(c) && dist2(c, &paper) > 300.0)
-        .map(|(c, _)| c)
-        .or_else(|| tint_sparse(px, &paper, &ink));
+    // Woodland tint (paper-normalized green / yellow-green cluster).
+    let wood_min = ((px.len() as f64 * TINT_SPARSE_SHARE) as usize).max(20);
+    let wood_raw: Vec<[u8; 3]> = px.iter().copied().filter(|p| is_woodland_wb(&to_wb(p))).collect();
+    let tint = if wood_raw.len() >= wood_min {
+        let mut hist = vec![0usize; 4096];
+        for p in &wood_raw {
+            hist[((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)] += 1;
+        }
+        let bin = (0..4096).max_by_key(|&i| hist[i]).unwrap_or(0);
+        let seed_pts: Vec<Rgb> = wood_raw
+            .iter()
+            .filter(|p| (((p[0] as usize >> 4) << 8) | ((p[1] as usize >> 4) << 4) | (p[2] as usize >> 4)) == bin)
+            .map(|p| p.map(|v| v as f64))
+            .collect();
+        let seed = if seed_pts.is_empty() {
+            [((bin >> 8) * 16 + 8) as f64, (((bin >> 4) & 15) * 16 + 8) as f64, ((bin & 15) * 16 + 8) as f64]
+        } else {
+            [0, 1, 2].map(|ch| seed_pts.iter().map(|q| q[ch]).sum::<f64>() / seed_pts.len() as f64)
+        };
+        let all_pts: Vec<Rgb> = wood_raw.iter().map(|p| p.map(|v| v as f64)).collect();
+        let (c, n) = refine_f64(&all_pts, seed, 12.0);
+        (n * 4 >= wood_min && lum(&c) > lum(&ink) + 25.0).then_some(c)
+    } else {
+        None
+    };
 
-    // Water: modal colour (5-bit bins) of the cyan/blue pixels well above ink.
-    let wet: Vec<&[u8; 3]> = px.iter().filter(|p| is_water(&[p[0] as f64, p[1] as f64, p[2] as f64])).collect();
-    let water = (wet.len() as f64 >= px.len() as f64 * WATER_SHARE).then(|| {
+    // Water fill (paper-normalized cyan/blue cluster).
+    let wet_raw: Vec<[u8; 3]> = px.iter().copied().filter(|p| is_water_wb(&to_wb(p))).collect();
+    let water = (wet_raw.len() as f64 >= px.len() as f64 * WATER_SHARE).then(|| {
         let key = |p: &[u8; 3]| ((p[0] as usize >> 3) << 10) | ((p[1] as usize >> 3) << 5) | (p[2] as usize >> 3);
         let mut h = vec![0usize; 1 << 15];
-        for p in &wet {
+        for p in &wet_raw {
             h[key(p)] += 1;
         }
         let mode = (0..h.len()).max_by_key(|&i| h[i]).unwrap_or(0);
         let mut sum = [0.0; 3];
-        let mut n = 0.0;
-        for p in wet.iter().filter(|p| key(p) == mode) {
+        let mut cnt = 0.0_f64;
+        for p in wet_raw.iter().filter(|p| key(p) == mode) {
             for c in 0..3 {
                 sum[c] += p[c] as f64;
             }
-            n += 1.0;
+            cnt += 1.0;
         }
-        sum.map(|v| v / n)
+        let seed = sum.map(|v| v / cnt.max(1.0));
+        let all_pts: Vec<Rgb> = wet_raw.iter().map(|p| p.map(|v| v as f64)).collect();
+        refine_f64(&all_pts, seed, 12.0).0
     });
 
     Some(Anchors { paper, ink, tint, water, samples: px.len() })
+}
+
+/// Fit a conservative 2D illumination plane `p_c(u, v) = center_c + dx_c*u + dy_c*v` over a
+/// `6 x 6` grid of the interior 70% window when uneven scanner lighting/foxing exceeds 3 RGB
+/// across quadrants and explains >= 35% of spatial paper variance. Returns `None` on uniform
+/// sheets or sheets without well-distributed interior paper.
+pub fn fit_spatial_plane(scan: &ScanSample, paper: &Rgb) -> Option<SpatialPlane> {
+    let (w, h) = (scan.grid_w, scan.grid_h);
+    if w < 64 || h < 64 || scan.full.len() != w * h {
+        return None;
+    }
+    let ix0 = (w * 15) / 100;
+    let ix1 = (w * 85) / 100;
+    let iy0 = (h * 15) / 100;
+    let iy1 = (h * 85) / 100;
+    let iw = (ix1 - ix0).max(1);
+    let ih = (iy1 - iy0).max(1);
+
+    const G: usize = 6;
+    let mut sum_rgb = [[[0.0f64; 3]; G]; G];
+    let mut count = [[0usize; G]; G];
+    let tol2 = 18.0 * 18.0;
+    let min_lum = lum(paper) - 18.0;
+
+    for y in iy0..iy1 {
+        let gy = (((y - iy0) * G) / ih).min(G - 1);
+        let row = &scan.full[y * w..y * w + w];
+        for (x, &p) in row.iter().enumerate().take(ix1).skip(ix0) {
+            if p[0] as u16 + p[1] as u16 + p[2] as u16 == 0 {
+                continue;
+            }
+            let c = p.map(|v| v as f64);
+            if lum(&c) >= min_lum && dist2(&c, paper) <= tol2 {
+                let gx = (((x - ix0) * G) / iw).min(G - 1);
+                sum_rgb[gy][gx][0] += c[0];
+                sum_rgb[gy][gx][1] += c[1];
+                sum_rgb[gy][gx][2] += c[2];
+                count[gy][gx] += 1;
+            }
+        }
+    }
+
+    let mut obs: Vec<(f64, f64, Rgb)> = Vec::new();
+    let (mut min_u, mut max_u, mut min_v, mut max_v) = (1.0f64, -1.0f64, 1.0f64, -1.0f64);
+    for gy in 0..G {
+        for gx in 0..G {
+            let n = count[gy][gx];
+            if n >= 40 {
+                let u = ((gx as f64 + 0.5) / G as f64) * 2.0 - 1.0;
+                let v = ((gy as f64 + 0.5) / G as f64) * 2.0 - 1.0;
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                obs.push((u, v, [sum_rgb[gy][gx][0] / n as f64, sum_rgb[gy][gx][1] / n as f64, sum_rgb[gy][gx][2] / n as f64]));
+            }
+        }
+    }
+    if obs.len() < 10 || (max_u - min_u) < 0.8 || (max_v - min_v) < 0.8 {
+        return None;
+    }
+
+    // Solve 3x3 normal equations for (1, u, v) once, apply to each channel.
+    let mut xtx = [[0.0f64; 3]; 3];
+    for &(u, v, _) in &obs {
+        let r = [1.0, u, v];
+        for i in 0..3 {
+            for j in 0..3 {
+                xtx[i][j] += r[i] * r[j];
+            }
+        }
+    }
+    let det = xtx[0][0] * (xtx[1][1] * xtx[2][2] - xtx[1][2] * xtx[2][1])
+        - xtx[0][1] * (xtx[1][0] * xtx[2][2] - xtx[1][2] * xtx[2][0])
+        + xtx[0][2] * (xtx[1][0] * xtx[2][1] - xtx[1][1] * xtx[2][0]);
+    if det.abs() < 1e-6 {
+        return None;
+    }
+
+    let mut dx = [0.0; 3];
+    let mut dy = [0.0; 3];
+    let mut max_amp = 0.0f64;
+    let (mut var0, mut var_r) = (0.0f64, 0.0f64);
+
+    for ch in 0..3 {
+        let mut xty = [0.0f64; 3];
+        let mut mean_y = 0.0f64;
+        for &(u, v, c) in &obs {
+            mean_y += c[ch];
+            xty[0] += c[ch];
+            xty[1] += u * c[ch];
+            xty[2] += v * c[ch];
+        }
+        mean_y /= obs.len() as f64;
+        let sol = solve_3x3(xtx, xty)?;
+        let (a, mut bx, mut cy) = (sol[0], sol[1], sol[2]);
+        let amp = bx.abs() + cy.abs();
+        if amp > 18.0 {
+            let s = 18.0 / amp;
+            bx *= s;
+            cy *= s;
+        }
+        max_amp = max_amp.max(bx.abs() + cy.abs());
+        dx[ch] = bx;
+        dy[ch] = cy;
+        for &(u, v, c) in &obs {
+            var0 += (c[ch] - mean_y).powi(2);
+            var_r += (c[ch] - (a + bx * u + cy * v)).powi(2);
+        }
+    }
+
+    if max_amp < 3.0 || var0 <= 1e-6 || var_r > 0.65 * var0 {
+        return None;
+    }
+    Some(SpatialPlane { center: *paper, dx, dy })
+}
+
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for i in 0..3 {
+        let piv = (i..3).max_by(|&r1, &r2| a[r1][i].abs().total_cmp(&a[r2][i].abs()))?;
+        a.swap(i, piv);
+        b.swap(i, piv);
+        let d = a[i][i];
+        if d.abs() < 1e-9 {
+            return None;
+        }
+        for r in (i + 1)..3 {
+            let f = a[r][i] / d;
+            for c in i..3 {
+                a[r][c] -= f * a[i][c];
+            }
+            b[r] -= f * b[i];
+        }
+    }
+    let mut x = [0.0; 3];
+    for i in (0..3).rev() {
+        let mut s = b[i];
+        for c in (i + 1)..3 {
+            s -= a[i][c] * x[c];
+        }
+        x[i] = s / a[i][i];
+    }
+    Some(x)
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -303,39 +636,19 @@ fn median(mut v: Vec<f64>) -> f64 {
     }
 }
 
-/// Affine colour transform: `out[c] = m[c][0]*r + m[c][1]*g + m[c][2]*b + m[c][3]`, on 0..255.
-/// The standard correction only uses the diagonal (one gain + offset per channel).
+/// Affine colour transform summary: `out[c] = m[c][0]*r + m[c][1]*g + m[c][2]*b + m[c][3]`, on 0..255.
 pub type Matrix = [[f64; 4]; 3];
 
-/// White-balance gain limits per channel and the overall level-stretch limits.
-const WB_GAIN: (f64, f64) = (0.7, 1.5);
+/// White-balance gain limits per channel and overall tonal-stretch limits.
+const WB_GAIN: (f64, f64) = (0.55, 1.85);
 const STRETCH: (f64, f64) = (0.8, 2.0);
-/// Smallest paper-ink luminance spread for which the curve is set (else white balance only).
+/// Smallest paper-ink luminance spread for which the contrast curve bends (else linear slope 1).
 const MIN_SPREAD: f64 = 60.0;
-/// Largest per-channel move of the woodland tint towards the standard (levels).
-const MAX_TINT_SHIFT: f64 = 110.0;
-/// The 99th percentile move of any sampled colour by the tint step may be at most this
-/// multiple of the tint's own move (keeps browns and reds from being dragged along; water is
-/// held fixed exactly).
-const TINT_SPILL: f64 = 1.0;
-/// Woodland closer than this to paper (RGB distance) carries no usable hue: no tint step.
-const TINT_MIN_DIST: f64 = 25.0;
+/// Anchor closer than this in opponent chroma after Stage 1 is indistinguishable from paper noise.
+const MIN_ANCHOR_CHROMA: f64 = 8.0;
 
-/// Woodland tint of the USGS symbol sheet (sampled from the published PDF).
-pub const USGS_WOODLAND: Rgb = [236.0, 245.0, 233.0];
-
-/// Woodland target from `[mosaic.color]`: `tint` if set, else the symbol sheet's woodland
-/// with its depth below white scaled by `tint_strength` (0 = no woodland step).
-pub fn woodland_target(cfg: &crate::config::ColorConfig) -> Option<Rgb> {
-    if let Some(t) = cfg.tint {
-        return Some(t.map(|v| v as f64));
-    }
-    (cfg.tint_strength > 0.0).then(|| USGS_WOODLAND.map(|v| 255.0 - cfg.tint_strength * (255.0 - v)))
-}
-
-/// Brightness curve on each (white-balanced) channel: with deficit d = `lp` - v below paper,
-/// out = white - (d + k*d^2). Slope 1 at paper (light tints keep their strength), steeper
-/// towards the ink, which lands on the standard black.
+/// Brightness curve on each (neutralized) channel: with deficit `d = lp - v` below paper,
+/// `out = white - (d + k*d^2)`. Slope 1 at paper, steeper towards ink -> standard black.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Curve {
     pub lp: f64,
@@ -344,144 +657,308 @@ pub struct Curve {
 }
 
 impl Curve {
-    pub fn eval(&self, v: f64) -> f64 {
+    pub fn eval_unclamped(&self, v: f64) -> f64 {
         let d = self.lp - v;
         if d <= 0.0 {
-            return (self.white - d).clamp(0.0, 255.0); // brighter than paper: plain shift
-        }
-        (self.white - (d + self.k * d * d)).clamp(0.0, 255.0)
-    }
-    /// Deficit before the curve that gives deficit `t` after it.
-    fn inverse_deficit(&self, t: f64) -> f64 {
-        if self.k.abs() < 1e-9 {
-            t
+            self.white - d
         } else {
-            ((1.0 + 4.0 * self.k * t).max(0.0).sqrt() - 1.0) / (2.0 * self.k)
+            self.white - (d + self.k * d * d)
         }
+    }
+    pub fn eval(&self, v: f64) -> f64 {
+        self.eval_unclamped(v).clamp(0.0, 255.0)
     }
     pub fn lut(&self) -> [u8; 256] {
         std::array::from_fn(|i| self.eval(i as f64).round() as u8)
     }
 }
 
-/// The correction of one sheet: a linear step (white balance gains, plus a small cross-channel
-/// term that moves the woodland tint towards the standard's hue while keeping paper and ink
-/// fixed), then the brightness curve.
 #[derive(Debug, Clone, Copy, PartialEq)]
+struct HueAnchor {
+    is_tint: bool,
+    s1: Rgb,
+    unit: Rgb,
+    chroma: f64,
+    lum: f64,
+    delta: Rgb,
+}
+
+/// High-precision 33x33x33 tetrahedral 3D colour lookup table storing unclamped/interpolated
+/// `[f32; 3]` targets so bright highlights (`>= paper`) interpolate cleanly to 255 without
+/// boundary clipping.
+#[derive(Debug, Clone)]
+pub struct Lut3d {
+    table: Vec<[f32; 3]>,
+}
+
+const LUT_N: usize = 33;
+
+impl Lut3d {
+    #[inline]
+    fn idx(r: usize, g: usize, b: usize) -> usize {
+        (r * LUT_N + g) * LUT_N + b
+    }
+
+    #[inline]
+    pub fn eval_rgb(&self, rgb: &Rgb) -> Rgb {
+        let scale = (LUT_N - 1) as f64 / 255.0;
+        let sr = (rgb[0] * scale).clamp(0.0, (LUT_N - 1) as f64 - 1e-6);
+        let sg = (rgb[1] * scale).clamp(0.0, (LUT_N - 1) as f64 - 1e-6);
+        let sb = (rgb[2] * scale).clamp(0.0, (LUT_N - 1) as f64 - 1e-6);
+        let (ir, ig, ib) = (sr.floor() as usize, sg.floor() as usize, sb.floor() as usize);
+        let (fx, fy, fz) = (sr - ir as f64, sg - ig as f64, sb - ib as f64);
+
+        let p000 = self.table[Self::idx(ir, ig, ib)];
+        let p111 = self.table[Self::idx(ir + 1, ig + 1, ib + 1)];
+        let (v1, v2, w0, w1, w2, w3) = if fx >= fy {
+            if fy >= fz {
+                (self.table[Self::idx(ir + 1, ig, ib)], self.table[Self::idx(ir + 1, ig + 1, ib)], 1.0 - fx, fx - fy, fy - fz, fz)
+            } else if fx >= fz {
+                (self.table[Self::idx(ir + 1, ig, ib)], self.table[Self::idx(ir + 1, ig, ib + 1)], 1.0 - fx, fx - fz, fz - fy, fy)
+            } else {
+                (self.table[Self::idx(ir, ig, ib + 1)], self.table[Self::idx(ir + 1, ig, ib + 1)], 1.0 - fz, fz - fx, fx - fy, fy)
+            }
+        } else if fz > fy {
+            (self.table[Self::idx(ir, ig, ib + 1)], self.table[Self::idx(ir, ig + 1, ib + 1)], 1.0 - fz, fz - fy, fy - fx, fx)
+        } else if fz > fx {
+            (self.table[Self::idx(ir, ig + 1, ib)], self.table[Self::idx(ir, ig + 1, ib + 1)], 1.0 - fy, fy - fz, fz - fx, fx)
+        } else {
+            (self.table[Self::idx(ir, ig + 1, ib)], self.table[Self::idx(ir + 1, ig + 1, ib)], 1.0 - fy, fy - fx, fx - fz, fz)
+        };
+        [0, 1, 2].map(|c| (w0 * p000[c] as f64 + w1 * v1[c] as f64 + w2 * v2[c] as f64 + w3 * p111[c] as f64).clamp(0.0, 255.0))
+    }
+
+    #[inline]
+    pub fn eval_u8(&self, rgb: [u8; 3]) -> [u8; 3] {
+        let out = self.eval_rgb(&rgb.map(|v| v as f64));
+        [out[0].round() as u8, out[1].round() as u8, out[2].round() as u8]
+    }
+}
+
+/// Complete colour correction for one sheet: white balance + neutral ink alignment + contrast
+/// curve + selective hue-cone placement for woodland and water.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Correction {
     pub matrix: Matrix,
     pub curve: Option<Curve>,
-    /// Share of the woodland step applied after the spill cap (None = no woodland step).
-    pub tint_scale: Option<f64>,
+    pub gains: Rgb,
+    lp: f64,
+    spread: f64,
+    ink_wb: Rgb,
+    d_ink: Rgb,
+    neutralize_ink: bool,
+    hue_anchors: Vec<HueAnchor>,
+    pub has_tint: bool,
+    pub has_water: bool,
 }
 
 impl Correction {
-    pub fn apply(&self, c: &Rgb) -> Rgb {
-        let m = apply(&self.matrix, c);
+    /// Evaluate Stage 1 (white balance, neutral-dark ink cast removal, brightness curve) without
+    /// hard clamping highlights so 3D LUT interpolation remains smooth across `paper`.
+    fn stage1_unclamped(&self, c: &Rgb) -> Rgb {
+        let mut x = [0, 1, 2].map(|i| c[i] * self.gains[i]);
+        if self.neutralize_ink && self.spread >= 50.0 {
+            let xl = lum(&x);
+            let xch = chroma(&x);
+            let t_dark = ((self.lp - xl) / self.spread).clamp(0.0, 1.0).powf(2.0);
+            let w_neut = (-(xch / 75.0).powi(2)).exp();
+            for i in 0..3 {
+                x[i] -= (t_dark * w_neut) * self.d_ink[i];
+            }
+        }
         match &self.curve {
-            Some(cv) => m.map(|v| cv.eval(v)),
-            None => m,
+            Some(cv) => x.map(|v| cv.eval_unclamped(v).max(0.0)),
+            None => x.map(|v| v.max(0.0)),
         }
     }
+
+    /// Evaluate the exact continuous transform on one `[r, g, b]` colour in `0..255`.
+    pub fn apply_unclamped(&self, c: &Rgb) -> Rgb {
+        let s1 = self.stage1_unclamped(c);
+        if self.hue_anchors.is_empty() {
+            return s1;
+        }
+        let s1_c = s1.map(|v| v.clamp(0.0, 255.0));
+        let s1_lum = lum(&s1_c);
+        let mean = (s1_c[0] + s1_c[1] + s1_c[2]) / 3.0;
+        let vec = [s1_c[0] - mean, s1_c[1] - mean, s1_c[2] - mean];
+        let norm = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt();
+        if norm < 1e-6 {
+            return s1;
+        }
+        let u_hat = vec.map(|v| v / norm);
+
+        let mut shift = [0.0; 3];
+        let mut total_w = 0.0;
+        let has_stretch = self.curve.is_some_and(|cv| cv.k > 0.0015);
+        for a in &self.hue_anchors {
+            let cos_th = u_hat[0] * a.unit[0] + u_hat[1] * a.unit[1] + u_hat[2] * a.unit[2];
+            let mut ang = ((cos_th - 0.68) / 0.25).clamp(0.0, 1.0);
+            ang = ang * ang * (3.0 - 2.0 * ang);
+            if ang <= 0.0 {
+                continue;
+            }
+            if a.is_tint {
+                // Allow slightly yellowed green woodland grains (R up to G+10) while still rejecting warm brown/red contours.
+                ang *= ((s1_c[1] - s1_c[0] + 12.0) / 10.0).clamp(0.0, 1.0);
+                ang *= ((s1_c[1] - s1_c[2] + 6.0) / 10.0).clamp(0.0, 1.0);
+            } else {
+                ang *= ((s1_c[2] - s1_c[0] - 4.0) / 12.0).clamp(0.0, 1.0);
+                ang *= ((s1_c[1] - s1_c[0] - 2.0) / 10.0).clamp(0.0, 1.0);
+            }
+            let ratio = norm / a.chroma.max(1e-6);
+            let c_w = ratio.min(1.0);
+            let denom_l = (0.65 * a.lum - 45.0).max(30.0);
+            let l_w = ((s1_lum - 45.0) / denom_l).clamp(0.0, 1.0);
+            let w = ang * c_w * l_w;
+            if w > 0.0 {
+                // When the sheet's contrast curve stretched plate grain around the anchor, gently
+                // compress local plate variation back toward the clean target inside the plateau.
+                let damp = if has_stretch {
+                    0.35 * ang * ((ratio - 0.6) / 0.4).clamp(0.0, 1.0) * ((s1_lum - 0.75 * a.lum) / (0.25 * a.lum).max(10.0)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                for ch in 0..3 {
+                    let s_ch = a.delta[ch] - damp * (s1_c[ch] - a.s1[ch]);
+                    shift[ch] += w * s_ch;
+                }
+                total_w += w;
+            }
+        }
+        if total_w <= 0.0 {
+            return s1;
+        }
+        let denom = total_w.max(1.0);
+        let clamp_blend = total_w.min(1.0);
+        [0, 1, 2].map(|ch| {
+            let base = s1[ch] + (s1_c[ch] - s1[ch]) * clamp_blend;
+            base + shift[ch] / denom
+        })
+    }
+
+    pub fn apply(&self, c: &Rgb) -> Rgb {
+        self.apply_unclamped(c).map(|v| v.clamp(0.0, 255.0))
+    }
+
+    pub fn build_lut(&self) -> Lut3d {
+        let mut table = Vec::with_capacity(LUT_N * LUT_N * LUT_N);
+        let step = 255.0 / (LUT_N - 1) as f64;
+        for ir in 0..LUT_N {
+            let r = ir as f64 * step;
+            for ig in 0..LUT_N {
+                let g = ig as f64 * step;
+                for ib in 0..LUT_N {
+                    let b = ib as f64 * step;
+                    let out = self.apply_unclamped(&[r, g, b]);
+                    table.push([out[0] as f32, out[1] as f32, out[2] as f32]);
+                }
+            }
+        }
+        Lut3d { table }
+    }
+
     fn is_diagonal(&self) -> bool {
         (0..3).all(|o| (0..3).all(|i| o == i || self.matrix[o][i] == 0.0))
     }
 }
 
-/// The correction for one sheet, to the fixed standard:
-///   1. white balance: paper -> neutral grey of the same luminance (per-channel gains);
-///   2. woodland hue: when the sheet has a woodland tint, the smallest cross-channel change
-///      (paper and ink stay put) that moves it towards the standard woodland (`tint_strength`
-///      x the symbol sheet's tint depth), capped;
-///   3. brightness curve: paper -> standard white, ink -> standard black luminance.
+fn opp_chroma(c: &Rgb) -> (Rgb, f64) {
+    let mean = (c[0] + c[1] + c[2]) / 3.0;
+    let v = [c[0] - mean, c[1] - mean, c[2] - mean];
+    let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    (v, n)
+}
+
+/// Compute the full nonlinear colour calibration for one sheet to the fixed USGS standard:
+///   1. white balance gains: paper -> neutral standard paper luminance;
+///   2. neutral-dark black-point alignment: neutral black ink -> `std.ink` cast;
+///   3. tonal brightness curve: paper -> standard white, ink -> standard black (faint sheets protected);
+///   4. selective hue-cone & chroma-ratio calibration for woodland tint and water fill.
 ///
-/// `px` are the sampled pixels (used to cap the tint step). None when (near) identity.
-pub fn fix(a: &Anchors, std: &Standard, woodland: Option<Rgb>, px: &[[u8; 3]]) -> Option<Correction> {
+/// Returns `None` when the correction is already within identity tolerance.
+pub fn fix(a: &Anchors, std: &Standard, woodland: Option<Rgb>, water: Option<Rgb>, _px: &[[u8; 3]]) -> Option<Correction> {
     let lp = lum(&a.paper);
-    let g = a.paper.map(|p| (lp / p.max(1.0)).clamp(WB_GAIN.0, WB_GAIN.1));
-    let wb = |c: &Rgb| [0, 1, 2].map(|i| c[i] * g[i]);
-    let ink_b = wb(&a.ink);
-    let lk = lum(&ink_b);
+    let gains = a.paper.map(|p| (lp / p.max(1.0)).clamp(WB_GAIN.0, WB_GAIN.1));
+    let wb = |c: &Rgb| [0, 1, 2].map(|i| c[i] * gains[i]);
+    let ink_wb = wb(&a.ink);
+    let lk = lum(&ink_wb);
     let (w, b) = (lum(&std.paper), lum(&std.ink));
     let spread = lp - lk;
-    // a faint print (no real black) is darkened at most 2x (STRETCH), not forced to black
+
     let curve = if spread >= MIN_SPREAD {
-        // d + k d^2 = w - b at d = spread; keep the curve monotonic (k > -1/(2*spread))
         let target = (w - b).clamp(STRETCH.0 * spread, STRETCH.1 * spread);
         let k = ((target - spread) / (spread * spread)).max(-0.45 / spread);
         Curve { lp, k, white: w }
     } else {
         Curve { lp, k: 0.0, white: w }
     };
-    let mut m = [[0.0; 4]; 3];
+
+    let mut matrix = [[0.0; 4]; 3];
     for c in 0..3 {
-        m[c][c] = g[c];
+        matrix[c][c] = gains[c];
     }
-    let mut tint_scale = None;
+
+    let ink_ch = chroma(&ink_wb);
+    let neutralize_ink = spread >= 50.0 && ink_ch < 55.0;
+    let d_ink = if neutralize_ink {
+        ink_wb.map(|v| v - lk)
+    } else {
+        [0.0; 3]
+    };
+
+    let mut base = Correction {
+        matrix,
+        curve: Some(curve),
+        gains,
+        lp,
+        spread,
+        ink_wb,
+        d_ink,
+        neutralize_ink,
+        hue_anchors: Vec::new(),
+        has_tint: false,
+        has_water: false,
+    };
+
     if let (Some(t), Some(wood)) = (a.tint, woodland) {
-        let tb = wb(&t);
-        let paper_b = [lp; 3];
-        if dist2(&tb, &paper_b).sqrt() >= TINT_MIN_DIST {
-            // target before the curve: same deficit-after-curve as the standard woodland
-            let goal = [0, 1, 2].map(|c| lp - curve.inverse_deficit(w - wood[c]));
-            let r = [0, 1, 2].map(|c| (goal[c] - tb[c]).clamp(-MAX_TINT_SHIFT, MAX_TINT_SHIFT));
-            // rank-1 step: every channel c moves by r[c] * phi(x), with phi linear in x - paper,
-            // phi = 0 on paper, ink (so on the whole neutral grey axis) and water (measured, or
-            // a light cyan when the sheet has none), phi(tint) = 1
-            let water_b = a.water.map(|w| wb(&w)).filter(|w| dist2(w, &paper_b).sqrt() >= TINT_MIN_DIST).unwrap_or([lp - 50.0, lp - 5.0, lp - 5.0]);
-            let u = [0, 1, 2].map(|i| ink_b[i] - paper_b[i]);
-            let q = [0, 1, 2].map(|i| water_b[i] - paper_b[i]);
-            let v = [0, 1, 2].map(|i| tb[i] - paper_b[i]);
-            let dot = |x: &Rgb, y: &Rgb| x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-            let n = [u[1] * q[2] - u[2] * q[1], u[2] * q[0] - u[0] * q[2], u[0] * q[1] - u[1] * q[0]];
-            let nv = dot(&n, &v);
-            let mut delta = [[0.0; 4]; 3];
-            // tint must stand clear of the ink-water plane (else phi blows up)
-            let ok = nv.abs() > 0.05 * dot(&n, &n).sqrt() * dot(&v, &v).sqrt();
-            if ok {
-                let phi = n.map(|x| x / nv);
-                let off = -dot(&phi, &paper_b);
-                for c in 0..3 {
-                    for k in 0..3 {
-                        delta[c][k] = r[c] * phi[k];
-                    }
-                    delta[c][3] = r[c] * off;
-                }
-            }
-            if ok {
-                // cap the spill onto other colours (99th percentile of the sampled pixels)
-                let tint_move = r.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1.0);
-                // woodland-coloured pixels (any depth) are meant to move: only other colours count
-                let mut moves: Vec<f64> = px
-                    .iter()
-                    .step_by((px.len() / 20_000).max(1))
-                    .map(|p| wb(&[p[0] as f64, p[1] as f64, p[2] as f64]))
-                    .filter(|x| !woodland_like(x))
-                    .map(|x| {
-                        (0..3).map(|c| (delta[c][0] * x[0] + delta[c][1] * x[1] + delta[c][2] * x[2] + delta[c][3]).abs()).fold(0.0, f64::max)
-                    })
-                    .collect();
-                let p99 = if moves.is_empty() {
-                    0.0
-                } else {
-                    let i = (moves.len() * 99 / 100).min(moves.len() - 1);
-                    *moves.select_nth_unstable_by(i, f64::total_cmp).1
-                };
-                let scale = if p99 > TINT_SPILL * tint_move { TINT_SPILL * tint_move / p99 } else { 1.0 };
-                // delta acts on white-balanced colours: fold the gains in
-                for c in 0..3 {
-                    for k in 0..3 {
-                        m[c][k] += scale * delta[c][k] * g[k];
-                    }
-                    m[c][3] += scale * delta[c][3];
-                }
-                tint_scale = Some(scale);
-            }
+        let t1 = base.stage1_unclamped(&t).map(|v| v.clamp(0.0, 255.0));
+        let (v, n) = opp_chroma(&t1);
+        if n >= MIN_ANCHOR_CHROMA && t1[1] - t1[2] > 6.0 {
+            base.hue_anchors.push(HueAnchor {
+                is_tint: true,
+                s1: t1,
+                unit: v.map(|x| x / n),
+                chroma: n,
+                lum: lum(&t1),
+                delta: [0, 1, 2].map(|c| wood[c] - t1[c]),
+            });
+            base.has_tint = true;
         }
     }
-    let corr = Correction { matrix: m, curve: Some(curve), tint_scale };
-    let identity = tint_scale.is_none() && (0..3).all(|c| (g[c] - 1.0).abs() < 0.002) && (curve.k * spread * spread).abs() < 0.5 && (w - lp).abs() < 0.5;
-    (!identity).then_some(corr)
+    if let (Some(wat), Some(w_tgt)) = (a.water, water) {
+        let w1 = base.stage1_unclamped(&wat).map(|v| v.clamp(0.0, 255.0));
+        let (v, n) = opp_chroma(&w1);
+        if n >= MIN_ANCHOR_CHROMA && w1[2] - w1[0] > 8.0 {
+            base.hue_anchors.push(HueAnchor {
+                is_tint: false,
+                s1: w1,
+                unit: v.map(|x| x / n),
+                chroma: n,
+                lum: lum(&w1),
+                delta: [0, 1, 2].map(|c| w_tgt[c] - w1[c]),
+            });
+            base.has_water = true;
+        }
+    }
+
+    let identity = !base.has_tint
+        && !base.has_water
+        && (!neutralize_ink || d_ink.iter().all(|v| v.abs() < 2.0))
+        && (0..3).all(|c| (gains[c] - 1.0).abs() < 0.002)
+        && (curve.k * spread * spread).abs() < 0.5
+        && (w - lp).abs() < 0.5;
+    (!identity).then_some(base)
 }
 
 /// Apply a matrix to one colour (clamped to 0..255).
@@ -489,87 +966,115 @@ pub fn apply(m: &Matrix, c: &Rgb) -> Rgb {
     [0, 1, 2].map(|o| (m[o][0] * c[0] + m[o][1] * c[1] + m[o][2] * c[2] + m[o][3]).clamp(0.0, 255.0))
 }
 
-/// Read the centre window (`frac` of width and height) of a raster's first three bands at
-/// sample resolution. The window keeps the map body and drops the collar and scanner border.
-pub fn sample_window(gdal: &Gdal, path: &Path, frac: f64, tmp_dir: &Path) -> Result<Vec<[u8; 3]>> {
-    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
-        if let Ok(px) = crate::raster::sample_rgb_window_u8(path, frac, SAMPLE_PX as usize) {
-            return Ok(px);
+/// Sample the full raw scan (`~1600px` long side) into interior pixels (`frac` center window),
+/// printed collar paper estimate (outside neatline), and full downsampled grid.
+pub fn sample_scan_with_info(gdal: &Gdal, src: &Path, info: &serde_json::Value, frac: f64, work_stem: &Path) -> Result<ScanSample> {
+    if let Ok((sw, sh, full)) = crate::raster::sample_rgb_full_grid_u8(src, SAMPLE_PX as usize) {
+        if !full.is_empty() {
+            return Ok(build_scan_sample(sw, sh, full, frac));
         }
     }
-    let info = gdal.info_json(path)?;
-    sample_window_with_info(gdal, path, &info, frac, tmp_dir)
-}
-
-/// Same as `sample_window`, reusing an already-fetched `gdalinfo` JSON to avoid a duplicate subprocess.
-pub fn sample_window_with_info(gdal: &Gdal, path: &Path, info: &serde_json::Value, frac: f64, tmp_dir: &Path) -> Result<Vec<[u8; 3]>> {
-    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
-        if let Ok(px) = crate::raster::sample_rgb_window_u8(path, frac, SAMPLE_PX as usize) {
-            return Ok(px);
-        }
+    let size = info.get("size").and_then(|v| v.as_array()).context("size missing in gdalinfo")?;
+    let w = size.first().and_then(|v| v.as_f64()).context("width")?;
+    let h = size.get(1).and_then(|v| v.as_f64()).context("height")?;
+    let scale = (SAMPLE_PX as f64 / w.max(h)).min(1.0);
+    let (sw, sh) = ((w * scale).round().max(1.0) as usize, (h * scale).round().max(1.0) as usize);
+    let bin = work_stem.with_extension("sample.bin");
+    if let Some(p) = bin.parent() {
+        std::fs::create_dir_all(p)?;
     }
-    let (w, h) = (info["size"][0].as_u64().unwrap_or(0) as f64, info["size"][1].as_u64().unwrap_or(0) as f64);
-    let bands = info["bands"].as_array().map(|b| b.len()).unwrap_or(0);
-    anyhow::ensure!(w > 0.0 && h > 0.0 && bands >= 3, "unexpected raster {}x{} with {bands} bands", w, h);
-    let (ww, wh) = ((w * frac).round(), (h * frac).round());
-    let (x0, y0) = (((w - ww) / 2.0).round(), ((h - wh) / 2.0).round());
-    let scale = (SAMPLE_PX as f64 / ww.max(wh)).min(1.0);
-    let (sw, sh) = (((ww * scale).round() as usize).max(1), ((wh * scale).round() as usize).max(1));
-    std::fs::create_dir_all(tmp_dir)?;
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("sheet");
-    let out = tmp_dir.join(format!("{stem}.sample.bin"));
-    let mut args: Vec<std::ffi::OsString> = vec!["-q".into(), "-of".into(), "ENVI".into(), "-co".into(), "INTERLEAVE=BSQ".into(), "-ot".into(), "Byte".into(), "-r".into(), "nearest".into()];
-    for v in ["-srcwin".to_string(), x0.to_string(), y0.to_string(), ww.to_string(), wh.to_string(), "-outsize".into(), sw.to_string(), sh.to_string()] {
-        args.push(v.into());
+    let args: Vec<std::ffi::OsString> = [
+        "-q",
+        "-of",
+        "ENVI",
+        "-co",
+        "INTERLEAVE=BIP",
+        "-ot",
+        "Byte",
+        "-b",
+        "1",
+        "-b",
+        "2",
+        "-b",
+        "3",
+        "-r",
+        "nearest",
+        "-outsize",
+    ]
+    .iter()
+    .map(Into::into)
+    .chain([sw.to_string().into(), sh.to_string().into(), src.as_os_str().to_owned(), bin.as_os_str().to_owned()])
+    .collect();
+    let res = gdal.run("gdal_translate", &args).with_context(|| format!("sampling {}", src.display()));
+    let raw = if res.is_ok() { std::fs::read(&bin) } else { Err(std::io::Error::other("skipped")) };
+    for ext in ["sample.bin", "sample.hdr"] {
+        let _ = std::fs::remove_file(work_stem.with_extension(ext));
     }
-    for b in ["1", "2", "3"] {
-        args.push("-b".into());
-        args.push(b.into());
-    }
-    args.push(path.as_os_str().to_owned());
-    args.push(out.as_os_str().to_owned());
-    gdal.run("gdal_translate", &args).with_context(|| format!("sampling {}", path.display()))?;
-    let raw = std::fs::read(&out);
-    for ext in ["", ".hdr", ".aux.xml"] {
-        let _ = std::fs::remove_file(PathBuf::from(format!("{}{ext}", out.display())));
-    }
-    let _ = std::fs::remove_file(out.with_extension("hdr"));
+    let _ = std::fs::remove_file(PathBuf::from(format!("{}.sample.bin.aux.xml", work_stem.display())));
+    res?;
     let raw = raw?;
-    let n = sw * sh;
-    anyhow::ensure!(raw.len() >= n * 3, "short sample read");
-    // Drop pure black (scanner border / nodata) and pure white saturation is kept as paper.
-    Ok((0..n).map(|i| [raw[i], raw[n + i], raw[2 * n + i]]).filter(|p| p[0] as u16 + p[1] as u16 + p[2] as u16 > 0).collect())
+    anyhow::ensure!(raw.len() >= sw * sh * 3, "short colour sample");
+    let full: Vec<[u8; 3]> = raw[..sw * sh * 3].as_chunks::<3>().0.to_vec();
+    Ok(build_scan_sample(sw, sh, full, frac))
 }
 
-/// Write the correction as VRTs over `input` (first three bands): `<out>` stage 1 is the
-/// linear step (VRT scale when diagonal, else derived bands summing the weighted channels),
-/// then `out` applies the brightness curve as a per-band LUT. Byte output clamps to 0..255.
-/// Returns `input` itself when `corr` is None.
-pub fn write_vrt(gdal: &Gdal, input: &Path, corr: Option<&Correction>, out: &Path) -> Result<PathBuf> {
-    let Some(corr) = corr else { return Ok(input.to_path_buf()) };
-    let lin = out.with_extension("lin.vrt");
-    let m = &corr.matrix;
-    let mut args: Vec<std::ffi::OsString> = vec!["-q".into(), "-of".into(), "VRT".into(), "-ot".into(), "Byte".into()];
-    for c in 0..3 {
-        args.push("-b".into());
-        args.push((c + 1).to_string().into());
-    }
-    if corr.is_diagonal() {
-        for (c, row) in m.iter().enumerate() {
-            // out = gain*in + offset, written as -scale_N src_min src_max dst_min dst_max
-            args.push(format!("-scale_{}", c + 1).into());
-            for v in [0.0, 255.0, row[3], row[c] * 255.0 + row[3]] {
-                args.push(format!("{v:.6}").into());
+fn build_scan_sample(sw: usize, sh: usize, full: Vec<[u8; 3]>, frac: f64) -> ScanSample {
+    let f = frac.clamp(0.1, 1.0);
+    let margin = (1.0 - f) * 0.5;
+    let x0 = (sw as f64 * margin).round() as usize;
+    let x1 = (sw as f64 * (1.0 - margin)).round().min(sw as f64) as usize;
+    let y0 = (sh as f64 * margin).round() as usize;
+    let y1 = (sh as f64 * (1.0 - margin)).round().min(sh as f64) as usize;
+    let mut interior = Vec::with_capacity((x1.saturating_sub(x0)) * (y1.saturating_sub(y0)));
+    for y in y0..y1 {
+        let row = &full[y * sw..y * sw + sw];
+        for &p in &row[x0..x1] {
+            if p[0] as u16 + p[1] as u16 + p[2] as u16 > 0 {
+                interior.push(p);
             }
         }
     }
-    args.push(input.as_os_str().to_owned());
-    args.push(lin.as_os_str().to_owned());
-    gdal.run("gdal_translate", &args).with_context(|| format!("colour VRT for {}", input.display()))?;
-    if !corr.is_diagonal() {
+    let collar = extract_collar_paper(sw, sh, &full);
+    ScanSample { interior, collar, grid_w: sw, grid_h: sh, full }
+}
+
+/// Sample the centre `frac` of a raster directly into RGB triples (nearest-neighbour).
+pub fn sample_window(gdal: &Gdal, src: &Path, frac: f64, work_stem: &Path) -> Result<Vec<[u8; 3]>> {
+    let info = gdal.info_json(src)?;
+    sample_window_with_info(gdal, src, &info, frac, work_stem)
+}
+
+/// Sample the centre `frac` of a raster using already-fetched `gdalinfo` JSON (or direct Rust TIFF decode).
+pub fn sample_window_with_info(gdal: &Gdal, src: &Path, info: &serde_json::Value, frac: f64, work_stem: &Path) -> Result<Vec<[u8; 3]>> {
+    if let Ok(px) = crate::raster::sample_rgb_window_u8(src, frac, SAMPLE_PX as usize) {
+        if !px.is_empty() {
+            return Ok(px);
+        }
+    }
+    Ok(sample_scan_with_info(gdal, src, info, frac, work_stem)?.interior)
+}
+
+/// Wrap `src` in a lightweight VRT fallback when direct uncompressed TIFF transformation cannot be used.
+pub fn write_vrt(gdal: &Gdal, src: &Path, corr: Option<&Correction>, out: &Path) -> Result<PathBuf> {
+    let Some(corr) = corr else {
+        return Ok(src.to_path_buf());
+    };
+    let lin = out.with_extension("lin.vrt");
+    gdal.run("gdal_translate", &["-q".as_ref(), "-of".as_ref(), "VRT".as_ref(), "-b".as_ref(), "1".as_ref(), "-b".as_ref(), "2".as_ref(), "-b".as_ref(), "3".as_ref(), src.as_os_str(), lin.as_os_str()])?;
+    let m = &corr.matrix;
+    if corr.is_diagonal() {
+        let mut xml = std::fs::read_to_string(&lin)?;
+        let bands: Vec<_> = xml.match_indices("</SimpleSource>").map(|(i, _)| i).collect();
+        anyhow::ensure!(bands.len() == 3, "expected 3 RGB bands in {}", lin.display());
+        for c in (0..3).rev() {
+            let pos = bands[c];
+            xml.insert_str(pos, &format!("  <ScaleOffset>{:.6}</ScaleOffset>\n      <ScaleRatio>{:.6}</ScaleRatio>\n    ", m[c][3], m[c][c]));
+        }
+        std::fs::write(&lin, xml)?;
+    } else {
         let xml = std::fs::read_to_string(&lin)?;
         let mut parts: Vec<String> = xml.split("<VRTRasterBand").map(str::to_string).collect();
-        anyhow::ensure!(parts.len() == 4, "colour VRT for {} does not have 3 bands", input.display());
+        anyhow::ensure!(parts.len() == 4, "expected 3 RGB bands in {}", lin.display());
         let src = |part: &str| -> Option<(usize, usize, String)> {
             let a = part.find("<SimpleSource>")?;
             let b = part.find("</SimpleSource>")? + "</SimpleSource>".len();
@@ -593,9 +1098,6 @@ pub fn write_vrt(gdal: &Gdal, input: &Path, corr: Option<&Correction>, out: &Pat
         std::fs::rename(&lin, out)?;
         return Ok(out.to_path_buf());
     };
-    // Curve VRT written by hand: gdal_translate would flatten a VRT over a VRT, losing the
-    // derived bands. Same dataset header (size, SRS, geotransform or GCPs), each band reads
-    // the linear VRT's band through the LUT.
     let lin_xml = std::fs::read_to_string(&lin)?;
     let head = &lin_xml[..lin_xml.find("<VRTRasterBand").context("colour VRT has no bands")?];
     let attr = |name: &str| -> Option<String> {
@@ -644,10 +1146,11 @@ mod tests {
     fn yellowed_sheet_goes_to_white_paper_and_standard_black() {
         // Campbell Junction 1950 file copy (yellowed paper, warm ink), measured 2026-11-28
         let a = Anchors { paper: [250.0, 249.0, 215.0], ink: [56.0, 46.0, 15.0], tint: None, water: None, samples: 1 };
-        let c = fix(&a, &USGS_STANDARD, None, &[]).unwrap();
-        let p = c.apply(&a.paper);
+        let c = fix(&a, &USGS_STANDARD, None, None, &[]).unwrap();
+        let lut = c.build_lut();
+        let p = lut.eval_rgb(&a.paper);
         assert!(p.iter().all(|v| *v > 253.0), "paper {p:?}");
-        let k = c.apply(&a.ink);
+        let k = lut.eval_rgb(&a.ink);
         assert!((lum(&k) - lum(&USGS_STANDARD.ink)).abs() < 4.0, "ink {k:?}");
         assert!(c.matrix[2][2] > c.matrix[0][0], "blue gain largest for yellow paper");
     }
@@ -655,72 +1158,113 @@ mod tests {
     #[test]
     fn curve_keeps_light_tints_and_blackens_ink() {
         let a = Anchors { paper: [240.0, 240.0, 240.0], ink: [100.0, 100.0, 100.0], tint: None, water: None, samples: 1 };
-        let c = fix(&a, &USGS_STANDARD, None, &[]).unwrap();
-        // a light tone 20 below paper stays ~20 below white (a linear stretch would give ~32)
-        let t = c.apply(&[220.0; 3]);
+        let c = fix(&a, &USGS_STANDARD, None, None, &[]).unwrap();
+        let lut = c.build_lut();
+        let t = lut.eval_rgb(&[220.0; 3]);
         assert!((255.0 - t[0] - 20.0).abs() < 4.0, "tint {t:?}");
-        assert!(c.apply(&a.ink)[0] < 40.0);
-        let mid = c.apply(&[130.0, 130.0, 130.0]);
+        assert!(lut.eval_rgb(&a.ink)[0] < 40.0);
+        let mid = lut.eval_rgb(&[130.0, 130.0, 130.0]);
         assert!((mid[0] - mid[1]).abs() < 0.5 && (mid[1] - mid[2]).abs() < 0.5, "grey stays grey {mid:?}");
-        let lut = c.curve.unwrap().lut();
-        assert!(lut.windows(2).all(|w| w[0] <= w[1]), "curve is monotonic");
+        let c_lut = c.curve.unwrap().lut();
+        assert!(c_lut.windows(2).all(|w| w[0] <= w[1]), "curve is monotonic");
         // an already-standard sheet is left alone
         let std = Anchors { paper: [255.0; 3], ink: [32.4; 3], tint: None, water: None, samples: 1 };
-        assert!(fix(&std, &USGS_STANDARD, None, &[]).is_none());
+        assert!(fix(&std, &USGS_STANDARD, None, None, &[]).is_none());
     }
 
     #[test]
-    fn faded_yellow_woodland_moves_towards_standard_green() {
-        // Obey City 1950: yellowed paper, woodland faded to yellow (measured 2026-11-28)
+    fn faded_yellow_woodland_and_water_hit_targets_without_cross_spill() {
+        // Obey City 1950: yellowed paper, woodland faded to yellow
         let a = Anchors { paper: [249.0, 249.0, 212.0], ink: [94.0, 89.0, 26.0], tint: Some([242.0, 241.0, 136.0]), water: None, samples: 1 };
         let px = synth([249, 249, 212], [94, 89, 26], [242, 241, 136]);
-        let c = fix(&a, &USGS_STANDARD, Some(USGS_WOODLAND), &px).unwrap();
-        let t = c.apply(&a.tint.unwrap());
-        let plain = fix(&a, &USGS_STANDARD, None, &px).unwrap().apply(&a.tint.unwrap());
+        let c = fix(&a, &USGS_STANDARD, Some(USGS_WOODLAND), None, &px).unwrap();
+        let lut = c.build_lut();
+        let t = lut.eval_rgb(&a.tint.unwrap());
+        let plain = fix(&a, &USGS_STANDARD, None, None, &px).unwrap().apply(&a.tint.unwrap());
         assert!(t[2] > plain[2] + 20.0 && t[1] >= t[0], "woodland bluer/greener: {t:?} vs {plain:?}");
-        // paper and ink unaffected by the woodland step
-        assert!(c.apply(&a.paper).iter().all(|v| *v > 253.0), "paper {:?} m {:?}", c.apply(&a.paper), c.matrix);
-        assert!((lum(&c.apply(&a.ink)) - lum(&fix(&a, &USGS_STANDARD, None, &px).unwrap().apply(&a.ink))).abs() < 1.0);
+        assert!(lut.eval_rgb(&a.paper).iter().all(|v| *v > 253.0));
+        assert!((lum(&lut.eval_rgb(&a.ink)) - lum(&fix(&a, &USGS_STANDARD, None, None, &px).unwrap().apply(&a.ink))).abs() < 1.0);
+
+        // Woodland + water calibrated independently without cross-talk, brown/red untouched by tint/water deltas
+        let bw = Anchors { paper: [244.0, 254.0, 195.5], ink: [94.0, 111.0, 75.0], tint: Some([112.7, 223.8, 37.4]), water: Some([155.6, 220.7, 197.9]), samples: 1 };
+        let wood_t = [226.5, 240.0, 222.0];
+        let cw = fix(&bw, &USGS_STANDARD, Some(wood_t), Some(USGS_WATER), &[]).unwrap().build_lut();
+        let out_wood = cw.eval_rgb(&bw.tint.unwrap());
+        let out_water = cw.eval_rgb(&bw.water.unwrap());
+        assert!(dist2(&out_wood, &wood_t) < 16.0, "wood {out_wood:?}");
+        assert!(dist2(&out_water, &USGS_WATER) < 16.0, "water {out_water:?}");
+        let brown_with = cw.eval_rgb(&[165.0, 110.0, 75.0]);
+        let brown_plain = fix(&bw, &USGS_STANDARD, None, None, &[]).unwrap().build_lut().eval_rgb(&[165.0, 110.0, 75.0]);
+        assert!(dist2(&brown_with, &brown_plain) < 4.0, "brown spilled: {brown_with:?} vs {brown_plain:?}");
     }
 
     #[test]
-    fn woodland_step_leaves_water_alone() {
+    fn woodland_step_leaves_water_alone_when_water_target_none() {
         let a = Anchors { paper: [248.0, 249.0, 238.0], ink: [88.0, 102.0, 73.0], tint: Some([196.0, 220.0, 151.0]), water: Some([187.0, 243.0, 242.0]), samples: 1 };
         let px = synth([248, 249, 238], [88, 102, 73], [196, 220, 151]);
-        let with = fix(&a, &USGS_STANDARD, Some(USGS_WOODLAND), &px).unwrap().apply(&a.water.unwrap());
-        let without = fix(&a, &USGS_STANDARD, None, &px).unwrap().apply(&a.water.unwrap());
+        let with = fix(&a, &USGS_STANDARD, Some(USGS_WOODLAND), None, &px).unwrap().apply(&a.water.unwrap());
+        let without = fix(&a, &USGS_STANDARD, None, None, &px).unwrap().apply(&a.water.unwrap());
         assert!(dist2(&with, &without) < 4.0, "water {with:?} vs {without:?}");
     }
 
     #[test]
     fn faint_sheet_is_not_forced_to_black() {
-        // Alpine (9476025): darkest 1% at ~180, no real black ink
         let a = Anchors { paper: [251.0, 250.0, 242.0], ink: [178.0, 184.0, 158.0], tint: None, water: None, samples: 1 };
-        let c = fix(&a, &USGS_STANDARD, None, &[]).unwrap();
+        let c = fix(&a, &USGS_STANDARD, None, None, &[]).unwrap();
         let k = lum(&c.apply(&a.ink));
         assert!(k > 100.0 && k < 150.0, "{:?}", c.apply(&a.ink));
         assert!(c.apply(&a.paper).iter().all(|v| *v > 253.0));
     }
 
     #[test]
-    fn lake_is_not_paper() {
-        // Center Hill Dam: lake fill is the brightest big cluster
+    fn rejects_water_woodland_and_contour_contamination_as_paper() {
+        // Center Hill Dam lake
         let mut v = vec![[189u8, 240, 238]; 6000];
         v.extend(vec![[250u8, 250, 244]; 3000]);
         v.extend(vec![[60u8, 60, 50]; 1000]);
         let a = measure(&v).unwrap();
         assert!(dist2(&a.paper, &[250.0, 250.0, 244.0]) < 4.0, "paper {:?}", a.paper);
+
+        // Pale woodland (102702 style: 60% pale green [232,252,213], 2.5% white paper [250,252,248])
+        let mut v = vec![[232u8, 252, 213]; 6000];
+        v.extend(vec![[250u8, 252, 248]; 250]);
+        v.extend(vec![[60u8, 60, 50]; 400]);
+        let a = measure(&v).unwrap();
+        assert!(dist2(&a.paper, &[250.0, 252.0, 248.0]) < 9.0, "woodland grabbed as paper: {:?}", a.paper);
+
+        // Shaded contour-woodland midtones below bright woodland (105071 style) must not become paper
+        let mut v = vec![[218u8, 248, 180]; 5000];
+        v.extend(vec![[194u8, 199, 136]; 1500]);
+        v.extend(vec![[60u8, 50, 30]; 400]);
+        assert!(measure(&v).is_none());
+        // With collar paper supplied, rescues the dense forested sheet cleanly
+        let a = measure_with_collar(&v, Some([252.0, 252.0, 252.0])).unwrap();
+        assert!(dist2(&a.paper, &[252.0, 252.0, 252.0]) < 4.0);
+
+        // Yellowed lake water (806657/807027 style) must never pose as paper
+        let mut v = vec![[182u8, 226, 190]; 7000];
+        v.extend(vec![[172u8, 227, 196]; 2000]);
+        v.extend(vec![[73u8, 100, 68]; 400]);
+        assert!(measure(&v).is_none());
+        let a = measure_with_collar(&v, Some([234.0, 245.0, 181.0])).unwrap();
+        assert!(dist2(&a.paper, &[234.0, 245.0, 181.0]) < 4.0);
+        assert!(a.water.is_some());
+
+        // Pale cyan water ([237, 252, 252]) must not drown out 0.8% crisp white paper ([248, 254, 252])
+        let mut v = vec![[237u8, 252, 252]; 9000];
+        v.extend(vec![[248u8, 254, 252]; 80]);
+        v.extend(vec![[60u8, 60, 60]; 920]);
+        let a = measure(&v).unwrap();
+        assert!(dist2(&a.paper, &[248.0, 254.0, 252.0]) < 9.0, "pale water grabbed as paper: {:?}", a.paper);
     }
 
     #[test]
     fn green_cluster_is_not_paper() {
-        // mostly forested sheet: pale woodland is the biggest bright cluster, paper is scarce
         let mut v = vec![[225u8, 249, 190]; 7000];
         v.extend(vec![[248u8, 250, 240]; 600]);
         v.extend(vec![[40u8, 40, 20]; 400]);
         let a = measure(&v).unwrap();
         assert!(dist2(&a.paper, &[248.0, 250.0, 240.0]) < 4.0, "paper {:?}", a.paper);
-        // no paper-coloured cluster at all: unchanged rather than greens turned white
         let mut v = vec![[206u8, 238, 143]; 9000];
         v.extend(vec![[40u8, 40, 20]; 1000]);
         assert!(measure(&v).is_none());
@@ -728,8 +1272,6 @@ mod tests {
 
     #[test]
     fn scarce_paper_on_forested_sheet() {
-        // paper ~1% (clearings), pale woodland dominates and its bright tail is greenish-white:
-        // the peak and bright-pixel fallback both fail, the sparse tier finds the paper.
         let mut v = vec![[216u8, 248, 168]; 6000];
         v.extend(vec![[232u8, 248, 184]; 2500]);
         v.extend(vec![[240u8, 252, 200]; 800]);
@@ -737,7 +1279,6 @@ mod tests {
         v.extend(vec![[60u8, 50, 30]; 580]);
         let a = measure(&v).expect("sparse paper");
         assert!(dist2(&a.paper, &[248.0, 247.0, 205.0]) < 25.0, "paper {:?}", a.paper);
-        // faded-yellow woodland plate (white clearings): paper is the clearing, tint the yellow
         let mut v = vec![[248u8, 248, 136]; 8000];
         v.extend(vec![[250u8, 250, 220]; 150]);
         v.extend(vec![[60u8, 50, 30]; 300]);
@@ -748,7 +1289,6 @@ mod tests {
 
     #[test]
     fn scattered_woodland_still_gets_a_tint() {
-        // vivid woodland patches spread over several bins (each < 2%), white paper
         let mut v = vec![[245u8, 244, 236]; 9000];
         for (i, g) in [[150u8, 205, 70], [158, 212, 78], [142, 198, 62], [165, 218, 90]].iter().enumerate() {
             v.extend(vec![*g; 150 + 10 * i]);
@@ -757,7 +1297,6 @@ mod tests {
         let a = measure(&v).unwrap();
         let t = a.tint.expect("sparse tint");
         assert!(t[1] - t[2] > 100.0 && t[1] > 190.0, "tint {t:?}");
-        // yellowed paper with a slightly yellower margin is not woodland
         let mut v = vec![[240u8, 235, 185]; 9000];
         v.extend(vec![[236u8, 232, 168]; 400]);
         v.extend(vec![[60u8, 50, 30]; 300]);
@@ -766,7 +1305,6 @@ mod tests {
 
     #[test]
     fn noisy_scan_still_gets_paper() {
-        // grainy scan: paper spread over many histogram bins (no 2% peak), yellowed
         let mut v = Vec::new();
         let mut seed = 7u32;
         for i in 0..20_000 {
@@ -783,5 +1321,28 @@ mod tests {
     fn rejects_dark_or_tiny_samples() {
         assert!(measure(&[[10, 10, 10]; 500]).is_none());
         assert!(measure(&vec![[60, 60, 60]; 5000]).is_none());
+    }
+
+    #[test]
+    fn spatial_plane_recovers_illumination_tilt_and_skips_uniform() {
+        let (w, h) = (120usize, 120usize);
+        let mut uniform = vec![[248u8, 249, 245]; w * h];
+        let s_u = build_scan_sample(w, h, uniform.clone(), 0.7);
+        assert!(fit_spatial_plane(&s_u, &[248.0, 249.0, 245.0]).is_none());
+
+        for y in 0..h {
+            let v = (y as f64 / h as f64 - 0.5) / 0.35;
+            for x in 0..w {
+                let u = (x as f64 / w as f64 - 0.5) / 0.35;
+                uniform[y * w + x] = [
+                    (244.0 + 8.0 * u).clamp(0.0, 255.0) as u8,
+                    (246.0 + 6.0 * v).clamp(0.0, 255.0) as u8,
+                    (240.0 + 8.0 * u).clamp(0.0, 255.0) as u8,
+                ];
+            }
+        }
+        let s_t = build_scan_sample(w, h, uniform, 0.7);
+        let plane = fit_spatial_plane(&s_t, &[244.0, 246.0, 240.0]).expect("plane fitted");
+        assert!(plane.dx[0] > 4.0 && plane.dy[1] > 3.0, "plane {plane:?}");
     }
 }

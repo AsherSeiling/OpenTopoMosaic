@@ -17,7 +17,7 @@ pub mod pmtiles;
 pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
-pub const MOSAIC_VERSION: u32 = 9;
+pub const MOSAIC_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMosaic {

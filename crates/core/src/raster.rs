@@ -296,6 +296,153 @@ pub fn read_band_boxes_u8(path: &Path, band_1based: usize, boxes: &[(usize, usiz
     Ok(SparseBandU8 { w, h, cw, ch, chunks })
 }
 
+/// Sample the full `[0..w, 0..h]` grid of an 8-bit RGB/RGBA TIFF down to at most `max_px`
+/// on the longer side using nearest-neighbour chunk decoding. Preserves row-major `(sw, sh)`
+/// layout so callers can extract both the central map region and margin collar strips.
+pub fn sample_rgb_full_grid_u8(path: &Path, max_px: usize) -> Result<(usize, usize, Vec<[u8; 3]>)> {
+    use std::collections::BTreeMap;
+
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    let (w, h) = dec.dimensions()?;
+    let spp = samples_per_pixel(dec.colortype()?)?;
+    anyhow::ensure!(spp >= 3 && w > 0 && h > 0, "unsupported TIFF {}x{} ({spp} spp) for grid sample", w, h);
+    check_chunky(&mut dec)?;
+    let (w, h) = (w as usize, h as usize);
+    let scale = (max_px as f64 / w.max(h) as f64).min(1.0);
+    let (sw, sh) = (((w as f64 * scale).round() as usize).max(1), ((h as f64 * scale).round() as usize).max(1));
+    let (cw, ch) = dec.chunk_dimensions();
+    let (cw, ch) = (cw as usize, ch as usize);
+    anyhow::ensure!(cw > 0 && ch > 0, "zero TIFF chunk size");
+    let tiles_x = w.div_ceil(cw);
+
+    let mut rows_by_ty: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for dy in 0..sh {
+        let sy = (((dy as f64 + 0.5) * h as f64 / sh as f64).floor() as isize).clamp(0, h as isize - 1) as usize;
+        rows_by_ty.entry(sy / ch).or_default().push((dy, sy));
+    }
+    let mut cols_by_tx: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for dx in 0..sw {
+        let sx = (((dx as f64 + 0.5) * w as f64 / sw as f64).floor() as isize).clamp(0, w as isize - 1) as usize;
+        cols_by_tx.entry(sx / cw).or_default().push((dx, sx));
+    }
+
+    let mut grid = vec![[0u8; 3]; sw * sh];
+    for (&ty, dys) in &rows_by_ty {
+        let cy = ty * ch;
+        for (&tx, dxs) in &cols_by_tx {
+            let cx = tx * cw;
+            let chunk_idx = (ty * tiles_x + tx) as u32;
+            let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
+            let (dw, dh) = (dw as usize, dh as usize);
+            let DecodingResult::U8(chunk) = dec.read_chunk(chunk_idx)? else {
+                bail!("non-u8 chunk");
+            };
+            for &(dy, sy) in dys {
+                let ly = sy - cy;
+                if ly >= dh {
+                    continue;
+                }
+                for &(dx, sx) in dxs {
+                    let lx = sx - cx;
+                    if lx >= dw {
+                        continue;
+                    }
+                    let si = (ly * dw + lx) * spp;
+                    grid[dy * sw + dx] = [chunk[si], chunk[si + 1], chunk[si + 2]];
+                }
+            }
+        }
+    }
+    Ok((sw, sh, grid))
+}
+
+/// Transform all non-transparent RGB pixels of an uncompressed chunky 8-bit RGBA GeoTIFF
+/// in-place, preserving every GeoTIFF tag and layout without extra copies.
+/// `map` receives normalized image coordinates `(u, v)` in `[-1.0, 1.0]^2` and `[r, g, b]`.
+pub fn transform_uncompressed_rgba_tif<F>(path: &Path, mut map: F) -> Result<()>
+where
+    F: FnMut(f64, f64, [u8; 3]) -> [u8; 3],
+{
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let (w, h, cw, ch, offsets, counts, is_tiled) = {
+        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+        let (w, h) = dec.dimensions()?;
+        anyhow::ensure!(dec.colortype()? == ColorType::RGBA(8), "{} is not 8-bit RGBA", path.display());
+        check_chunky(&mut dec)?;
+        if let Ok(comp) = dec.get_tag_u32(Tag::Compression) {
+            anyhow::ensure!(comp == 1, "{} is compressed (method {comp})", path.display());
+        }
+        let (cw, ch) = dec.chunk_dimensions();
+        let is_tiled = dec.find_tag(Tag::TileOffsets).ok().flatten().is_some();
+        let (off_tag, cnt_tag) = if is_tiled {
+            (Tag::TileOffsets, Tag::TileByteCounts)
+        } else {
+            (Tag::StripOffsets, Tag::StripByteCounts)
+        };
+        let offsets = dec.get_tag_u64_vec(off_tag).context("reading chunk offsets")?;
+        let counts = dec.get_tag_u64_vec(cnt_tag).context("reading chunk byte counts")?;
+        anyhow::ensure!(offsets.len() == counts.len(), "mismatched chunk offsets/counts");
+        (w as usize, h as usize, cw as usize, ch as usize, offsets, counts, is_tiled)
+    };
+    anyhow::ensure!(w > 0 && h > 0 && cw > 0 && ch > 0, "invalid TIFF dimensions");
+    let tiles_x = w.div_ceil(cw);
+    let max_chunk_bytes = offsets.iter().zip(&counts).filter(|(o, _)| **o > 0).map(|(_, &c)| c as usize).max().unwrap_or(0);
+    let mut buf = vec![0u8; max_chunk_bytes];
+    let inv_w = if w > 1 { 2.0 / (w as f64 - 1.0) } else { 0.0 };
+    let inv_h = if h > 1 { 2.0 / (h as f64 - 1.0) } else { 0.0 };
+
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path).with_context(|| format!("opening {} r/w", path.display()))?;
+    for (idx, (&off, &cnt)) in offsets.iter().zip(&counts).enumerate() {
+        if off == 0 || cnt == 0 {
+            continue;
+        }
+        let nbytes = cnt as usize;
+        let expected_px = nbytes / 4;
+        if expected_px == 0 || !nbytes.is_multiple_of(4) {
+            continue;
+        }
+        let slice = &mut buf[..nbytes];
+        file.seek(SeekFrom::Start(off))?;
+        file.read_exact(slice)?;
+
+        let tx = if is_tiled { idx % tiles_x } else { 0 };
+        let ty = if is_tiled { idx / tiles_x } else { idx };
+        let x0 = tx * cw;
+        let y0 = ty * ch;
+        let stride = cw;
+        let mut modified = false;
+        for (p_idx, px) in slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if px[3] == 0 {
+                continue;
+            }
+            let lx = p_idx % stride;
+            let ly = p_idx / stride;
+            let gx = x0 + lx;
+            let gy = y0 + ly;
+            if gx >= w || gy >= h {
+                continue;
+            }
+            let u = gx as f64 * inv_w - 1.0;
+            let v = gy as f64 * inv_h - 1.0;
+            let out = map(u, v, [px[0], px[1], px[2]]);
+            if out != [px[0], px[1], px[2]] {
+                px[0] = out[0];
+                px[1] = out[1];
+                px[2] = out[2];
+                modified = true;
+            }
+        }
+        if modified {
+            file.seek(SeekFrom::Start(off))?;
+            file.write_all(slice)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +572,48 @@ mod tests {
         let sp = read_band_boxes_u8(&path, 2, &[(3, 4, 6, 7)]).unwrap();
         assert_eq!(sp.at(4, 5), Some((100 + 4 + 5) as u8));
         assert_eq!(sp.at(5, 6), Some((100 + 5 + 6) as u8));
+    }
+
+    #[test]
+    fn full_grid_sample_and_inplace_rgba_transform() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inplace.tif");
+        let (w, h) = (8u32, 6u32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = if x == 0 && y == 0 { 0 } else { 255 };
+                pixels.extend_from_slice(&[200, 150, 100, alpha]);
+            }
+        }
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut enc = TiffEncoder::new(&mut buf).unwrap();
+            let mut img = enc.new_image::<RGBA8>(w, h).unwrap();
+            img.encoder().write_tag(Tag::ModelPixelScaleTag, &[2.0_f64, 2.0_f64, 0.0][..]).unwrap();
+            img.write_data(&pixels).unwrap();
+        }
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        let (gw, gh, grid) = sample_rgb_full_grid_u8(&path, 8).unwrap();
+        assert_eq!((gw, gh), (8, 6));
+        assert_eq!(grid[0], [200, 150, 100]);
+
+        transform_uncompressed_rgba_tif(&path, |u, _v, rgb| {
+            let add = if u >= 0.0 { 10 } else { 0 };
+            [rgb[0] + add, rgb[1], rgb[2]]
+        })
+        .unwrap();
+
+        let (dw, dh, bsq) = read_rgba_bsq(&path).unwrap();
+        assert_eq!((dw, dh), (8, 6));
+        // transparent pixel at (0,0) untouched
+        assert_eq!(bsq[0], 200);
+        // right-side opaque pixel transformed
+        assert_eq!(bsq[7], 210);
+        // GeoTIFF tag preserved
+        let f = File::open(&path).unwrap();
+        let mut dec = Decoder::new(BufReader::new(f)).unwrap();
+        assert_eq!(dec.get_tag_f64_vec(Tag::ModelPixelScaleTag).unwrap(), vec![2.0, 2.0, 0.0]);
     }
 }

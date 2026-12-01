@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub type SeamGeom = (u64, u64, char, [f64; 2], [f64; 2]);
 
 /// Pixels read on each side of the seam line.
-const HALF: i64 = 24;
+const HALF: i64 = 32;
 /// Search the printed line within this many px of the computed edge.
 const SEARCH: i64 = 4;
 /// Segment length along the seam (px) for line detection and repair.
@@ -25,8 +25,8 @@ const CHUNK: usize = 128;
 const MAX_CORE: usize = 4;
 /// Max pixels to search outward on each side for an opaque anchor (bridges collar gaps).
 const MAX_BRIDGE: usize = 8;
-/// Half-width (px) for local paper-step feathering when both sides are near-paper.
-const FEATHER_W: usize = 16;
+/// Half-width (px) for smooth local surface-step feathering across matching surface classes.
+const FEATHER_W: usize = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Seam {
@@ -443,11 +443,46 @@ pub fn process_with_sources(
     Ok(out)
 }
 
+fn paper_rows(s: &Strip, rows: std::ops::Range<usize>, cols: std::ops::Range<usize>) -> Option<[f64; 3]> {
+    let mut v: Vec<(f64, [u8; 3])> = Vec::new();
+    for r in rows {
+        for c in cols.clone() {
+            if s.get(3, r, c) == 255 {
+                v.push((s.lum(r, c), [s.get(0, r, c), s.get(1, r, c), s.get(2, r, c)]));
+            }
+        }
+    }
+    if v.len() < 40 {
+        return None;
+    }
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Upper-middle band (60th..90th percentile luminance): excludes dark ink/contours and specular extrema.
+    let lo = (v.len() * 60) / 100;
+    let hi = ((v.len() * 90) / 100).max(lo + 1);
+    let band = &v[lo..hi];
+    let n = band.len() as f64;
+    Some([0, 1, 2].map(|k| band.iter().map(|p| p.1[k] as f64).sum::<f64>() / n))
+}
+
 fn near_paper(c: [f64; 3]) -> bool {
     let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
     let hi = c[0].max(c[1]).max(c[2]);
     let lo = c[0].min(c[1]).min(c[2]);
-    lum > 175.0 && (hi - lo) < 55.0
+    lum > 185.0 && (hi - lo) < 42.0
+}
+
+fn near_woodland(c: [f64; 3]) -> bool {
+    let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    lum > 150.0 && c[1] - c[2] > 8.0 && c[1] >= c[0] - 5.0
+}
+
+fn near_water(c: [f64; 3]) -> bool {
+    let lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    lum > 140.0 && c[2] - c[0] > 10.0 && c[1] - c[0] > 6.0
+}
+
+fn same_surface_class(l: [f64; 3], r: [f64; 3]) -> bool {
+    (near_paper(l) && near_paper(r)) || (near_woodland(l) && near_woodland(r)) || (near_water(l) && near_water(r))
 }
 
 fn opaque_anchors_left(s: &Strip, r: usize, cl: usize) -> Vec<usize> {
@@ -564,15 +599,54 @@ fn analyze_and_repair(
     }
 
     let mut patched = Strip { w, h, px: vec![vec![0u8; n]; 4] };
-    // Smooth local paper-step feather when both sides are near-paper and have a visible tone step.
-    let feather_half = match (left, right) {
-        (Some(l), Some(r)) if color_step.is_finite() && (3.0..=45.0).contains(&color_step) && near_paper(l) && near_paper(r) => {
-            Some([0, 1, 2].map(|k| ((r[k] - l[k]) * 0.5).clamp(-14.0, 14.0)))
+    // Smooth local per-segment surface feather across matching landcover (paper<->paper,
+    // woodland<->woodland, water<->water), smoothed longitudinally along the seam.
+    let global_df = match (left, right) {
+        (Some(l), Some(r)) if color_step.is_finite() && (3.0..=45.0).contains(&color_step) && same_surface_class(l, r) => {
+            Some([0, 1, 2].map(|k| ((r[k] - l[k]) * 0.5).clamp(-18.0, 18.0)))
         }
         _ => None,
     };
+    let raw_seg_df: Vec<Option<[f64; 3]>> = segs
+        .iter()
+        .map(|s| {
+            let ls = paper_rows(strip, s.rows.clone(), s.centre.saturating_sub(HALF as usize - 2)..s.centre.saturating_sub(6));
+            let rs = paper_rows(strip, s.rows.clone(), (s.centre + 7).min(w)..(s.centre + HALF as usize - 1).min(w));
+            match (ls, rs) {
+                (Some(l), Some(r)) if same_surface_class(l, r) => {
+                    let step = (0..3).map(|k| (l[k] - r[k]).powi(2)).sum::<f64>().sqrt();
+                    (step.is_finite() && (2.5..=45.0).contains(&step)).then(|| [0, 1, 2].map(|k| ((r[k] - l[k]) * 0.5).clamp(-18.0, 18.0)))
+                }
+                _ => global_df,
+            }
+        })
+        .collect();
+    let seg_dfs: Vec<Option<[f64; 3]>> = (0..raw_seg_df.len())
+        .map(|i| {
+            let cur = raw_seg_df[i]?;
+            let (mut acc, mut wt) = (cur.map(|v| v * 2.0), 2.0);
+            if i > 0 {
+                if let Some(prev) = raw_seg_df[i - 1] {
+                    for k in 0..3 {
+                        acc[k] += prev[k];
+                    }
+                    wt += 1.0;
+                }
+            }
+            if i + 1 < raw_seg_df.len() {
+                if let Some(next) = raw_seg_df[i + 1] {
+                    for k in 0..3 {
+                        acc[k] += next[k];
+                    }
+                    wt += 1.0;
+                }
+            }
+            Some(acc.map(|v| v / wt))
+        })
+        .collect();
 
-    for s in &segs {
+    for (seg_idx, s) in segs.iter().enumerate() {
+        let feather_half = seg_dfs[seg_idx];
         for r in s.rows.clone() {
             // Expand per-row over transparent gap pixels near the seam, and tighten around row dark line.
             let mut rcl = s.cl;
@@ -624,7 +698,7 @@ fn analyze_and_repair(
             if let Some(df) = feather_half {
                 let mut feather_col = |col: usize, sign: f64, fw: f64| {
                     if strip.get(3, r, col) == 255 && patched.get(3, r, col) == 0 {
-                        let lum_w = (strip.lum(r, col) / 255.0).powi(2);
+                        let lum_w = (strip.lum(r, col) / 255.0).clamp(0.0, 1.0).powi(2);
                         for (band, &dval) in df.iter().enumerate() {
                             let v = (strip.get(band, r, col) as f64 + sign * dval * fw * lum_w).round().clamp(0.0, 255.0) as u8;
                             patched.set(band, r, col, v);
@@ -633,7 +707,8 @@ fn analyze_and_repair(
                     }
                 };
                 for dist in 1..=FEATHER_W {
-                    let fw = 1.0 - dist as f64 / FEATHER_W as f64;
+                    let t = dist as f64 / FEATHER_W as f64;
+                    let fw = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
                     if let Some(lc) = l1.checked_sub(dist - 1) {
                         feather_col(lc, 1.0, fw);
                     }

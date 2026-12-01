@@ -268,7 +268,7 @@ pub struct ColorConfig {
     pub ink: Option<[u8; 3]>,
     /// Woodland target; default = the symbol sheet's woodland deepened by `tint_strength`.
     pub tint: Option<[u8; 3]>,
-    /// Ignored (kept so older configs still parse).
+    /// Standard water fill colour; default = USGS light cyan-blue (208,240,248).
     pub water: Option<[u8; 3]>,
     /// Depth of the woodland target relative to the symbol sheet's pale tint (which is lighter
     /// than the printed 1950s-90s woodland); 0 turns the woodland step off.
