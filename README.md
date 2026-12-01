@@ -300,18 +300,22 @@ any region, so only `latest` is built. The engine still supports more epochs and
    treated as NAD27, verified on samples) must match the file. A mismatch is quarantined.
 2. **Distortion correction** ([details](#distortion-correction-in-depth)): the printed neatline
    is detected on the full-resolution scan, and a GCP polynomial maps it onto the true neatline.
-3. **Colour correction** ([details](#colour-correction-in-depth)), the **first step after
-   cropping**: VRTs applying white balance, the woodland hue step and a brightness curve. The
-   warp reads these VRTs, so colour costs no extra pass over the pixels.
+3. **Colour calibration** ([details](#colour-correction-in-depth)): raw scan anchors + collar prior + 2D
+   paper flat-field are applied in memory via a `33×33×33` tetrahedral 3D LUT over the warped BSQ
+   raster (`COLOR_VERSION = 22`).
 4. **Neatline cutline:** the quad's exact bounds in the **map's own datum**, densified (default
    100 points per edge) so the curved edge in Web Mercator is right. The collar is gone.
 5. **gdalwarp** to EPSG:3857 at the band's zoom resolution, ZSTD + alpha:
    - **Zoom choice:** the finest Web-Mercator zoom not finer than native pixel size / (1 +
-     `upsample_tolerance`). That is 24k → **z16** (2.39 m vs about 2.52 m native).
+     `upsample_tolerance`). That is 24k → **z16** (2.39 m vs about 2.52 m native; or z15 when scans
+     are ~3 m/px).
    - **Resampling `auto`:** bilinear near 1:1 (sharp, about cubic quality, 9× faster); average
      when downsampling by more than 1.2×.
-6. **Sidecar** `clipped/<band>/<id>.json`: input hash, extent, resolution, datum, colour anchors
-   and correction, distortion statistics and timing.
+6. **Grid removal & QA stats (`qa_stats`):** while the uncompressed clipped BSQ buffer is hot in
+   memory, printed 1000 m UTM / PLSS grid lines (`remove_grid`) and QA edge/valid-pixel metrics are
+   computed directly and recorded in the sidecar before ZSTD compression.
+7. **Sidecar** `clipped/<band>/<id>.json`: input hash, extent, resolution, datum, colour anchors
+   and correction, distortion statistics, precomputed `qa_stats` and `grid` summary, and timing.
 
 ### 5. QA
 
@@ -338,11 +342,14 @@ valid edition. Passing/accepted QA results and pruned sheets carry forward keyed
 
 `crates/mosaic`
 
-- **Seam repair:** shared neatline edges are measured, and the residual neatline line is
-  **interpolated away**. The patches sit on top in the VRT ([details](#seams-in-depth)).
-- **Grid removal:** later reprints carry a printed **1000 m UTM grid**. It is located from the
-  known grid geometry (4 probe strips first; if any hits, one full-sheet read and one combined
-  patch raster per sheet) and filled edge-directed (`remove_grid`).
+- **Seam repair:** shared neatline edges are measured (`HALF = 32`), the residual neatline line
+  is **interpolated away** with slant-aware blending and local surface feathering, and non-combine
+  patches are written directly in Rust as RGBA GeoTIFFs placed on top in the VRT
+  ([details](#seams-in-depth)).
+- **Grid removal:** later reprints carry a printed **1000 m UTM grid**. When `remove_grid` is
+  enabled, `clip` detects and fills the lines edge-directed in memory on the hot clipped buffer and
+  records `ClippedSheet.grid`, so `mosaic` (`MOSAIC_VERSION = 12`) reuses the clean rasters in
+  ~0 ms without re-decoding ZSTD or writing grid patch TIFFs.
 - **Build:** `gdalbuildvrt` per (epoch, band) in preference order, then a **COG** (JPEG q85,
   internal mask, GoogleMapsCompatible, overviews).
 - **Pruning:** with `prune_clipped`, the clipped tifs are deleted after a clean mosaic (sidecars
@@ -388,54 +395,45 @@ block boundaries, and a sheet looks the same whichever area it is built in.
 
 ### 1. Measure the raw scan
 
-- **Sample:** the centre 70% (no collar), nearest-neighbour, 1536 px on the long side.
+- **Sample:** the centre 70% window (up to 1600 px on the long side, nearest-neighbour) plus margin
+  collar strips when clearings inside the map are scarce.
 - **Paper:**
-  - First choice: the brightest near-neutral histogram peak with at least 2% of the sample.
+  - First choice: the brightest near-neutral histogram peak with at least 2% of the sample,
+    cross-checked against neutral collar paper so dark forest/woodland sheets stay accurate.
     Yellowed paper is allowed; pale woodland green and lake cyan are excluded.
-  - Fallback 1: the median of the brightest 5% of pixels.
-  - Fallback 2, for heavily forested sheets whose paper is only clearings: the brightest
-    cluster of paper-like pixels with at least 0.3% of the sample, refined over those pixels
-    only so it can't drift into the green.
+  - Fallback 1: crisp neutral-clearing clusters or bright paper percentiles.
+  - Fallback 2, for heavily forested sheets: brightest cluster of paper-like pixels refined over
+    those pixels only so it cannot drift into green.
 - **Ink:** the mean of the darkest 1%.
-- **Woodland:**
-  - The largest green-to-yellow-green peak. Old woodland plates drift towards yellow.
-  - For scattered woodland: the modal colour of pixels clearly greener than the sheet's own
-    paper, so a yellow paper cast never counts as woodland.
+- **Woodland:** the largest green-to-yellow-green peak, or modal colour of pixels clearly greener
+  than the sheet's own paper when woodland is scattered.
 - **Water:** the modal colour of light cyan/blue pixels.
 
 ### 2. Correct, in this order
 
-1. **White balance (primary):** per-channel gains make the paper neutral (gains clamped
-   0.7–1.5).
-2. **Woodland hue (priority on matching woodland):**
-   - A rank-1 cross-channel step `out += r · φ(x)` moves the measured woodland tint to the
-     standard green.
-   - `φ` is built so that it is exactly **0 on paper, ink and water**, and 1 on the tint. Lakes
-     don't turn teal and black stays black.
-   - The shift is capped at 110 per channel.
-   - A spill cap stops the step from moving any non-woodland pixel further than the tint itself.
-   - The step is skipped when the tint is within 25 of paper or degenerate.
-3. **Brightness curve:**
-   - Per channel, `d + k·d²` on the deficit from paper (slope 1 at paper), so light tints keep
-     their character and ink lands on standard black.
-   - Faint prints are darkened at most 2×. Sheets with a paper–ink spread under 60 get no curve.
+1. **Optional 2D flat-field:** removes smooth low-order spatial illumination / scanner shading
+   gradients across the sheet using measured paper samples.
+2. **33×33×33 tetrahedral 3D LUT (`COLOR_VERSION = 22`):** simultaneously calibrates:
+   - **White balance & curve:** paper → neutral standard white (`255`), dark neutral ink →
+     standard black (`35, 31, 32`) with slope 1 at paper and fade protection on light scans;
+   - **Woodland hue-cone & chroma:** maps the sheet's woodland tint smoothly to the standard
+     woodland green without spilling into paper, ink, or water;
+   - **Water hue-cone & chroma:** pulls faded/shifted cyan-blue water towards the USGS water
+     standard while leaving brown contours and red roads untouched.
 
 ### 3. Where the standard should not apply, it isn't forced
 
-Sheets with no usable paper or woodland skip that step or are left as measured. The reason is
-recorded in the sidecar and the colour report. Real content keeps its look: dense forest, urban
-pink, dense brown contours.
+Sheets with no usable paper, woodland, or water skip only that anchor or fall back cleanly;
+every reason and anchor value is recorded in the sidecar and `reports/color_<epoch>_<band>.json`.
 
 ### 4. Implementation
 
-- Steps 1–2 are one VRT:
-  - a `gdal_translate -scale` when the matrix is diagonal;
-  - otherwise a `VRTDerivedRasterBand` with the `sum` pixel function.
-- Step 3 is a hand-written VRT with a 256-entry `<LUT>` per band. It is hand-written because
-  `gdal_translate` flattens a VRT over a VRT.
-- gdalwarp reads the stack directly.
-- Each sheet's anchors and correction go to its sidecar `color` field and to
-  `reports/color_<epoch>_<band>.json`.
+- After `gdalwarp` writes the warped clipped buffer, `clip` transforms the BSQ pixels in memory
+  through the 2D flat-field and `33×33×33` tetrahedral LUT (`raster.rs` + `color.rs`) in parallel
+  and writes the calibrated GeoTIFF (`ZSTD`, Predictor=2) once — eliminating intermediate colour
+  VRTs.
+- Each sheet's anchors, flat-field parameters, and LUT version go to its sidecar `color` field
+  and to `reports/color_<epoch>_<band>.json`.
 - `COLOR_VERSION` is part of every clip's input hash, so changing the recipe re-clips
   everything.
 
@@ -473,8 +471,11 @@ and `seams.shp`):
 | `jog_px`, `jog_segments`, `jog_corr` | Sideways offset of features (roads, contours) crossing the edge. |
 | `fixed_px`, `patch` | Width of the repaired band and the patch file. |
 
-The residual neatline is removed by interpolating across it from both sides. The repair is a
-small GeoTIFF patch placed on top in the VRT, so the source clips are untouched.
+The residual neatline is removed by interpolating across it from both sides (`CHUNK = 128`,
+slant-aware blend, bridge up to `8` px across collar gaps, plus `24`-px per-segment local
+surface feathering). In per-block builds (`!internal_mask`), patches are written directly via pure
+Rust `tiff::encoder` (`write_rgba_bsq_geotiff`) without spawning `gdal_translate` subprocesses,
+while source clips remain untouched.
 
 To measure absolute horizontal alignment, `scripts/align_check.py` cross-correlates each
 sheet's brown contours against 3DEP-derived contours and its blue line work against NHD
@@ -635,21 +636,21 @@ datum = "NAD27"
 
 ## Performance
 
-Measured on an Apple Silicon laptop (Homebrew GDAL 3.12, `clip.jobs = 4`), downloads cached:
+Measured on an Apple Silicon laptop (Homebrew GDAL 3.13, `clip.jobs = 4`), downloads cached:
 
 | Work | Time |
 |---|---|
-| Clip one 24k quad (distortion + colour + warp) | about 10 s |
-| One 32-quad block, end to end (clip, QA, seams, COG, publish, report) | about 4 min |
+| Clip + colour + grid removal on one 24k quad | about 3 s (`~100s` for 31 quads at z15) |
+| One 31-quad block at z15 (`maine_w07100_4500`, end-to-end) | about 3m 29s (`208.9s`: clip `99.9s`, QA `12.3s`, mosaic `90.6s`, publish `0.3s`) |
 | All of Tennessee (32 blocks, 703 quads) + combine | about 1 h 40 min |
 | Combine (VRT + 238 cross-block seams + merged outputs) | about 9 min |
 
 Downloads come on top (about 13 MB per quad from USGS S3; fetch overlaps with clip).
 
 Speed comes from:
-- direct in-process GeoTIFF decoding & tag inspection (`tiff` crate with ZSTD + Predictor=2) for chunk-sparse distortion edge fitting, center-window colour sampling, clipped output geometry readback, QA collar/offset/seam-alpha checks, direct seam window compositing, and UTM/PLSS grid removal — eliminating thousands of `gdal_translate` and `gdalinfo` subprocesses and external scratch writes;
-- colour applied as VRTs inside the single warp, with no extra raster pass, plus strided color refinement;
-- batched `gdaltransform` coordinate projection across both QA and mosaic seam matching, plus 128-px diagonal-slant strip blending (`MOSAIC_VERSION=9`);
+- direct in-process GeoTIFF decoding, tag inspection, and RGBA patch encoding (`tiff` crate with ZSTD + Predictor=2) for chunk-sparse distortion edge fitting, center-window + collar colour sampling, clipped geometry readback, QA checks, direct seam window compositing, and non-combine seam patch writes — eliminating `gdalinfo` / `gdal_translate` subprocesses across `clip`, `qa`, and `mosaic`;
+- `33³` 3D LUT colour calibration, optional 2D flat-field, UTM/PLSS `grid` removal (`GRID_VERSION=3`), and `QaPixelStats` (`qa_stats`) computed in memory on the hot clipped buffer during `clip`, skipping redundant ZSTD decodes in `qa` (`-52%` cold QA time) and grid-patching in `mosaic` (`~0 ms` `grid_s`);
+- batched `gdaltransform` coordinate projection across both QA and mosaic seam matching, plus 128-px diagonal-slant strip blending and 24-px local surface feathering (`MOSAIC_VERSION=12`);
 - buffered off-thread debug file logging so `rayon`/`tokio` workers never stall on mutex-guarded disk writes;
 - a fixed-standard colour recipe, so no cross-sheet solve;
 - cached raw downloads in `<work>/cache/downloads/` with `.verified/` length markers (zero redundant HTTP `HEAD` requests on cache hits);
@@ -677,13 +678,13 @@ Speed comes from:
 
 | Crate | Role |
 |---|---|
-| `crates/core` | Shared contract: `Config`, model (`Sheet`, `Plan`, `ClippedSheet`), `Layout` (paths), the `Gdal` runner + PROJ/NADCON5 preflight, reports/quarantine, overrides, geometry (zoom resolution, cutlines), **colour** (`color.rs`) and **distortion** (`distortion.rs`). |
+| `crates/core` | Shared contract: `Config`, model (`Sheet`, `Plan`, `ClippedSheet`), `Layout` (paths), the `Gdal` runner + PROJ/NADCON5 preflight, pure-Rust TIFF I/O (`raster.rs`), reports/quarantine, overrides, geometry (zoom resolution, cutlines), **colour** (`color.rs`), **distortion** (`distortion.rs`), and **grid removal** (`grid.rs`). |
 | `crates/catalog` | HTMC CSV → SQLite + R\*Tree, schema check, TNM API fallback. |
 | `crates/select` | AOI loading and edition selection → `plan.json`, `coverage.json`. |
 | `crates/fetch` | Async parallel resumable downloads. |
-| `crates/clip` | Per-sheet crop/warp with distortion and colour. |
+| `crates/clip` | Per-sheet crop/warp with distortion, `33³` 3D LUT colour calibration, in-memory grid removal, and `qa_stats`. |
 | `crates/qa` | Collar, offset, CRS, seams, coverage checks; quarantine. |
-| `crates/mosaic` | Seam repair, grid removal, VRT → COG, pruning/restore. |
+| `crates/mosaic` | Seam repair (native TIFF patches), grid reuse/reporting, VRT → COG, pruning/restore. |
 | `crates/publish` | GeoPackage footprints, QGIS project, shapefiles. |
 | `crates/report` | PDF/Markdown/JSON statistics report. |
 | `crates/cli` | The `histopo` binary: stage orchestration, pipelining, `combine`, RUN_SUMMARY, exit codes. |

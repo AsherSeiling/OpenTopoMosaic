@@ -11,13 +11,13 @@ decade covers any region, so only `latest` is built. The engine still supports m
 ## Architecture (cargo workspace, `crates/*`)
 | crate | role |
 |---|---|
-| core | shared contract: `Config` (TOML), model (`Sheet`, `Plan`, `ClippedSheet`), `Layout` (paths), `Gdal` runner + PROJ preflight, pure-Rust GeoTIFF decoder (`raster.rs` via `tiff` + ZSTD), reports/quarantine, overrides, geom (zoom res, cutlines) |
+| core | shared contract: `Config` (TOML), model (`Sheet`, `Plan`, `ClippedSheet` incl. `qa_stats` & `grid`), `Layout` (paths), `Gdal` runner + PROJ preflight, pure-Rust GeoTIFF read/write (`raster.rs` via `tiff` + ZSTD), `color`, `distortion`, `grid`, reports/quarantine, overrides, geom (zoom res, cutlines) |
 | catalog | bulk HTMC CSV -> SQLite + R*Tree; schema check on every sync; TNM Access API fallback |
 | select | AOI (TIGER county) + epoch/band selection -> `Plan`, coverage.json |
 | fetch | tokio+reqwest parallel resumable downloads, size-checked against Content-Length |
-| clip | one gdalwarp per sheet: neatline cutline (map datum, densified) -> EPSG:3857 ZSTD+alpha at band zoom res |
+| clip | one gdalwarp per sheet: neatline cutline (map datum, densified) -> EPSG:3857 ZSTD+alpha at band zoom res, followed by in-memory `33^3` 3D LUT colour calibration, 2D flat-field, optional `grid` removal, and `QaPixelStats` precomputation |
 | qa | collar residue, footprint offset, CRS mismatch, seams, coverage -> qa.json, quarantine |
-| mosaic | colour matching (paper/ink/woodland anchors -> per-sheet LUT) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
+| mosaic | seam repair (native RGBA GeoTIFF patches, local surface feathering) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
 | publish | footprints.gpkg + QGIS .qgs (groups per epoch, scale-based band visibility, OSM) |
 | report | PDF statistics report (printpdf): run/stage stats, edition years used vs available, quad map by decade, sheet table |
 | cli | `histopo` binary; stage orchestration, auto-replan on clip/duplicate exclusions, RUN_SUMMARY.md, report PDF after every run, exit codes |
@@ -37,17 +37,14 @@ Map types: only line-drawn topos are selected. Catalog `variations` is stored; e
 `exclude_variations` (default OrthophotoQuad, OrthophotoMap, Planimetric) drops aerial-photo
 and contour-less editions, so `latest` falls back to the newest real topo.
 
-Colour correction (`[mosaic.color]`, on by default; `core::color`) is done in clip, the first
-step after cropping, to a FIXED standard (USGS symbol sheet: paper 255, ink 35/31/32, woodland
-236/245/233 deepened by `tint_strength` 1.5), never relative to other sheets. Each raw scan is
-sampled (centre 70%, nearest, 1536 px); paper (brightest near-neutral cluster, not green, not
-lake cyan; forested sheets fall back to the brightest >=0.3% paper-like cluster), ink (darkest 1%),
-woodland (scattered patches: modal colour of pixels clearly greener than paper) and water measured. Then: 1. white balance (per-channel
-gains, paper neutral); 2. woodland hue: rank-1 cross-channel step moving the tint to the target
-with paper, ink and water held fixed (shift cap 110, spill cap); 3. brightness curve
-d + k*d^2 (slope 1 at paper, ink -> standard black). Steps 1-2 = derived-band VRT, step 3 = LUT
-VRT, both read by the clip gdalwarp. Sheets without a usable woodland/paper are left as
-measured (step skipped or unchanged). Sidecar `color` + `reports/color_<epoch>_<band>.json`;
+Colour correction (`[mosaic.color]`, on by default; `core::color`, `COLOR_VERSION = 22`) runs in `clip`
+to a FIXED standard (USGS symbol sheet: paper 255, ink 35/31/32, woodland 236/245/233 deepened by
+`tint_strength` 1.5, plus USGS water cyan-blue), never relative to other sheets. Each raw scan is
+sampled (1600 px long side: interior 70% window plus margin collar strips to catch paper even on
+heavily forested sheets), paper, ink, woodland, and water are measured, an optional low-order 2D
+spatial paper flat-field removes illumination gradients, and a smooth `33x33x33` tetrahedral 3D
+LUT calibrates white balance + curve, woodland hue-cone/chroma, and water hue-cone/chroma in
+memory on the clipped BSQ buffer before ZSTD output. Sidecar `color` + `reports/color_<epoch>_<band>.json`;
 bump `COLOR_VERSION` when the recipe changes.
 
 Distortion (`clip.distortion`, default on; `core::distortion`): the printed neatline is
@@ -55,12 +52,14 @@ detected on the full-res scan (24 samples/edge) and a GCP polynomial (order 2, o
 edges) maps it onto the true neatline before the warp; skipped under 0.75 px deviation or with a
 `shift` override. Sidecar `distortion` (mean/max px, edges found).
 
-Seams: shared neatline edges are measured and the residual neatline line is interpolated away
-(patches on top in the VRT); `reports/seams_<epoch>_<band>.json`. Duplicate scans of one
-edition: the one with the woodland green plate wins (probe cached in
-`catalog/woodland.json`). Every run writes a debug log `<aoi>/reports/logs/<stamp>_<cmd>.log`
-(every GDAL call with timing), zipped shapefiles `<aoi>/shapefiles/{frames,quads_all,seams}
-.shp.zip`, and the report as PDF + MD + JSON (history in `reports/history/`).
+Seams: shared neatline edges are measured (`HALF = 32`), residual neatline lines are interpolated
+away with slant-aware blending and `24`-px per-segment local surface feathering, and non-combine
+patches are written directly via `raster::write_rgba_bsq_geotiff` (on top in the VRT);
+`reports/seams_<epoch>_<band>.json`. Duplicate scans of one edition: the one with the woodland
+green plate wins (probe cached in `catalog/woodland.json`). Every run writes a debug log
+`<aoi>/reports/logs/<stamp>_<cmd>.log` (every GDAL call with timing), zipped shapefiles
+`<aoi>/shapefiles/{frames,quads_all,seams}.shp.zip`, and the report as PDF + MD + JSON (history
+in `reports/history/`).
 
 Content checks (`core::content`): plan OCRs each pick's title block (tesseract, else macOS Vision
 helper in `catalog/bin/`) and excludes scans titled as another quad (e.g. TN_Clifton_148996 =
@@ -68,9 +67,11 @@ Clinton); after QA, fingerprints (48x60 high-pass) are compared across everythin
 duplicates whose title isn't confirmed are excluded + one re-plan pass. Store:
 `catalog/content_check.json`, `catalog/fingerprints.json`; report `reports/content.json`.
 
-Grid lines: printed 1000 m UTM grids (later reprints) are found from the known grid geometry
-(4 probe strips first; if any hits, one full-sheet read + in-memory slicing -> 1 combined patch
-raster per sheet) (`grid.rs`, `mosaic.remove_grid`). Seams also report the feature jog across each edge (`jog_px`).
+Grid lines: printed 1000 m UTM / PLSS grids (`core::grid`, `GRID_VERSION = 3`, `mosaic.remove_grid`)
+are detected and repaired in-memory during `clip` (`grid::process_bsq_in_place`) on the hot BSQ
+buffer and recorded in `ClippedSheet.grid` so `mosaic` reuses the clean raster directly without
+re-decoding ZSTD or writing grid patch TIFFs (`MOSAIC_VERSION = 12`). Seams also report the feature
+jog across each edge (`jog_px`).
 
 Large areas: `scripts/blocks.py` cuts a state into 1x0.5 deg blocks of 7.5' cells (one AOI each,
 pruning on, fixed colour targets, disk budget via cached `<name>_sizes.json`), then `histopo combine --blocks <cfgs>` makes one

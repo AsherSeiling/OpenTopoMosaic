@@ -130,3 +130,8 @@ and in the clip input hash (versions + standard).
   woodland plates (White City 1950) that were left uncorrected.
 - Tint: if no woodland bin reaches 2%, the modal colour of woodland pixels with g-b >= paper's
   g-b + 25 (>= 0.5% of the sample) is used. Fixes vivid scattered woodland (Greeneville, Mosheim).
+
+### Colour v22, in-memory grid removal & QA precomputation
+- `COLOR_VERSION = 22`: raw scan sampling (1600 px interior window + margin collar strips for dark/forested sheets), USGS water anchor calibration, optional low-order 2D spatial paper flat-field, and a `33x33x33` tetrahedral 3D LUT applied in-memory on the warped BSQ buffer before final ZSTD compression (`raster::inplace_transform`).
+- When `cfg.mosaic.remove_grid` is set, `core::grid::process_bsq_in_place` runs directly on the hot BSQ buffer and records `ClippedSheet.grid` (`GRID_VERSION = 3`).
+- `core::model::analyze_rgba_bsq` computes `QaPixelStats` in memory on the final BSQ pixels and stores it on `ClippedSheet.qa_stats` so `qa` avoids re-decoding the clipped ZSTD GeoTIFF.

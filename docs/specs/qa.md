@@ -118,3 +118,9 @@ Failed sheet (not in qa_accept) → Quarantine.add(id, "qa", <first failing chec
   Tennessee: copied map 0.865, best different-quad pair 0.152. The scan whose title is not
   `Match` is excluded (if exactly one is confirmed), then one Plan/Fetch/Clip/QA pass; otherwise
   counted for review (exit 1). Pruned sheets are fingerprinted from the layer COG window.
+
+## Precomputed `qa_stats` & pure-Rust reads (added)
+`check_sheet` reuses `ClippedSheet.qa_stats` when `qa_stats.white_threshold == cfg.qa.white_threshold`,
+skipping clipped raster decompression completely. Otherwise (e.g., threshold override or legacy sidecar),
+and for seam alpha checks, `raster.rs` decodes the clipped TIFF/ZSTD window directly in Rust without
+spawning `gdal_translate` subprocesses.
