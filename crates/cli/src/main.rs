@@ -54,6 +54,26 @@ enum Cmd {
         #[arg(long, num_args = 1.., required = true)]
         blocks: Vec<std::path::PathBuf>,
     },
+    /// Stitch two or more separately built states or regions seamlessly across their shared borders.
+    Merge {
+        /// State or region config files (already built standalone or via scripts/blocks.py).
+        #[arg(long, num_args = 2.., required = true)]
+        states: Vec<std::path::PathBuf>,
+    },
+    /// Export a built COG or combined VRT layer into a static PMTiles v3 or MBTiles archive.
+    Export {
+        #[arg(long, value_enum, default_value = "pmtiles")]
+        format: TileExportFormat,
+        /// Epoch name (defaults to the first configured epoch).
+        #[arg(long)]
+        epoch: Option<String>,
+        /// Band name (defaults to the first configured band, or 24k).
+        #[arg(long)]
+        band: Option<String>,
+        /// Output archive path (defaults to `<aoi>/histopo_<epoch>_<band>_<aoi>.pmtiles|mbtiles`).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Publish outputs.
     Publish {
         #[arg(long, value_enum, default_value = "qgis")]
@@ -105,6 +125,12 @@ const ALL_STAGES: [Stage; 6] = [Stage::Plan, Stage::Fetch, Stage::Clip, Stage::Q
 #[derive(Clone, Copy, ValueEnum)]
 enum Target {
     Qgis,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TileExportFormat {
+    Pmtiles,
+    Mbtiles,
 }
 
 impl Stage {
@@ -334,6 +360,46 @@ fn real_main(cli: Cli) -> Result<u8> {
         Cmd::Qa => run_stages(&mut ctx, &[Stage::Qa], false, &cli.config),
         Cmd::Publish { target: Target::Qgis } => run_stages(&mut ctx, &[Stage::Publish], false, &cli.config),
         Cmd::Combine { blocks } => combine(&mut ctx, &blocks),
+        Cmd::Merge { states } => {
+            let mut expanded = Vec::new();
+            for st in &states {
+                let st_cfg = Config::load(st)?;
+                let st_layout = Layout::from_config(&st_cfg);
+                let blk_cfgs_dir = st_layout.work.join("blocks").join(&st_cfg.aoi.name).join("configs");
+                let mut found_blocks: Vec<PathBuf> = if blk_cfgs_dir.is_dir() {
+                    std::fs::read_dir(&blk_cfgs_dir)?
+                        .filter_map(|e| e.ok().map(|x| x.path()))
+                        .filter(|p| p.extension().is_some_and(|e| e == "toml"))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                found_blocks.sort();
+                if found_blocks.is_empty() {
+                    expanded.push(st.clone());
+                } else {
+                    expanded.extend(found_blocks);
+                }
+            }
+            combine(&mut ctx, &expanded)
+        }
+        Cmd::Export { format, epoch, band, out } => {
+            let epoch = epoch.or_else(|| ctx.cfg.epochs.first().map(|e| e.name.clone())).unwrap_or_else(|| "latest".into());
+            let band = band.or_else(|| ctx.cfg.bands.last().map(|b| b.name.clone())).unwrap_or_else(|| "24k".into());
+            let cog = ctx.layout.cog_path(&epoch, &band);
+            let vrt = ctx.layout.aoi_dir().join(format!("histopo_{epoch}_{band}_{}.vrt", ctx.layout.aoi_name));
+            let src = if cog.exists() { cog } else { vrt };
+            let (fmt, ext) = match format {
+                TileExportFormat::Pmtiles => (histopo_mosaic::pmtiles::TileFormat::Pmtiles, "pmtiles"),
+                TileExportFormat::Mbtiles => (histopo_mosaic::pmtiles::TileFormat::Mbtiles, "mbtiles"),
+            };
+            let dst = out.unwrap_or_else(|| ctx.layout.aoi_dir().join(format!("histopo_{epoch}_{band}_{}.{ext}", ctx.layout.aoi_name)));
+            let gdal = ctx.gdal()?.clone();
+            let sum = histopo_mosaic::pmtiles::export_raster(&gdal, &src, &dst, fmt, &format!("{}_{epoch}_{band}", ctx.layout.aoi_name), ctx.cfg.mosaic.jpeg_quality)?;
+            write_report(&ctx.layout, &format!("export_{epoch}_{band}"), &sum)?;
+            println!("[export] {} ({} tiles, {} unique blobs, zooms {}..{}, {:.1} MB) -> {}", sum.source, sum.tiles, sum.unique_blobs, sum.min_zoom, sum.max_zoom, sum.bytes as f64 / 1e6, sum.output);
+            Ok(0)
+        }
         Cmd::Clean { dedupe_downloads, all_aois, prune_clipped, drop_ovr, dry_run } => {
             let rep = clean::run(&ctx.cfg, &ctx.layout, dedupe_downloads, all_aois, prune_clipped, drop_ovr, dry_run)?;
             println!(
@@ -773,11 +839,30 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
                             Ok(t) => {
                                 read += 1;
                                 if t.verdict == histopo_core::content::Verdict::Mismatch {
-                                    let why = format!("title reads \"{} QUADRANGLE\", catalog says {name}", t.read);
-                                    tracing::warn!(scan_id = id, "{why}: excluded, next edition used");
-                                    store.excluded.insert(id, why);
-                                    ov.blacklist.push(id);
-                                    new_excl += 1;
+                                    let sheet_opt = plan.sheets.get(&id);
+                                    let has_backup = sheet_opt.is_some_and(|sh| {
+                                        let (cx, cy) = sh.bounds.center();
+                                        let bname = plan.sheet_band.get(&id).map(String::as_str).unwrap_or("");
+                                        candidates.iter().any(|c| {
+                                            c.scan_id != id
+                                                && !ov.is_blacklisted(c.scan_id)
+                                                && c.bounds.contains_point(cx, cy)
+                                                && (c.geotiff_url.starts_with("http://") || c.geotiff_url.starts_with("https://"))
+                                                && cfg.band(bname).is_some_and(|bc| {
+                                                    !c.has_variation(&bc.exclude_variations)
+                                                        && (bc.scales.contains(&c.scale) || bc.fallback_scales.contains(&c.scale))
+                                                })
+                                        })
+                                    });
+                                    if has_backup {
+                                        let why = format!("title reads \"{} QUADRANGLE\", catalog says {name}", t.read);
+                                        tracing::warn!(scan_id = id, "{why}: excluded, next edition used");
+                                        store.excluded.insert(id, why);
+                                        ov.blacklist.push(id);
+                                        new_excl += 1;
+                                    } else {
+                                        tracing::warn!(scan_id = id, "title reads \"{} QUADRANGLE\" vs catalog {name}, kept (no backup candidate for cell)", t.read);
+                                    }
                                 }
                                 store.titles.insert(id, t);
                             }

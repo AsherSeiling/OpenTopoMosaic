@@ -1,0 +1,76 @@
+# Multi-scale pyramid configuration: stacks 250k -> 100k -> 62.5k (15') -> 24k (7.5')
+# coarse-to-fine in the QGIS project and mosaic outputs.
+work_dir = "~/histopo-work"
+
+[aoi]
+name = "multiscale"
+geoid = "47141"
+
+[catalog]
+bulk_url = "https://thor-f5.er.usgs.gov/ngtoc/metadata/misc/topomaps_all.zip"
+tnm_api_url = "https://tnmaccess.nationalmap.gov/api/v1/products"
+max_age_days = 30
+
+[[bands]]
+name = "250k"
+scales = [250000]
+visible_below = 5000000
+grid_sizes = ["1 X 2 Degree"]
+
+[[bands]]
+name = "100k"
+scales = [100000]
+visible_below = 600000
+grid_sizes = ["30 X 60 Minute", "30 X 30 Minute"]
+
+[[bands]]
+name = "62k"
+scales = [48000, 62500, 63360]
+visible_below = 200000
+grid_sizes = ["15 X 15 Minute"]
+
+[[bands]]
+name = "24k"
+scales = [20000, 21120, 24000, 25000, 30000, 31680]
+visible_below = 120000
+grid_sizes = ["7.5 X 7.5 Minute"]
+fallback_scales = [48000, 50000, 62500, 63360]
+fallback_grid_sizes = ["15 X 15 Minute"]
+
+[[epochs]]
+name = "latest"
+rule = "latest"
+
+[fetch]
+concurrency = 16
+keep_downloads = true
+retries = 4
+timeout_secs = 600
+max_pending = 32
+
+[clip]
+jobs = 4
+threads_per_job = 2
+resampling = "auto"
+densify = 100
+upsample_tolerance = 0.10
+distortion = true
+
+[mosaic]
+jpeg_quality = 85
+prune_clipped = false
+seam_fix_px = 2
+remove_grid = true
+remove_red_grid = false
+
+[mosaic.color]
+enabled = true
+tint_strength = 1.5
+
+[qa]
+white_threshold = 235
+collar_max_px = 1
+offset_max_px = 2.0
+seam_max_px = 1
+title_check = true
+duplicate_check = true

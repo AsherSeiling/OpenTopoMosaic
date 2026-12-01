@@ -269,12 +269,85 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
     process_with(gdal, vrt, size, gt, seam, fix_px, dir, false)
 }
 
-/// Same as `process`, optionally writing a 3-band + internal-mask GeoTIFF (`-mask 4`) directly
-/// for `combine` so a second `gdal_translate` pass is unnecessary.
+/// Compose `[xoff..xoff+xs, yoff..yoff+ys]` directly from plain GeoTIFF inputs via `tiff` window
+/// decoding when every input overlapping the window is a north-up `-tap`-aligned RGBA TIFF.
+fn read_window_direct(sources: &[(PathBuf, [f64; 4])], gt: [f64; 6], xoff: i64, yoff: i64, xs: i64, ys: i64) -> Option<Vec<u8>> {
+    if sources.is_empty() || gt[1] <= 0.0 || gt[5] >= 0.0 || xs <= 0 || ys <= 0 {
+        return None;
+    }
+    let rx = gt[1];
+    let ry = -gt[5];
+    let (rw, rh) = (xs as usize, ys as usize);
+    let n = rw * rh;
+    let wx0 = gt[0] + xoff as f64 * rx;
+    let wx1 = wx0 + rw as f64 * rx;
+    let wy1 = gt[3] - yoff as f64 * ry;
+    let wy0 = wy1 - rh as f64 * ry;
+
+    let mut out = vec![0u8; 4 * n];
+    let mut hits = 0usize;
+    for (src, ext) in sources {
+        let ix0 = wx0.max(ext[0]);
+        let ix1 = wx1.min(ext[2]);
+        let iy0 = wy0.max(ext[1]);
+        let iy1 = wy1.min(ext[3]);
+        if ix1 - ix0 <= rx * 0.5 || iy1 - iy0 <= ry * 0.5 {
+            continue;
+        }
+        let sx0 = ((ix0 - ext[0]) / rx).round() as isize;
+        let sy0 = ((ext[3] - iy1) / ry).round() as isize;
+        let dx0 = ((ix0 - wx0) / rx).round() as isize;
+        let dy0 = ((wy1 - iy1) / ry).round() as isize;
+        let cw = ((ix1 - ix0) / rx).round() as isize;
+        let ch = ((iy1 - iy0) / ry).round() as isize;
+        if sx0 < 0 || sy0 < 0 || dx0 < 0 || dy0 < 0 || cw <= 0 || ch <= 0 {
+            return None;
+        }
+        let (dx0, dy0, cw, ch) = (dx0 as usize, dy0 as usize, cw as usize, ch as usize);
+        if dx0 + cw > rw || dy0 + ch > rh {
+            return None;
+        }
+        let sub = histopo_core::raster::read_rgba_window_bsq(src, sx0 as usize, sy0 as usize, cw, ch).ok()?;
+        let sn = cw * ch;
+        for yy in 0..ch {
+            for xx in 0..cw {
+                let si = yy * cw + xx;
+                let a = sub[3 * sn + si];
+                if a > 0 {
+                    let di = (dy0 + yy) * rw + (dx0 + xx);
+                    out[di] = sub[si];
+                    out[n + di] = sub[sn + si];
+                    out[2 * n + di] = sub[2 * sn + si];
+                    out[3 * n + di] = a;
+                }
+            }
+        }
+        hits += 1;
+    }
+    (hits > 0).then_some(out)
+}
+
+/// Same as `process`, optionally reading directly from plain `.tif` sources and writing an internal-mask GeoTIFF.
 #[allow(clippy::too_many_arguments)]
 pub fn process_with(
     gdal: &Gdal,
     vrt: &Path,
+    size: (i64, i64),
+    gt: [f64; 6],
+    seam: SeamGeom,
+    fix_px: i64,
+    dir: &Path,
+    internal_mask: bool,
+) -> Result<Seam> {
+    process_with_sources(gdal, vrt, &[], size, gt, seam, fix_px, dir, internal_mask)
+}
+
+/// Measure and optionally repair one seam, preferring in-process TIFF compositing over `sources` when available.
+#[allow(clippy::too_many_arguments)]
+pub fn process_with_sources(
+    gdal: &Gdal,
+    vrt: &Path,
+    sources: &[(PathBuf, [f64; 4])],
     size: (i64, i64),
     gt: [f64; 6],
     seam: SeamGeom,
@@ -298,13 +371,17 @@ pub fn process_with(
     std::fs::create_dir_all(dir)?;
     let stem = dir.join(format!("seam_{a}_{b}"));
     let bin = stem.with_extension("bin");
-    let srcwin: Vec<String> = [xoff, yoff, xs, ys].iter().map(|v| v.to_string()).collect();
-    let mut args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-b", "1", "-b", "2", "-b", "3", "-b", "4", "-srcwin"].iter().map(Into::into).collect();
-    args.extend(srcwin.iter().map(Into::into));
-    args.push(vrt.as_os_str().to_owned());
-    args.push(bin.as_os_str().to_owned());
-    gdal.run("gdal_translate", &args).with_context(|| format!("reading seam {a}/{b}"))?;
-    let raw = std::fs::read(&bin)?;
+    let raw = if let Some(buf) = read_window_direct(sources, gt, xoff, yoff, xs, ys) {
+        buf
+    } else {
+        let srcwin: Vec<String> = [xoff, yoff, xs, ys].iter().map(|v| v.to_string()).collect();
+        let mut args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-b", "1", "-b", "2", "-b", "3", "-b", "4", "-srcwin"].iter().map(Into::into).collect();
+        args.extend(srcwin.iter().map(Into::into));
+        args.push(vrt.as_os_str().to_owned());
+        args.push(bin.as_os_str().to_owned());
+        gdal.run("gdal_translate", &args).with_context(|| format!("reading seam {a}/{b}"))?;
+        std::fs::read(&bin)?
+    };
     let (rw, rh) = (xs as usize, ys as usize);
     let n = rw * rh;
     anyhow::ensure!(raw.len() >= 4 * n, "short seam read");
@@ -327,7 +404,7 @@ pub fn process_with(
         cleanup(&stem);
         return Ok(out);
     };
-    // write the patch back in raster orientation (ENVI header from gdal_translate keeps georef)
+    // write the patch back in raster orientation with explicit ENVI header + georef
     let mut bytes = vec![0u8; 4 * n];
     for band in 0..4 {
         for y in 0..rh {
@@ -338,16 +415,25 @@ pub fn process_with(
         }
     }
     std::fs::write(&bin, bytes)?;
-    // GTiff with an alpha band or internal mask, so the VRT composites only touched pixels.
+    let hdr_txt = format!(
+        "ENVI\nsamples = {rw}\nlines = {rh}\nbands = 4\nheader offset = 0\nfile type = ENVI Standard\ndata type = 1\ninterleave = bsq\nbyte order = 0\n"
+    );
+    std::fs::write(stem.with_extension("hdr"), hdr_txt)?;
+    let ulx = gt[0] + xoff as f64 * gt[1];
+    let uly = gt[3] + yoff as f64 * gt[5];
+    let lrx = ulx + rw as f64 * gt[1];
+    let lry = uly + rh as f64 * gt[5];
     let tif = if internal_mask { stem.with_extension("m.tif") } else { stem.with_extension("tif") };
     let base_args: Vec<&str> = if internal_mask {
-        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4"]
+        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4", "-a_srs", "EPSG:3857"]
     } else {
-        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-colorinterp", "red,green,blue,alpha"]
+        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-colorinterp", "red,green,blue,alpha", "-a_srs", "EPSG:3857"]
     };
+    let ullr: [std::ffi::OsString; 5] = ["-a_ullr".into(), format!("{ulx:.9}").into(), format!("{uly:.9}").into(), format!("{lrx:.9}").into(), format!("{lry:.9}").into()];
     let args: Vec<std::ffi::OsString> = base_args
         .into_iter()
         .map(Into::into)
+        .chain(ullr)
         .chain([bin.as_os_str().to_owned(), tif.as_os_str().to_owned()])
         .collect();
     gdal.run("gdal_translate", &args).with_context(|| format!("writing seam patch {a}/{b}"))?;

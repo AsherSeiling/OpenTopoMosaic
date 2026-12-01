@@ -126,6 +126,13 @@ Once `[OK]` across the board, sync the USGS HTMC catalog (~186,000+ scans) into 
   python3 scripts/blocks.py --state Tennessee --name tn --template configs/putnam.toml --prune
   ```
 
+- **Docker (Ubuntu 24.04 + GDAL + PROJ NADCON5 + Planner GUI):**
+  ```bash
+  docker build -t opentopomosaic .
+  docker run -p 8765:8765 -v ~/histopo-work:/work opentopomosaic
+  ```
+  Then open `http://127.0.0.1:8765` in your browser.
+
 ---
 
 ## 6. Troubleshooting

@@ -669,16 +669,32 @@ pub fn run_clip_streaming(
     bands.dedup();
     let mut zooms: BTreeMap<String, u8> = BTreeMap::new();
     for band in bands {
+        let primary_scales: &[u32] = cfg.band(band).map(|bc| bc.scales.as_slice()).unwrap_or(&[]);
         let mut samples = Vec::new();
-        for (s, b) in work.iter().filter(|(_, b)| *b == band) {
-            if let Some(n) = probes.get(&s.scan_id).and_then(|p| p.native) {
-                samples.push(n);
-            } else if let Some(sc) = read_sidecar(layout, b, s.scan_id).filter(|sc| sc.native_res_3857 > 0.0) {
-                samples.push(sc.native_res_3857);
+        for &prefer_primary in &[true, false] {
+            if !samples.is_empty() {
+                break;
+            }
+            for (s, b) in work.iter().filter(|(_, b)| *b == band) {
+                if prefer_primary && !primary_scales.is_empty() && !primary_scales.contains(&s.scale) {
+                    continue;
+                }
+                if let Some(n) = probes.get(&s.scan_id).and_then(|p| p.native) {
+                    samples.push(n);
+                } else if let Some(sc) = read_sidecar(layout, b, s.scan_id).filter(|sc| sc.native_res_3857 > 0.0) {
+                    samples.push(sc.native_res_3857);
+                }
             }
         }
         if samples.is_empty() {
-            let pending: Vec<&Sheet> = work.iter().filter(|(s, b)| *b == band && expected.contains(&s.scan_id)).map(|(s, _)| *s).collect();
+            let mut pending: Vec<&Sheet> = work
+                .iter()
+                .filter(|(s, b)| *b == band && expected.contains(&s.scan_id) && (primary_scales.is_empty() || primary_scales.contains(&s.scale)))
+                .map(|(s, _)| *s)
+                .collect();
+            if pending.is_empty() {
+                pending = work.iter().filter(|(s, b)| *b == band && expected.contains(&s.scan_id)).map(|(s, _)| *s).collect();
+            }
             let picks = spread(&pending, 5);
             samples = pool.install(|| {
                 picks

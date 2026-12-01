@@ -53,10 +53,14 @@ pub fn combine_layer_with(
     let mut meta: BTreeMap<u64, Sheet> = BTreeMap::new();
     let mut bytes = 0;
     for (i, (layout, plan)) in blocks.iter().enumerate() {
-        let cog = layout.cog_path(epoch, band);
+        let cog = if layout.cog_path(epoch, band).exists() {
+            layout.cog_path(epoch, band)
+        } else {
+            layout.aoi_dir().join(format!("histopo_{epoch}_{band}_{}.vrt", layout.aoi_name))
+        };
         let Some(layer) = plan.layer(epoch, band) else { continue };
         if !cog.exists() {
-            tracing::warn!(block = %layout.aoi_dir().display(), "no COG for {epoch}/{band}; block skipped");
+            tracing::warn!(block = %layout.aoi_dir().display(), "no COG or VRT for {epoch}/{band}; block skipped");
             continue;
         }
         bytes += std::fs::metadata(&cog).map(|m| m.len()).unwrap_or(0);

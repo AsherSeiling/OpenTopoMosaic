@@ -979,8 +979,10 @@ dependencies = [
  "anyhow",
  "histopo-core",
  "rayon",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tracing",
 ]

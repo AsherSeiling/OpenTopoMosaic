@@ -90,12 +90,15 @@ cargo build --release
 ./target/release/histopo run --config configs/putnam.toml [--resume] [--stage clip]
 ./target/release/histopo qa --config configs/putnam.toml
 ./target/release/histopo publish --config configs/putnam.toml --target qgis
+./target/release/histopo export --config configs/putnam.toml --format pmtiles
+./target/release/histopo merge --config configs/region.toml --states configs/tn.toml configs/ky.toml
 ./target/release/histopo clean --config configs/putnam.toml [--all-aois] [--prune-clipped] [--drop-ovr] [--dry-run]
 scripts/build.sh --state Tennessee --name tn50s --template configs/tn_1950s.toml   # whole state + progress bar
 scripts/gui.sh [--port 8765]                                                # localhost Area & Edition Planner GUI
 ./scripts/doctor.sh                                                        # verify Rust, GDAL, PROJ NADCON5, catalog
 ./scripts/make_fixtures.sh      # regenerate synthetic GeoTIFF fixtures
 scripts/years.py --region putnam=~/histopo-work/regions/putnam.geojson --region conus=conus --out years.md
+scripts/align_check.py --config configs/putnam.toml [--write-overrides]
 ```
 Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard failure.
 

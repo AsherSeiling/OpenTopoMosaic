@@ -215,6 +215,87 @@ pub fn sample_rgb_window_u8(path: &Path, frac: f64, max_px: usize) -> Result<Vec
     Ok(grid.into_iter().filter(|p| p[0] as u16 + p[1] as u16 + p[2] as u16 > 0).collect())
 }
 
+/// Chunk-sparse single-band 8-bit image holding only the TIFF strips/tiles needed for specific boxes.
+pub struct SparseBandU8 {
+    pub w: usize,
+    pub h: usize,
+    cw: usize,
+    ch: usize,
+    chunks: std::collections::HashMap<(usize, usize), (usize, usize, Vec<u8>)>,
+}
+
+impl SparseBandU8 {
+    pub fn at(&self, x: usize, y: usize) -> Option<u8> {
+        if x >= self.w || y >= self.h {
+            return None;
+        }
+        let tx = x / self.cw;
+        let ty = y / self.ch;
+        let (dw, dh, ref px) = *self.chunks.get(&(tx, ty))?;
+        let lx = x - tx * self.cw;
+        let ly = y - ty * self.ch;
+        (lx < dw && ly < dh).then(|| px[ly * dw + lx])
+    }
+}
+
+/// Decode only the TIFF chunks intersecting any pixel box `(x0, y0, x1, y1)` for one 1-based band.
+pub fn read_band_boxes_u8(path: &Path, band_1based: usize, boxes: &[(usize, usize, usize, usize)]) -> Result<SparseBandU8> {
+    use std::collections::{BTreeSet, HashMap};
+
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    let (w, h) = dec.dimensions()?;
+    let spp = samples_per_pixel(dec.colortype()?)?;
+    anyhow::ensure!(band_1based >= 1 && band_1based <= spp, "band {band_1based} out of range {spp}");
+    check_chunky(&mut dec)?;
+    let (w, h) = (w as usize, h as usize);
+    let (cw, ch) = dec.chunk_dimensions();
+    let (cw, ch) = (cw as usize, ch as usize);
+    anyhow::ensure!(cw > 0 && ch > 0, "zero TIFF chunk size");
+    let tiles_x = w.div_ceil(cw);
+    let tiles_y = h.div_ceil(ch);
+
+    let mut needed: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for &(bx0, by0, bx1, by1) in boxes {
+        let x0 = bx0.min(w.saturating_sub(1));
+        let y0 = by0.min(h.saturating_sub(1));
+        let x1 = bx1.min(w);
+        let y1 = by1.min(h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let tx0 = x0 / cw;
+        let tx1 = ((x1 - 1) / cw).min(tiles_x - 1);
+        let ty0 = y0 / ch;
+        let ty1 = ((y1 - 1) / ch).min(tiles_y - 1);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                needed.insert((tx, ty));
+            }
+        }
+    }
+
+    let b = band_1based - 1;
+    let mut chunks = HashMap::with_capacity(needed.len());
+    for (tx, ty) in needed {
+        let chunk_idx = (ty * tiles_x + tx) as u32;
+        let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
+        let (dw, dh) = (dw as usize, dh as usize);
+        let DecodingResult::U8(raw) = dec.read_chunk(chunk_idx)? else {
+            bail!("non-u8 chunk");
+        };
+        let n = dw * dh;
+        anyhow::ensure!(raw.len() >= n * spp, "short TIFF chunk");
+        let band_px = if spp == 1 {
+            raw[..n].to_vec()
+        } else {
+            raw[..n * spp].chunks_exact(spp).map(|px| px[b]).collect()
+        };
+        chunks.insert((tx, ty), (dw, dh, band_px));
+    }
+    Ok(SparseBandU8 { w, h, cw, ch, chunks })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +402,28 @@ mod tests {
         let (rw, rh, ext) = read_geotiff_bounds(&path).unwrap();
         assert_eq!((rw, rh), (8, 6));
         assert_eq!(ext, [100.0, 200.0 - 15.0, 100.0 + 20.0, 200.0]);
+    }
+
+    #[test]
+    fn sparse_band_reads_requested_box_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.tif");
+        let (w, h) = (12u32, 12u32);
+        let mut pixels = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push((x * 5 + y) as u8);
+                pixels.push((100 + x + y) as u8);
+                pixels.push(50);
+            }
+        }
+        let mut buf = Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut buf).unwrap();
+        enc.write_image::<tiff::encoder::colortype::RGB8>(w, h, &pixels).unwrap();
+        std::fs::write(&path, buf.into_inner()).unwrap();
+
+        let sp = read_band_boxes_u8(&path, 2, &[(3, 4, 6, 7)]).unwrap();
+        assert_eq!(sp.at(4, 5), Some((100 + 4 + 5) as u8));
+        assert_eq!(sp.at(5, 6), Some((100 + 5 + 6) as u8));
     }
 }

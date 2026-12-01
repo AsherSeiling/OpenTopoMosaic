@@ -59,16 +59,25 @@ pub struct Gcp {
     pub dev: f64,
 }
 
-/// A single-band 8-bit image in memory.
+/// A single-band 8-bit image in memory (either full buffer or chunk-sparse TIFF edge boxes).
 pub struct Gray {
     pub w: usize,
     pub h: usize,
     pub px: Vec<u8>,
+    sparse: Option<crate::raster::SparseBandU8>,
 }
 
 impl Gray {
     fn at(&self, x: i64, y: i64) -> Option<f64> {
-        (x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h).then(|| self.px[y as usize * self.w + x as usize] as f64)
+        if x < 0 || y < 0 || (x as usize) >= self.w || (y as usize) >= self.h {
+            return None;
+        }
+        let (xu, yu) = (x as usize, y as usize);
+        if let Some(sp) = &self.sparse {
+            sp.at(xu, yu).map(f64::from)
+        } else {
+            Some(self.px[yu * self.w + xu] as f64)
+        }
     }
 }
 
@@ -216,13 +225,41 @@ fn expected(gdal: &Gdal, info: &serde_json::Value, b: &Bounds, datum: &Datum) ->
     Ok(edges)
 }
 
-/// Read band `band` of `src` at full resolution into memory (direct `tiff` decode first,
-/// falling back to GDAL ENVI for VRTs or paletted/non-u8 sources).
-fn read_gray(gdal: &Gdal, src: &Path, band: usize, w: usize, h: usize, tmp: &Path) -> Result<Gray> {
+fn edge_boxes(edges: &EdgeSamples, w: usize, h: usize) -> Vec<(usize, usize, usize, usize)> {
+    let mut boxes = Vec::with_capacity(4);
+    let pad = (SEARCH + ALONG + 2) as usize;
+    for (e, pts) in edges.iter().enumerate() {
+        let vertical = e == 0 || e == 2;
+        let (rx, ry) = if vertical { (SEARCH.max(ALONG) as usize + 2, ALONG as usize + 2) } else { (ALONG as usize + 2, SEARCH.max(ALONG) as usize + 2) };
+        let (rx, ry) = (rx.max(pad), ry.max(pad));
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        for &(_, _, _, x, y) in pts {
+            let (xr, yr) = (x.round() as isize, y.round() as isize);
+            min_x = min_x.min((xr - rx as isize).max(0) as usize);
+            min_y = min_y.min((yr - ry as isize).max(0) as usize);
+            max_x = max_x.max(((xr + rx as isize + 1).max(0) as usize).min(w));
+            max_y = max_y.max(((yr + ry as isize + 1).max(0) as usize).min(h));
+        }
+        if min_x < max_x && min_y < max_y {
+            boxes.push((min_x, min_y, max_x, max_y));
+        }
+    }
+    boxes
+}
+
+/// Read only the edge search regions of band `band` of `src` (chunk-sparse `tiff` decode first,
+/// falling back to dense TIFF or GDAL ENVI for VRTs / paletted sources).
+fn read_gray(gdal: &Gdal, src: &Path, band: usize, w: usize, h: usize, edges: &EdgeSamples, tmp: &Path) -> Result<Gray> {
     if src.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff")) {
+        let boxes = edge_boxes(edges, w, h);
+        if let Ok(sp) = crate::raster::read_band_boxes_u8(src, band, &boxes) {
+            if sp.w == w && sp.h == h {
+                return Ok(Gray { w, h, px: Vec::new(), sparse: Some(sp) });
+            }
+        }
         if let Ok((tw, th, px)) = crate::raster::read_band_u8(src, band) {
             if tw == w && th == h && px.len() >= w * h {
-                return Ok(Gray { w, h, px });
+                return Ok(Gray { w, h, px, sparse: None });
             }
         }
     }
@@ -234,7 +271,7 @@ fn read_gray(gdal: &Gdal, src: &Path, band: usize, w: usize, h: usize, tmp: &Pat
     let _ = std::fs::remove_file(tmp.with_extension("hdr"));
     let px = px?;
     anyhow::ensure!(px.len() >= w * h, "short read of {}", src.display());
-    Ok(Gray { w, h, px })
+    Ok(Gray { w, h, px, sparse: None })
 }
 
 /// Measure the neatline of `src` (RGB or its RGB VRT) and, when the deviation is worth
@@ -246,7 +283,7 @@ pub fn correct(gdal: &Gdal, src: &Path, info: &serde_json::Value, b: &Bounds, da
     anyhow::ensure!(w > 0 && h > 0, "no raster size");
     let edges = expected(gdal, info, b, datum)?;
     let bands = info["bands"].as_array().map(|b| b.len()).unwrap_or(1);
-    let img = read_gray(gdal, src, if bands >= 3 { 2 } else { 1 }, w, h, &out_vrt.with_extension("gray"))?;
+    let img = read_gray(gdal, src, if bands >= 3 { 2 } else { 1 }, w, h, &edges, &out_vrt.with_extension("gray"))?;
     let (gcps, found) = detect(&img, &edges);
     drop(img);
     let n = gcps.len();
@@ -309,7 +346,7 @@ mod tests {
             edges[2].push((t, 1.0, t, x1 as f64, yy));
             edges[3].push((t, t, 1.0, xx, y0 as f64));
         }
-        (Gray { w, h, px }, edges)
+        (Gray { w, h, px, sparse: None }, edges)
     }
 
     #[test]
@@ -334,7 +371,7 @@ mod tests {
 
     #[test]
     fn missing_line_is_not_invented() {
-        let mut img = Gray { w: 200, h: 200, px: vec![200u8; 40_000] };
+        let mut img = Gray { w: 200, h: 200, px: vec![200u8; 40_000], sparse: None };
         img.px[0] = 0;
         let mut edges: EdgeSamples = Default::default();
         for k in 0..SAMPLES {

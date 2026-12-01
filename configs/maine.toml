@@ -16,6 +16,8 @@ name = "24k"
 scales = [20000, 21120, 24000, 25000, 30000, 31680]
 grid_sizes = ["7.5 X 7.5 Minute"]
 exclude_variations = ["OrthophotoQuad", "OrthophotoMap", "Planimetric"]
+fallback_scales = [48000, 50000, 62500, 63360]
+fallback_grid_sizes = ["15 X 15 Minute"]
 
 [[epochs]]
 name = "latest"

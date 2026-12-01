@@ -152,6 +152,7 @@
             <option value="62k">62.5k (15' quads)</option>
             <option value="100k">100k (30'x60')</option>
             <option value="250k">250k (1°x2°)</option>
+            <option value="multiscale">All Scale Bands (250k→24k)</option>
           </select>
         </div>
         <div>
@@ -222,6 +223,9 @@
         <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
           <input type="checkbox" id="chk-wood-only" /> Woodland-tagged editions only
         </label>
+        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
+          <input type="checkbox" id="chk-red-grid" /> Remove red PLSS / land-survey lines
+        </label>
       </div>
     </div>
 
@@ -239,7 +243,10 @@
 
     <div class="card">
       <h2>4. Output Directory &amp; Run</h2>
-      <label>Output / Work Directory</label>
+      <div class="row" style="justify-content:space-between; margin-bottom:2px;">
+        <label style="margin:0">Output / Work Directory</label>
+        <span class="badge" id="disk-badge" style="font-size:10.5px;">-- GB free</span>
+      </div>
       <div class="row" style="margin-top:2px">
         <input id="inp-workdir" placeholder="/Users/.../histopo-work" style="flex:1" />
         <button id="btn-browse-dir" title="Pick output folder">Browse…</button>
@@ -257,6 +264,11 @@
           <input type="checkbox" id="chk-blocks-mode" /> Use block runner (<code>scripts/blocks.py</code> for States/CONUS)
         </label>
       </div>
+      <div id="blocks-opts" style="display:none; margin-top:6px; grid-template-columns:1fr 1fr 1fr; gap:6px;">
+        <div><label>Min Free GB</label><input id="inp-min-free" type="number" placeholder="50" /></div>
+        <div><label>Budget GB</label><input id="inp-budget" type="number" placeholder="any" /></div>
+        <div><label>Jobs</label><input id="inp-blk-jobs" type="number" placeholder="1" /></div>
+      </div>
       <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
         <button id="btn-save" class="good" style="width:100%">1. Save Config, AOI &amp; Dataset Files</button>
         <div class="row">
@@ -268,11 +280,44 @@
           <button id="btn-stop" style="display:none; border-color:var(--bad); color:var(--bad);">Stop Running Job</button>
         </div>
       </div>
+      <div id="prog-wrap" style="display:none; margin-top:6px;">
+        <div class="row" style="justify-content:space-between; font-size:11px; margin-bottom:2px;">
+          <span id="prog-label" class="muted">Starting…</span>
+          <span id="prog-pct" class="muted">0%</span>
+        </div>
+        <div style="background:#0f1419; border:1px solid var(--border); border-radius:4px; height:8px; overflow:hidden;">
+          <div id="prog-bar" style="width:0%; height:100%; background:var(--accent); transition:width 0.25s;"></div>
+        </div>
+      </div>
       <div class="row" style="margin-top:4px; justify-content:space-between;">
         <div id="status-msg" class="muted"></div>
         <button id="btn-copy-cli" style="display:none; padding:2px 7px; font-size:11px;">Copy CLI</button>
       </div>
       <pre id="cli-out" style="display:none"></pre>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+        <h2 style="margin:0">5. Review Outputs, Triage &amp; Tools</h2>
+        <button id="btn-refresh-out" style="padding:2px 7px; font-size:11px;">Refresh</button>
+      </div>
+      <div id="out-rasters" class="muted" style="font-size:11.5px; margin-bottom:6px;">No built mosaic found for current AOI yet.</div>
+      <div id="out-pdfs" style="display:flex; flex-wrap:wrap; gap:4px; margin-bottom:6px;"></div>
+      <div id="out-quarantine" style="display:flex; flex-direction:column; gap:6px; margin-bottom:6px;"></div>
+      <div style="display:flex; flex-direction:column; gap:5px; margin-top:4px;">
+        <div class="row">
+          <button id="btn-export-pmtiles" style="flex:1; font-size:11.5px;">Export PMTiles v3</button>
+          <button id="btn-years-audit" style="flex:1; font-size:11.5px;">Years Matrix</button>
+        </div>
+        <div class="row">
+          <button id="btn-align-check" style="flex:1; font-size:11.5px;">Check 3DEP/NHD Align</button>
+          <button id="btn-align-apply" style="flex:1; font-size:11.5px;">Auto-Apply Shifts</button>
+        </div>
+        <div class="row">
+          <input id="inp-bench-base" placeholder="baseline AOI name or path" style="flex:1; font-size:11.5px;" />
+          <button id="btn-bench-compare" style="font-size:11.5px;">Bench Compare</button>
+        </div>
+      </div>
     </div>
   </aside>
 
@@ -358,6 +403,7 @@
 
     const aoiLayer = L.geoJSON(null, { style: { color: "#38bdf8", weight: 2, fillOpacity: 0.05 } }).addTo(map);
     const cellsLayer = L.layerGroup().addTo(map);
+    let cogOverlay = null;
 
     function yearColor(y) {
       if (!y) return "#ef4444";
@@ -426,9 +472,14 @@
         exclude_variations: document.getElementById("chk-excl-ortho").checked ? ["OrthophotoQuad", "OrthophotoMap", "Planimetric"] : [],
         standard_only: document.getElementById("chk-std-only").checked,
         woodland_only: document.getElementById("chk-wood-only").checked,
+        remove_red_grid: document.getElementById("chk-red-grid").checked,
         pinned: state.pinned,
         blacklisted: Array.from(state.blacklisted),
         prune_clipped: document.getElementById("chk-prune").checked,
+        min_free_gb: document.getElementById("inp-min-free").value.trim() || null,
+        budget_gb: document.getElementById("inp-budget").value.trim() || null,
+        blocks_jobs: document.getElementById("inp-blk-jobs").value.trim() || null,
+        baseline_aoi: document.getElementById("inp-bench-base").value.trim() || null,
         work_dir: document.getElementById("inp-workdir").value.trim() || null,
       };
     }
@@ -814,8 +865,13 @@
     document.getElementById("btn-dl-pdf").onclick = () => downloadDataset("pdf");
 
     // Output dir & Run labels
+    function renderDisk(disk) {
+      const b = document.getElementById("disk-badge");
+      if (disk && disk.free_gb != null) b.textContent = `${disk.free_gb} / ${disk.total_gb} GB free`;
+    }
     function syncRunButtonLabels() {
       const useBlocks = document.getElementById("chk-blocks-mode").checked;
+      document.getElementById("blocks-opts").style.display = useBlocks ? "grid" : "none";
       document.getElementById("btn-plan").textContent = useBlocks
         ? "2a. Plan State/CONUS Blocks (Dry)"
         : "2a. Preview Plan Only (Dry)";
@@ -824,13 +880,16 @@
         : "2b. Build Final Mosaic";
     }
     document.getElementById("chk-blocks-mode").onchange = syncRunButtonLabels;
+    document.getElementById("inp-aoiname").addEventListener("change", () => refreshOutputs());
 
     async function applyWorkDir(rawDir) {
       const res = await api("/api/set_work", { work_dir: rawDir });
       if (!res.ok) { setStatus(res.error || "Failed to set output directory", true); return; }
       document.getElementById("inp-workdir").value = res.work_dir;
+      if (res.disk) renderDisk(res.disk);
       setStatus(`Output directory set to ${res.work_dir}`);
       refreshQuery();
+      refreshOutputs();
     }
     document.getElementById("btn-set-dir").onclick = () => {
       applyWorkDir(document.getElementById("inp-workdir").value.trim());
@@ -840,6 +899,72 @@
       if (!res.ok) { setStatus(res.error || "Folder picker cancelled", true); return; }
       await applyWorkDir(res.path);
     };
+
+    async function refreshOutputs() {
+      const aoi = document.getElementById("inp-aoiname").value.trim() || "custom_aoi";
+      const out = await api(`/api/outputs?aoi=${encodeURIComponent(aoi)}`);
+      const rEl = document.getElementById("out-rasters");
+      const pEl = document.getElementById("out-pdfs");
+      const qEl = document.getElementById("out-quarantine");
+      pEl.innerHTML = "";
+      qEl.innerHTML = "";
+      if (!out.exists || (!out.rasters.length && !out.pdfs.length && !out.quarantine.length)) {
+        rEl.innerHTML = '<span class="muted">No built outputs found for current AOI yet.</span>';
+        return;
+      }
+      rEl.innerHTML = "";
+      for (const name of out.rasters) {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.cssText = "justify-content:space-between; margin-bottom:4px;";
+        row.innerHTML = `<code>${name}</code><span><button class="btn-ov" style="padding:2px 6px; font-size:11px;">Overlay on Map</button> <button class="btn-ov-clr" style="padding:2px 6px; font-size:11px;">Clear</button></span>`;
+        row.querySelector(".btn-ov").onclick = async () => {
+          setStatus(`Rendering ${name} preview…`);
+          const pv = await api(`/api/cog_preview?aoi=${encodeURIComponent(out.aoi)}&name=${encodeURIComponent(name)}`);
+          if (!pv.ok) { setStatus(pv.error || "Preview failed", true); return; }
+          if (cogOverlay) map.removeLayer(cogOverlay);
+          cogOverlay = L.imageOverlay(pv.image_url, pv.bounds_sw_ne, { opacity: 0.85 }).addTo(map);
+          map.fitBounds(pv.bounds_sw_ne);
+          setStatus(`Overlaying ${name}`);
+        };
+        row.querySelector(".btn-ov-clr").onclick = () => {
+          if (cogOverlay) { map.removeLayer(cogOverlay); cogOverlay = null; }
+        };
+        rEl.appendChild(row);
+      }
+      if (out.pmtiles && out.pmtiles.length) {
+        const pmNote = document.createElement("div");
+        pmNote.className = "muted";
+        pmNote.textContent = `Tiles: ${out.pmtiles.join(", ")}`;
+        rEl.appendChild(pmNote);
+      }
+      for (const pdf of out.pdfs || []) {
+        const a = document.createElement("a");
+        a.href = `/api/file?aoi=${encodeURIComponent(out.aoi)}&rel=${encodeURIComponent(pdf.rel)}`;
+        a.target = "_blank";
+        a.style.cssText = "background:#0f1419; border:1px solid var(--border); color:var(--accent); padding:2px 6px; border-radius:4px; font-size:11px; text-decoration:none;";
+        a.textContent = pdf.label;
+        pEl.appendChild(a);
+      }
+      for (const q of out.quarantine || []) {
+        const box = document.createElement("div");
+        box.style.cssText = "background:#0f1419; border:1px solid var(--border); border-radius:6px; padding:6px; font-size:11px;";
+        const imgHtml = q.thumb_rel
+          ? `<img src="/api/file?aoi=${encodeURIComponent(out.aoi)}&rel=${encodeURIComponent(q.thumb_rel)}" style="max-width:100%; border-radius:4px; margin:4px 0; display:block;" />`
+          : "";
+        box.innerHTML = `<div><strong>Scan ${q.scan_id}</strong> (${q.stage}/${q.check}): <span class="muted">${q.detail || ""}</span></div>${imgHtml}<div class="row" style="margin-top:4px;"><button class="q-acc" style="padding:2px 6px; font-size:10.5px;">qa_accept</button><button class="q-nad27" style="padding:2px 6px; font-size:10.5px;">Force NAD27</button><button class="q-ban" style="padding:2px 6px; font-size:10.5px; border-color:var(--bad); color:var(--bad);">Ban</button></div>`;
+        const doTriage = async (action, datum) => {
+          const r = await api("/api/triage", { aoi_name: out.aoi, scan_id: q.scan_id, action, datum });
+          if (!r.ok) { setStatus(r.error || "Triage failed", true); return; }
+          setStatus(`Updated overrides.toml: ${action} ${q.scan_id}`);
+        };
+        box.querySelector(".q-acc").onclick = () => doTriage("qa_accept");
+        box.querySelector(".q-nad27").onclick = () => doTriage("force_datum", "NAD27");
+        box.querySelector(".q-ban").onclick = () => doTriage("blacklist");
+        qEl.appendChild(box);
+      }
+    }
+    document.getElementById("btn-refresh-out").onclick = refreshOutputs;
 
     // Save & Run
     document.getElementById("btn-save").onclick = async () => {
@@ -853,6 +978,7 @@
       const ds = res.dataset_csv ? `\nDataset: ${res.dataset_csv}` : "";
       const extra = res.blocks_cmd ? `\n\n# State / CONUS block build:\n${res.blocks_cmd}` : "";
       pre.textContent = `Work:   ${res.work_dir}\nConfig: ${res.config_path}\nAOI:    ${res.aoi_geojson}${ds}\n\n${res.plan_cmd}\n${res.run_cmd}${extra}`;
+      refreshOutputs();
     };
     document.getElementById("btn-copy-cli").onclick = async () => {
       const txt = document.getElementById("cli-out").textContent;
@@ -860,35 +986,47 @@
       setStatus("Copied CLI commands to clipboard");
     };
 
-    async function launch(baseMode) {
+    async function launch(baseMode, saveFirst = true) {
       let mode = baseMode;
-      if (baseMode !== "clean") {
+      if (baseMode === "plan" || baseMode === "run") {
         const useBlocks = document.getElementById("chk-blocks-mode").checked;
         mode = useBlocks ? (baseMode === "plan" ? "blocks_plan" : "blocks_run") : baseMode;
       }
-      const saved = await api("/api/save", currentPayload());
-      if (saved.error) { setStatus(saved.error, true); return; }
+      if (saveFirst) {
+        const saved = await api("/api/save", currentPayload());
+        if (saved.error) { setStatus(saved.error, true); return; }
+      }
       const res = await api("/api/run", { ...currentPayload(), mode });
       if (!res.ok) { setStatus(res.error || res.message, true); return; }
       setStatus(`Started: ${res.message}`);
       document.getElementById("btn-stop").style.display = "inline-block";
+      document.getElementById("prog-wrap").style.display = "block";
       const pre = document.getElementById("cli-out");
       pre.style.display = "block";
       if (state.pollTimer) clearInterval(state.pollTimer);
       state.pollTimer = setInterval(async () => {
         const st = await api("/api/run/status");
+        document.getElementById("prog-bar").style.width = `${st.progress_pct || 0}%`;
+        document.getElementById("prog-pct").textContent = `${st.progress_pct || 0}%`;
+        document.getElementById("prog-label").textContent = st.progress_label || st.status;
         pre.textContent = `[${st.status}] ${st.cmd}\n` + st.lines.slice(-40).join("\n");
         pre.scrollTop = pre.scrollHeight;
         if (st.status !== "running") {
           clearInterval(state.pollTimer);
           document.getElementById("btn-stop").style.display = "none";
           setStatus(`Finished (${st.status}, exit ${st.exit_code})`, st.exit_code === 2);
+          refreshOutputs();
         }
       }, 1000);
     }
-    document.getElementById("btn-plan").onclick = () => launch("plan");
-    document.getElementById("btn-run").onclick = () => launch("run");
-    document.getElementById("btn-clean").onclick = () => launch("clean");
+    document.getElementById("btn-plan").onclick = () => launch("plan", true);
+    document.getElementById("btn-run").onclick = () => launch("run", true);
+    document.getElementById("btn-clean").onclick = () => launch("clean", true);
+    document.getElementById("btn-export-pmtiles").onclick = () => launch("export_pmtiles", false);
+    document.getElementById("btn-align-check").onclick = () => launch("align_check", false);
+    document.getElementById("btn-align-apply").onclick = () => launch("align_apply", false);
+    document.getElementById("btn-years-audit").onclick = () => launch("years_audit", true);
+    document.getElementById("btn-bench-compare").onclick = () => launch("bench_compare", false);
     document.getElementById("btn-stop").onclick = async () => {
       const res = await api("/api/run/stop", {});
       setStatus(res.message, !res.ok);
@@ -897,6 +1035,7 @@
     (async () => {
       const info = await api("/api/info");
       if (info.work_dir) document.getElementById("inp-workdir").value = info.work_dir;
+      if (info.disk) renderDisk(info.disk);
       const badge = document.getElementById("cat-badge");
       badge.textContent = info.catalog.exists ? `${info.catalog.rows.toLocaleString()} scans` : "no catalog";
       const stSel = document.getElementById("sel-state");
@@ -906,6 +1045,7 @@
       syncRunButtonLabels();
       syncBboxInputs();
       refreshQuery();
+      refreshOutputs();
     })();
   </script>
 </body>

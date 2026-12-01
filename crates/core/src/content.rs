@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Bump when the title-reading recipe changes (cached verdicts of older versions are redone).
-pub const TITLE_VERSION: u32 = 1;
+pub const TITLE_VERSION: u32 = 2;
 pub const DUP_THRESHOLD: f64 = 0.5;
 const FP_W: usize = 48;
 const FP_H: usize = 60;
@@ -76,6 +76,10 @@ impl ContentStore {
         let (a, b) = Self::paths(layout);
         let mut s: ContentStore = std::fs::read(&a).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         s.fingerprints = std::fs::read(&b).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        // When TITLE_VERSION bumps, drop stale auto-exclusions from older OCR mismatch checks so they are re-evaluated.
+        s.excluded.retain(|id, why| {
+            !why.starts_with("title reads ") || s.titles.get(id).is_some_and(|t| t.version == TITLE_VERSION)
+        });
         s
     }
     pub fn save(&self, layout: &Layout) -> Result<()> {
@@ -133,6 +137,34 @@ fn skeleton(s: &str) -> String {
     s.chars().filter(|c| !"AEIOUY".contains(*c)).collect()
 }
 
+fn ocr_norm(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '0' => 'O',
+            '1' => 'I',
+            '5' => 'S',
+            '8' => 'S',
+            other => other,
+        })
+        .collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut dp: Vec<usize> = (0..=b.len()).collect();
+    for (i, &ca) in a.iter().enumerate() {
+        let mut prev = dp[0];
+        dp[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cur = dp[j + 1];
+            let sub = prev + usize::from(ca != cb);
+            dp[j + 1] = sub.min(dp[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    dp[b.len()]
+}
+
 pub fn judge(name: &str, text: &str) -> (Verdict, String) {
     let t = compact(text);
     if variants(name).iter().any(|v| v.len() >= 2 && t.contains(v.as_str())) {
@@ -144,9 +176,12 @@ pub fn judge(name: &str, text: &str) -> (Verdict, String) {
         let cand = u[..i].trim().trim_matches(|c: char| !c.is_ascii_alphanumeric()).to_string();
         let c = compact(&cand);
         if c.len() >= 3 && t.matches(c.as_str()).count() >= 2 {
-            // a spelling variant of the catalog name (e.g. catalog "Colemen Gap", map title
-            // "COLEMAN GAP") is the same quad, not a different one
-            if variants(name).iter().any(|v| skeleton(v).len() >= 4 && skeleton(v) == skeleton(&c)) {
+            let c_ocr = ocr_norm(&c);
+            let matched = variants(name).iter().any(|v| {
+                (skeleton(v).len() >= 4 && (skeleton(v) == skeleton(&c) || skeleton(&ocr_norm(v)) == skeleton(&c_ocr)))
+                    || (v.len().min(c_ocr.len()) >= 8 && edit_distance(v, &c_ocr) <= 1)
+            });
+            if matched {
                 return (Verdict::Match, cand);
             }
             return (Verdict::Mismatch, cand);
@@ -357,6 +392,10 @@ mod tests {
         // spacing / abbreviations
         assert_eq!(judge("Mc Cloud", "McCLOUD QUADRANGLE\nMcCLOUD, TENN.").0, Verdict::Match);
         assert_eq!(judge("Mount Guyot", "MT. GUYOT QUADRANGLE").0, Verdict::Match);
+        // minor catalog typos / plural differences / OCR digit confusions found on Maine & national builds
+        assert_eq!(judge("St. John Ponds Depot", "ST. JOHN POND DEPOT QUADRANGLE\nST. JOHN POND DEPOT").0, Verdict::Match);
+        assert_eq!(judge("North Whitefied", "NORTH WHITEFIELD QUADRANGLE\nNORTH WHITEFIELD, MAINE").0, Verdict::Match);
+        assert_eq!(judge("Blye Canyon SE", "BLYE CANYON 8E QUADRANGLE\nBLYE CANYON 8E").0, Verdict::Match);
         // unreadable or single read: never a mismatch
         assert_eq!(judge("Clifton", "CL1FT0N QUADRANGLE").0, Verdict::Uncertain);
         assert_eq!(judge("Clifton", "OTHER QUADRANGLE").0, Verdict::Uncertain);

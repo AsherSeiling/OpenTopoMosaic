@@ -141,6 +141,11 @@ pub fn build_plan(cfg: &Config, aoi: &aoi::Aoi, candidates: &[Sheet], overrides:
     build_plan_with(cfg, aoi, candidates, overrides, &HashMap::new())
 }
 
+fn has_valid_url(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("http://") || u.starts_with("https://")
+}
+
 /// Scans of one edition (same map, same date_on_map) that tie with a selected sheet, keyed
 /// by the selected scan id (selected one included). Probe these for woodland tint.
 pub fn edition_twins(plan: &Plan, candidates: &[Sheet]) -> BTreeMap<u64, Vec<Sheet>> {
@@ -148,7 +153,7 @@ pub fn edition_twins(plan: &Plan, candidates: &[Sheet]) -> BTreeMap<u64, Vec<She
     for s in plan.sheets.values() {
         let twins: Vec<Sheet> = candidates
             .iter()
-            .filter(|c| c.map_name == s.map_name && c.state == s.state && c.date_on_map == s.date_on_map && c.scale == s.scale && c.grid_size == s.grid_size && !c.geotiff_url.is_empty())
+            .filter(|c| c.map_name == s.map_name && c.state == s.state && c.date_on_map == s.date_on_map && c.scale == s.scale && c.grid_size == s.grid_size && has_valid_url(&c.geotiff_url))
             .cloned()
             .collect();
         if twins.len() > 1 {
@@ -191,8 +196,8 @@ pub fn build_plan_with(
             excluded.push(Excluded { scan_id: s.scan_id, reason: format!("map type {}", s.variations) });
             continue;
         }
-        if s.geotiff_url.trim().is_empty() {
-            excluded.push(Excluded { scan_id: s.scan_id, reason: "no geotiff_url".into() });
+        if !has_valid_url(&s.geotiff_url) {
+            excluded.push(Excluded { scan_id: s.scan_id, reason: format!("invalid geotiff_url ({})", s.geotiff_url.trim()) });
             continue;
         }
         let points: Vec<usize> = pts
@@ -261,9 +266,61 @@ pub fn build_plan_with(
             let won: BTreeSet<usize> = winner.iter().flatten().copied().collect();
             let mut selected: Vec<&Cand> = won.into_iter().map(|k| pool[k]).collect();
             selected.sort_by(|a, b| pref(a, b));
+
+            // If `fallback_scales` is configured on this band, fill any AOI cells still uncovered
+            // (e.g. 24k cells with only OrthophotoQuads or "Unregistered" scans) using coarser sheets
+            // placed BEFORE primary sheets so all valid primary quads paint on top.
+            let mut fallback_cands: Vec<Cand<'_>> = Vec::new();
+            let mut fallback_selected: Vec<usize> = Vec::new();
+            if !band.fallback_scales.is_empty() && winner.iter().any(|w| w.is_none()) {
+                let mut fb_seen = HashSet::new();
+                for s in candidates {
+                    if !fb_seen.insert(s.scan_id) || !band.fallback_scales.contains(&s.scale) {
+                        continue;
+                    }
+                    if !band.fallback_grid_sizes.is_empty()
+                        && !band.fallback_grid_sizes.iter().any(|g| g.eq_ignore_ascii_case(s.grid_size.trim()))
+                    {
+                        continue;
+                    }
+                    if !intersects_aoi(aoi, s) || overrides.is_blacklisted(s.scan_id) || s.has_variation(&band.exclude_variations) || !has_valid_url(&s.geotiff_url) {
+                        continue;
+                    }
+                    if s.date_on_map.is_none() && !forced_set.contains(&s.scan_id) {
+                        continue;
+                    }
+                    let points: Vec<usize> = pts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, (x, y))| winner[i].is_none() && s.bounds.contains_point(*x, *y))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if points.is_empty() {
+                        continue;
+                    }
+                    let c = Cand { sheet: s, band: band.name.clone(), cell: s.cell_key(), points };
+                    if forced_set.contains(&s.scan_id) || in_epoch(epoch, &c) {
+                        fallback_cands.push(c);
+                    }
+                }
+                let mut fb_winner: HashMap<usize, usize> = HashMap::new();
+                for (k, c) in fallback_cands.iter().enumerate() {
+                    for &i in &c.points {
+                        match fb_winner.get(&i).copied() {
+                            Some(w) if rule_cmp(fallback_cands[w].sheet, c.sheet) != Ordering::Less => {}
+                            _ => {
+                                fb_winner.insert(i, k);
+                            }
+                        }
+                    }
+                }
+                let mut fb_vec: Vec<usize> = fb_winner.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
+                fb_vec.sort_by(|&a, &b| rule_cmp(fallback_cands[a].sheet, fallback_cands[b].sheet));
+                fallback_selected = fb_vec;
+            }
             let missing: Vec<String> = band_c
                 .iter()
-                .filter(|c| c.points.iter().any(|&i| winner[i].is_none()))
+                .filter(|c| c.points.iter().any(|&i| winner[i].is_none() && !fallback_selected.iter().any(|&k| fallback_cands[k].points.contains(&i))))
                 .map(|c| c.cell.clone())
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -275,7 +332,17 @@ pub fn build_plan_with(
                     avail[i] = true;
                 }
             }
+            for &k in &fallback_selected {
+                for &i in &fallback_cands[k].points {
+                    avail[i] = true;
+                }
+            }
             let mut sel = vec![false; pts.len()];
+            for &k in &fallback_selected {
+                for &i in &fallback_cands[k].points {
+                    sel[i] = true;
+                }
+            }
             for c in &selected {
                 for &i in &c.points {
                     sel[i] = true;
@@ -287,7 +354,12 @@ pub fn build_plan_with(
             let aoi_cov = ratio(n_sel, pts.len());
             let avail_cov = ratio(n_avail, pts.len());
 
-            let (publish, reason) = if selected.is_empty() {
+            let combined_sheets: Vec<&Sheet> = fallback_selected
+                .iter()
+                .map(|&k| fallback_cands[k].sheet)
+                .chain(selected.iter().map(|c| c.sheet))
+                .collect();
+            let (publish, reason) = if combined_sheets.is_empty() {
                 (false, "no sheets".to_string())
             } else if epoch.rule == EpochRule::Decade && cfg.decade_policy == DecadePolicy::Strict {
                 if coverage >= 0.9999 {
@@ -299,7 +371,7 @@ pub fn build_plan_with(
                 (true, "ok".to_string())
             };
 
-            let ids: Vec<u64> = selected.iter().map(|c| c.sheet.scan_id).collect();
+            let ids: Vec<u64> = combined_sheets.iter().map(|s| s.scan_id).collect();
             layers.push((
                 PlannedLayer {
                     epoch: epoch.name.clone(),
@@ -310,7 +382,7 @@ pub fn build_plan_with(
                     sheets: ids.clone(),
                     missing_cells: missing.clone(),
                 },
-                selected.iter().map(|c| c.sheet).collect::<Vec<_>>(),
+                combined_sheets,
             ));
             cov_layers.push(LayerCoverage {
                 epoch: epoch.name.clone(),

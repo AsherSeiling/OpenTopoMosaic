@@ -177,9 +177,18 @@ fn interp(poly: &[(f64, f64)], t: f64) -> Option<f64> {
     Some(if t1 > t0 { x0 + (x1 - x0) * (t - t0) / (t1 - t0) } else { x0 })
 }
 
-/// Darkness of the pixel at the track (+`d`) against pixels 4..8 px to each side, over rows.
-fn contrast(s: &Strip, rows: &[(usize, f64)], d: i64) -> Option<f64> {
-    let (mut core, mut side, mut n) = (0.0, 0.0, 0usize);
+fn redness(p: [u8; 3]) -> f64 {
+    p[0] as f64 - 0.5 * (p[1] as f64 + p[2] as f64)
+}
+
+fn redness3(p: &Rgb) -> f64 {
+    p[0] - 0.5 * (p[1] + p[2])
+}
+
+/// Contrast of the pixel at the track (+`d`) against pixels 4..8 px to each side, over rows.
+/// In `allow_red` mode, strong red PLSS/survey lines are also scored alongside dark ink.
+fn contrast(s: &Strip, rows: &[(usize, f64)], d: i64, allow_red: bool) -> Option<f64> {
+    let (mut core_l_sum, mut side_l_sum, mut core_r_sum, mut side_r_sum, mut n) = (0.0, 0.0, 0.0, 0.0, 0usize);
     for &(r, x) in rows {
         let c = x.round() as i64 + d;
         if c < 8 || c + 8 >= s.w as i64 {
@@ -189,13 +198,25 @@ fn contrast(s: &Strip, rows: &[(usize, f64)], d: i64) -> Option<f64> {
         if !(c - 8..=c + 8).all(|k| s.opaque(r, k)) {
             continue;
         }
-        let core_l = s.lum(r, c);
-        let side_l: f64 = (4..=8).map(|k| s.lum(r, c - k) + s.lum(r, c + k)).sum::<f64>() / 10.0;
-        core += core_l;
-        side += side_l;
+        let cp = s.rgb(r, c);
+        core_l_sum += lum(cp);
+        side_l_sum += (4..=8).map(|k| s.lum(r, c - k) + s.lum(r, c + k)).sum::<f64>() / 10.0;
+        if allow_red {
+            core_r_sum += redness(cp);
+            side_r_sum += (4..=8).map(|k| redness(s.rgb(r, c - k)) + redness(s.rgb(r, c + k))).sum::<f64>() / 10.0;
+        }
         n += 1;
     }
-    (n >= SEG / 4).then(|| (side - core) / n as f64)
+    if n < SEG / 4 {
+        return None;
+    }
+    let dl = (side_l_sum - core_l_sum) / n as f64;
+    if allow_red {
+        let dr = (core_r_sum - side_r_sum) / n as f64;
+        Some(dl.max(dr))
+    } else {
+        Some(dl)
+    }
 }
 
 /// Full 4-band BSQ raster cached in memory so all non-probe lines slice without spawning GDAL.
@@ -322,6 +343,7 @@ fn detect(
     value: f64,
     poly_px: &[[f64; 2]],
     stem: PathBuf,
+    allow_red: bool,
 ) -> Result<Option<Found>> {
     let vertical = kind == 'E';
     // (along, across) in raster px
@@ -346,7 +368,7 @@ fn detect(
     let mut seg_off: Vec<Option<i64>> = Vec::new();
     let mut befores = Vec::new();
     for chunk in rows.chunks(SEG) {
-        let prof: Vec<(i64, f64)> = (-SEARCH..=SEARCH).filter_map(|d| contrast(&strip, chunk, d).map(|c| (d, c))).collect();
+        let prof: Vec<(i64, f64)> = (-SEARCH..=SEARCH).filter_map(|d| contrast(&strip, chunk, d, allow_red).map(|c| (d, c))).collect();
         let Some(&(d, c)) = prof.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
             seg_off.push(None);
             continue;
@@ -379,8 +401,22 @@ fn detect(
     Ok(Some(Found { line, strip, win, stem, vertical, track }))
 }
 
-/// Replace the line pixels; returns the patch strip (alpha 255 where replaced) and the count.
+fn is_red_ink(p: [u8; 3], side: &Rgb, thresh: f64) -> bool {
+    let (r, g, b) = (p[0] as f64, p[1] as f64, p[2] as f64);
+    r >= 165.0
+        && b <= 125.0
+        && (r - g) >= 55.0
+        && (g - b).abs() <= 45.0
+        && (redness(p) - redness3(side)) >= thresh
+}
+
+#[cfg(test)]
 fn repair(s: &Strip, track: &[(usize, f64)]) -> (Strip, usize) {
+    repair_with(s, track, false)
+}
+
+/// Replace the line pixels; returns the patch strip (alpha 255 where replaced) and the count.
+fn repair_with(s: &Strip, track: &[(usize, f64)], allow_red: bool) -> (Strip, usize) {
     let mut out = Strip { w: s.w, h: s.h, px: vec![vec![0u8; s.w * s.h]; 4] };
     let mut fixed = 0;
     let reach = MAX_CORE + 5;
@@ -393,16 +429,29 @@ fn repair(s: &Strip, track: &[(usize, f64)]) -> (Strip, usize) {
         if !(c - EDGE..=c + EDGE).all(|k| s.opaque(r, k)) {
             continue;
         }
-        // darkest pixel within +-1 of the track is the line centre
-        let m = (c - 1..=c + 1).min_by(|&a, &b| s.lum(r, a).total_cmp(&s.lum(r, b))).unwrap_or(c);
+        // pick strongest line pixel within +-1 of track (darkest ink, or reddest survey line)
+        let m = if allow_red {
+            (c - 1..=c + 1)
+                .min_by(|&a, &b| {
+                    let sa = s.lum(r, a) - 0.8 * redness(s.rgb(r, a)).max(0.0);
+                    let sb = s.lum(r, b) - 0.8 * redness(s.rgb(r, b)).max(0.0);
+                    sa.total_cmp(&sb)
+                })
+                .unwrap_or(c)
+        } else {
+            (c - 1..=c + 1).min_by(|&a, &b| s.lum(r, a).total_cmp(&s.lum(r, b))).unwrap_or(c)
+        };
         // background colour beside the line (beyond core and fringe)
         let sides = [m - MAX_CORE - 2, m - MAX_CORE - 3, m + MAX_CORE + 2, m + MAX_CORE + 3];
         let side: Rgb = [0, 1, 2].map(|b| sides.iter().map(|&k| s.rgb(r, k)[b] as f64).sum::<f64>() / 4.0);
         let side_l = lum3(&side);
-        // grid ink is black, so a line pixel is a darker copy of the background colour (black
-        // over woodland reads dark green); coloured features (brown, blue, red) are not
+        // grid ink is black (or red PLSS survey ink when `allow_red` is enabled); other coloured
+        // features (contours, blue streams) fail this check.
         let is_line = |k: usize, dark: f64| {
             let p = s.rgb(r, k);
+            if allow_red && is_red_ink(p, &side, dark + 4.0) {
+                return true;
+            }
             let l = lum(p);
             if side_l < 1.0 || l >= side_l - dark {
                 return false;
@@ -557,8 +606,13 @@ fn write_combined_patch(gdal: &Gdal, gt: [f64; 6], patches: &[LinePatch], stem: 
     Ok(Some(tif))
 }
 
-/// Find and remove the printed UTM grid of one (colour-matched) sheet raster `src`.
+/// Find and remove the printed UTM grid (and optional red PLSS grid) of one sheet raster `src`.
 pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, dir: &Path) -> Result<SheetGrid> {
+    process_with(gdal, src, clipped, sheet, dir, false)
+}
+
+/// Same as `process`, optionally also detecting/removing red PLSS/survey lines along grid strips.
+pub fn process_with(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, dir: &Path, allow_red: bool) -> Result<SheetGrid> {
     let mut rep = SheetGrid { scan_id: clipped.scan_id, ..Default::default() };
     let Some(epsg) = utm_epsg(sheet) else {
         rep.note = "unknown datum; skipped".into();
@@ -613,7 +667,7 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
         }
         let (kind, value, poly) = &lines[i];
         let stem = dir.join(format!("{}_{i:02}", clipped.scan_id));
-        match detect(gdal, src, full.as_ref(), size, *kind, *value, poly, stem.clone()) {
+        match detect(gdal, src, full.as_ref(), size, *kind, *value, poly, stem.clone(), allow_red) {
             Ok(Some(f)) => found.push(f),
             Ok(None) => cleanup(&stem),
             Err(e) => {
@@ -629,7 +683,7 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
     let mut line_patches: Vec<LinePatch> = Vec::new();
     for mut f in found {
         if rep.removed && is_line(&f) {
-            let (patch, n) = repair(&f.strip, &f.track);
+            let (patch, n) = repair_with(&f.strip, &f.track, allow_red);
             if n > 0 {
                 // after: contrast on the composite at the detected offset
                 let mut comp = Strip { w: f.strip.w, h: f.strip.h, px: f.strip.px.clone() };
@@ -640,7 +694,7 @@ pub fn process(gdal: &Gdal, src: &Path, clipped: &ClippedSheet, sheet: &Sheet, d
                         }
                     }
                 }
-                let after: Vec<f64> = f.track.chunks(SEG).filter_map(|ch| contrast(&comp, ch, 0)).collect();
+                let after: Vec<f64> = f.track.chunks(SEG).filter_map(|ch| contrast(&comp, ch, 0, allow_red)).collect();
                 f.line.contrast_after = if after.is_empty() { 0.0 } else { after.iter().sum::<f64>() / after.len() as f64 };
                 f.line.fixed_px = n;
                 rep.fixed_px += n;
@@ -689,7 +743,7 @@ mod tests {
     fn detects_and_removes_black_line() {
         let s = strip_with_line(60, 300, 33, [40, 40, 40]);
         let rows: Vec<(usize, f64)> = (0..300).map(|r| (r, 30.0)).collect();
-        let best = (-6..=6).filter_map(|d| contrast(&s, &rows, d).map(|c| (d, c))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let best = (-6..=6).filter_map(|d| contrast(&s, &rows, d, false).map(|c| (d, c))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         assert!((3..=4).contains(&best.0) && best.1 > 100.0, "{best:?}");
         let track: Vec<(usize, f64)> = rows.iter().map(|&(r, x)| (r, x + best.0 as f64)).collect();
         let (patch, n) = repair(&s, &track);
@@ -742,10 +796,27 @@ mod tests {
     fn track_outside_strip_is_skipped() {
         let s = strip_with_line(60, 300, 33, [40, 40, 40]);
         let rows: Vec<(usize, f64)> = (0..300).map(|r| (r, -20.0 + r as f64 * 0.01)).collect();
-        assert!(contrast(&s, &rows, -14).is_none());
+        assert!(contrast(&s, &rows, -14, false).is_none());
         let far: Vec<(usize, f64)> = (0..300).map(|r| (r, 80.0)).collect();
-        assert!(contrast(&s, &far, 14).is_none());
+        assert!(contrast(&s, &far, 14, false).is_none());
         assert_eq!(repair(&s, &far).1, 0);
+    }
+
+    #[test]
+    fn detects_and_removes_red_plss_line_and_keeps_contours() {
+        let s_red = strip_with_line(60, 300, 33, [215, 55, 50]);
+        let track: Vec<(usize, f64)> = (0..300).map(|r| (r, 33.0)).collect();
+        // Default black-only mode leaves red untouched
+        assert_eq!(repair_with(&s_red, &track, false).1, 0);
+        // Red PLSS mode detects & repairs the red line
+        let best = contrast(&s_red, &track, 0, true).unwrap();
+        assert!(best > 100.0);
+        let (patch, n) = repair_with(&s_red, &track, true);
+        assert_eq!(n, 600);
+        assert_eq!([patch.px[0][33], patch.px[1][33], patch.px[2][33]], [225, 245, 175]);
+        // Brown contour still stays untouched even with red mode on
+        let s_brown = strip_with_line(60, 300, 33, [150, 90, 40]);
+        assert_eq!(repair_with(&s_brown, &track, true).1, 0);
     }
 
     #[test]

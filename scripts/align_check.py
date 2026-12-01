@@ -30,6 +30,9 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True)
 ap.add_argument("--raster", help="mosaic to measure (default: the AOI's latest/24k COG)")
 ap.add_argument("--limit", type=int, default=0)
+ap.add_argument("--write-overrides", action="store_true", help="write reliable alignment shifts as [[shift]] entries in overrides.toml")
+ap.add_argument("--min-r", type=float, default=0.25, help="minimum correlation r when writing overrides (default 0.25)")
+ap.add_argument("--max-shift-m", type=float, default=60.0, help="clamp/reject outlier shifts above this distance in metres")
 a = ap.parse_args()
 
 toml = open(a.config).read()
@@ -181,3 +184,55 @@ rep.table(
 )
 pdf_out = rep.save(os.path.join(adir, "reports", "pdf", "align_check_report.pdf"))
 print(f"{len(rows)} sheets, {len(good)} with a reliable match -> {out} (+ {pdf_out})")
+
+if a.write_overrides:
+    ov_path = os.path.join(adir, "overrides.toml")
+    existing = open(ov_path).read() if os.path.isfile(ov_path) else ""
+    applied = 0
+    additions = []
+    # Strip existing auto-alignment entries before rewriting fresh ones
+    cleaned_lines = []
+    skip_block = False
+    for line in existing.splitlines():
+        if line.strip() == "# BEGIN align_check auto-shifts":
+            skip_block = True
+            continue
+        if line.strip() == "# END align_check auto-shifts":
+            skip_block = False
+            continue
+        if not skip_block:
+            cleaned_lines.append(line)
+    for r in rows:
+        sid = str(r["scan_id"])
+        s = plan["sheets"].get(sid, {})
+        cand = []
+        if r.get("nhd_r", 0) >= a.min_r:
+            cand.append((r["nhd_r"], r["nhd_dx_m"], r["nhd_dy_m"], "nhd"))
+        if r.get("dem_r", 0) >= a.min_r:
+            cand.append((r["dem_r"], r["dem_dx_m"], r["dem_dy_m"], "dem"))
+        if not cand:
+            continue
+        best_r, dx_m, dy_m, tag = max(cand, key=lambda x: x[0])
+        if math.hypot(dx_m, dy_m) > a.max_shift_m or math.hypot(dx_m, dy_m) < 1.0:
+            continue
+        if re.search(rf"\[\[shift\]\][^\[]*scan_id\s*=\s*{sid}\b", "\n".join(cleaned_lines)):
+            continue
+        b = s.get("bounds", {})
+        lat_rad = math.radians((b.get("south", 36.0) + b.get("north", 36.0)) / 2.0)
+        # Convert EPSG:3857 ground metres into geographic degrees (NAD27/NAD83) so raw georef moves cleanly
+        m_per_deg_lat = 111132.92 - 559.82 * math.cos(2 * lat_rad)
+        m_per_deg_lon = 111412.84 * math.cos(lat_rad)
+        dx_deg = dx_m / m_per_deg_lon
+        dy_deg = dy_m / m_per_deg_lat
+        additions.append(
+            f"[[shift]] # align_check ({tag}, r={best_r:.3f}, dx={dx_m:+.1f}m, dy={dy_m:+.1f}m)\n"
+            f"scan_id = {sid}\ndx = {dx_deg:.8f}\ndy = {dy_deg:.8f}\n"
+        )
+        applied += 1
+    body = "\n".join(cleaned_lines).rstrip()
+    if additions:
+        body += "\n\n# BEGIN align_check auto-shifts\n" + "\n".join(additions) + "# END align_check auto-shifts\n"
+    elif body:
+        body += "\n"
+    open(ov_path, "w").write(body)
+    print(f"Wrote {applied} reliable [[shift]] alignment overrides -> {ov_path}")

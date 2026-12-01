@@ -216,6 +216,29 @@ class GuiTests(unittest.TestCase):
                 pdf_bytes = resp.read()
                 self.assertTrue(pdf_bytes.startswith(b"%PDF-1.4"))
                 self.assertIn(b"%%EOF", pdf_bytes)
+
+            # Quarantine triage, /api/outputs, multiscale TOML + Unregistered URL filtering + progress parser
+            self.assertIn("free_gb", info["disk"])
+            triage_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/triage",
+                data=json.dumps({"aoi_name": "my_test_area", "scan_id": 104, "action": "qa_accept"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(triage_req) as resp:
+                self.assertTrue(json.loads(resp.read().decode())["ok"])
+            self.assertIn("qa_accept = [104]", (self.work / "my_test_area" / "overrides.toml").read_text())
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/outputs?aoi=my_test_area") as resp:
+                outs = json.loads(resp.read().decode())
+                self.assertTrue(outs["exists"])
+                self.assertTrue(any(p["label"] == "editions_dataset_report.pdf" for p in outs["pdfs"]))
+
+            ms_toml = gui.build_toml({**payload, "band": "multiscale", "remove_red_grid": True})
+            self.assertIn('name = "250k"', ms_toml)
+            self.assertIn('name = "24k"', ms_toml)
+            self.assertIn("remove_red_grid = true", ms_toml)
+            self.assertEqual(gui._parse_stage_progress("[3/12] running", 0, "Idle")[0], 25)
         finally:
             srv.shutdown()
             srv.server_close()

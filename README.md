@@ -647,7 +647,7 @@ Measured on an Apple Silicon laptop (Homebrew GDAL 3.12, `clip.jobs = 4`), downl
 Downloads come on top (about 13 MB per quad from USGS S3; fetch overlaps with clip).
 
 Speed comes from:
-- direct in-process GeoTIFF decoding & tag inspection (`tiff` crate with ZSTD + Predictor=2) for center-window colour sampling, clipped output geometry readback, QA collar/offset/seam-alpha checks, distortion edge fitting, and UTM grid removal — eliminating thousands of `gdal_translate` and `gdalinfo` subprocesses and external scratch writes;
+- direct in-process GeoTIFF decoding & tag inspection (`tiff` crate with ZSTD + Predictor=2) for chunk-sparse distortion edge fitting, center-window colour sampling, clipped output geometry readback, QA collar/offset/seam-alpha checks, direct seam window compositing, and UTM/PLSS grid removal — eliminating thousands of `gdal_translate` and `gdalinfo` subprocesses and external scratch writes;
 - colour applied as VRTs inside the single warp, with no extra raster pass, plus strided color refinement;
 - batched `gdaltransform` coordinate projection across both QA and mosaic seam matching, plus 128-px diagonal-slant strip blending (`MOSAIC_VERSION=9`);
 - buffered off-thread debug file logging so `rayon`/`tokio` workers never stall on mutex-guarded disk writes;
@@ -662,12 +662,13 @@ Speed comes from:
 
 | Script | Purpose |
 |---|---|
-| `scripts/gui.sh` / `scripts/gui.py` | Launch the localhost Area & Edition Planner GUI (`http://127.0.0.1:8765`) for BBox/State/County/CONUS selection, `.geojson` upload, exact edition / every-edition dataset export, **Output / Work Directory** selection, cache-aware **Est. Build Time**, quad pinning, and single-click Plan / Build / Clean runs. |
+| `scripts/gui.sh` / `scripts/gui.py` | Launch the localhost Area & Edition Planner GUI (`http://127.0.0.1:8765`) for BBox/State/County/CONUS selection, `.geojson` upload, exact edition / every-edition / multiscale pyramid dataset export, **Output / Work Directory** selection with free disk space readout, cache-aware **Est. Build Time**, live progress bar, built COG map overlay, 1-click quarantine triage, PDF report links, and PMTiles/Align/Years/Bench tools. |
 | `scripts/doctor.sh` | Environment preflight check: Rust/Cargo, release binary, GDAL release vs debug, PROJ NADCON5 grid, Python 3, Tesseract, and work dir / catalog SQLite. |
 | `scripts/blocks.py` | Build a whole state or `--state CONUS` as 1°×0.5° blocks, then combine (with O(1) disk-budget tracking). |
 | `scripts/bench_compare.py` | Compare wall time, GDAL subprocess counts, QA metrics, and seam metrics between two runs. |
 | `scripts/years.py` + `queries/years.sql` | Which edition years/decades are available or complete for one or more regions, written to a Markdown table. |
-| `scripts/align_check.py --config <cfg>` | Horizontal alignment of each sheet vs USGS 3DEP contours and NHD flowlines, written to `reports/alignment.{json,csv}`. Uses the public USGS services. |
+| `scripts/align_check.py --config <cfg>` | Horizontal alignment of each sheet vs USGS 3DEP contours and NHD flowlines (`reports/alignment.{json,csv}`), with optional `--write-overrides` to emit `[[shift]]` fixes into `overrides.toml`. |
+| `Dockerfile` | Multi-stage Ubuntu 24.04 container with Rust release binary, GDAL, PROJ NADCON5, Tesseract, and `gui.py` on port `8765`. |
 | `scripts/make_fixtures.sh` | Regenerate the small synthetic GeoTIFF test fixtures. |
 
 ---

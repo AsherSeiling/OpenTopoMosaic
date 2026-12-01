@@ -304,3 +304,36 @@ fn series_requires_window() {
     let c: histopo_core::Config = toml::from_str(toml).unwrap();
     assert!(c.validate().is_err());
 }
+
+#[test]
+fn unregistered_urls_skipped_and_fallback_fills_holes() {
+    let mut c = cfg("strict");
+    c.bands = vec![serde_json::from_value(serde_json::json!({
+        "name": "24k",
+        "scales": [24000],
+        "fallback_scales": [62500],
+        "fallback_grid_sizes": ["15 X 15 Minute"]
+    })).unwrap()];
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "latest", "rule": "latest"})).unwrap()];
+
+    // cell 0..2 valid 24k, cell 2 has "Unregistered" 24k, cell 3 has OrthophotoQuad-only 24k,
+    // plus one 62.5k 15' sheet covering the whole 2x2 AOI.
+    let mut unreg = sheet(10, 2, Some(1981));
+    unreg.geotiff_url = "Unregistered".into();
+    let mut ortho = sheet(11, 3, Some(1977));
+    ortho.variations = "OrthophotoQuad".into();
+    let mut fb = sheet(99, 0, Some(1956));
+    fb.scale = 62500;
+    fb.grid_size = "15 X 15 Minute".into();
+    fb.bounds = Bounds { west: -85.0, south: 36.0, east: -84.9, north: 36.1 };
+
+    let input = vec![sheet(1, 0, Some(1980)), sheet(2, 1, Some(1980)), unreg, ortho, fb];
+    let (plan, rep) = build_plan(&c, &aoi(), &input, &Overrides::default()).unwrap();
+    assert!(rep.excluded.iter().any(|e| e.scan_id == 10 && e.reason.contains("Unregistered")));
+    let l = plan.layer("latest", "24k").unwrap();
+    // 62.5k fallback appears FIRST (drawn underneath primary 24k sheets 1 and 2) and yields 100% AOI coverage!
+    assert_eq!(l.sheets[0], 99);
+    assert!(l.sheets.contains(&1) && l.sheets.contains(&2));
+    assert!(!l.sheets.contains(&10) && !l.sheets.contains(&11));
+    assert!((l.aoi_coverage - 1.0).abs() < 1e-6);
+}

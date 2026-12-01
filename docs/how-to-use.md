@@ -149,4 +149,11 @@ python3 scripts/blocks.py --state CONUS --name conus --template configs/conus.to
   python3 scripts/bench_compare.py ~/histopo-work/baseline_block ~/histopo-work/candidate_block
   ```
   This compares wall time, GDAL subprocess count, QA collar/offset pass rates, and seam residue/color steps so optimizations never degrade output quality.
+- **Export Static PMTiles / MBTiles, Merge Multiple States & Auto-Apply Alignment:**
+  ```bash
+  ./target/release/histopo export --config configs/maine.toml --format pmtiles
+  ./target/release/histopo merge --config configs/new_england.toml --states configs/maine.toml configs/vermont.toml
+  python3 scripts/align_check.py --config configs/putnam.toml --write-overrides
+  ```
+- **Inspect Built Outputs & Triage Quarantine in the GUI:** Card **5. Review Outputs, Triage & Tools** lets you overlay built COGs directly onto the Leaflet map, open every PDF report in a click, resolve quarantined scans (`qa_accept`, `Force NAD27`, `Ban`), export PMTiles v3, run 3DEP/NHD alignment checks/overrides, and compare benchmarks.
 - **Serve on the Web:** Point `OpenTopoMosaicWeb` (`make data && make dev`) at `~/histopo-work` to serve WMS 1.3.0, WMTS 1.0.0, XYZ tiles, custom PDF/GeoTIFF exports, and the browser explorer. For the CONUS multi-year arbitrary-stacking architecture, see [docs/specs/conus_multiyear.md](specs/conus_multiyear.md).

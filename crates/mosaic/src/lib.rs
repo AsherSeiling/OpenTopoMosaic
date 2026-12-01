@@ -13,6 +13,7 @@ use std::time::Instant;
 
 pub mod combine;
 pub mod grid;
+pub mod pmtiles;
 pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
@@ -105,7 +106,7 @@ pub fn grid_report_path(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
 
 /// Find and remove printed grid lines on each (colour-matched) sheet; returns patch rasters.
 #[allow(clippy::too_many_arguments)]
-fn process_grid(gdal: &Gdal, layout: &Layout, epoch: &str, band: &str, srcs: &[PathBuf], sheets: &[ClippedSheet], meta: &BTreeMap<u64, Sheet>) -> Result<Vec<PathBuf>> {
+fn process_grid(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &str, srcs: &[PathBuf], sheets: &[ClippedSheet], meta: &BTreeMap<u64, Sheet>) -> Result<Vec<PathBuf>> {
     use rayon::prelude::*;
     let t0 = Instant::now();
     let dir = layout.vrt_dir().join(format!("grid_{epoch}_{band}"));
@@ -115,7 +116,7 @@ fn process_grid(gdal: &Gdal, layout: &Layout, epoch: &str, band: &str, srcs: &[P
         .zip(srcs.par_iter())
         .filter_map(|(cs, src)| {
             let sheet = meta.get(&cs.scan_id)?;
-            match grid::process(gdal, src, cs, sheet, &dir) {
+            match grid::process_with(gdal, src, cs, sheet, &dir, cfg.mosaic.remove_red_grid) {
                 Ok(r) => {
                     tracing::debug!(sheet = r.scan_id, lines_expected = r.lines_expected, lines_found = r.lines_found, removed = r.removed, fixed_px = r.fixed_px, "grid");
                     Some(r)
@@ -135,7 +136,17 @@ fn process_grid(gdal: &Gdal, layout: &Layout, epoch: &str, band: &str, srcs: &[P
 
 /// Measure and repair the seams of a built layer VRT; returns the patch rasters.
 #[allow(clippy::too_many_arguments)]
-fn process_seams(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &str, vrt: &Path, sheets: &[ClippedSheet], meta: &BTreeMap<u64, Sheet>) -> Result<Vec<PathBuf>> {
+fn process_seams(
+    gdal: &Gdal,
+    cfg: &Config,
+    layout: &Layout,
+    epoch: &str,
+    band: &str,
+    vrt: &Path,
+    rendered: &[PathBuf],
+    sheets: &[ClippedSheet],
+    meta: &BTreeMap<u64, Sheet>,
+) -> Result<Vec<PathBuf>> {
     use rayon::prelude::*;
     let t0 = Instant::now();
     let dir = seam_dir(layout, epoch, band);
@@ -147,9 +158,22 @@ fn process_seams(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: 
     let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
     anyhow::ensure!(g.len() == 6, "no geotransform for {}", vrt.display());
     let gt = [g[0], g[1], g[2], g[3], g[4], g[5]];
+    // Direct TIFF window compositing works whenever every rendered layer input is an already-georeferenced .tif
+    // (no color VRT wrapper) and grid patch overlays won't need re-compositing across seams.
+    let direct_sources: Vec<(PathBuf, [f64; 4])> = if rendered.iter().all(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif"))) && rendered.len() == sheets.len() {
+        sheets
+            .iter()
+            .filter_map(|cs| {
+                let p = PathBuf::from(&cs.path);
+                (cs.width > 0 && cs.height > 0 && p.is_file()).then_some((p, cs.extent))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let results: Vec<seams::Seam> = located
         .par_iter()
-        .filter_map(|s| match seams::process(gdal, vrt, size, gt, *s, cfg.mosaic.seam_fix_px, &dir) {
+        .filter_map(|s| match seams::process_with_sources(gdal, vrt, &direct_sources, size, gt, *s, cfg.mosaic.seam_fix_px, &dir, false) {
             Ok(r) => {
                 tracing::debug!(a = r.a, b = r.b, orient = %r.orient, residue_before = r.residue_before, residue_after = r.residue_after, gap_rows = r.gap_rows, color_step = r.color_step, line_offset_px = r.line_offset_px, "seam");
                 Some(r)
@@ -206,7 +230,7 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
     let color_s = tc.elapsed().as_secs_f64();
     let tg = Instant::now();
     if cfg.mosaic.remove_grid && !meta.is_empty() {
-        let patches = process_grid(gdal, layout, epoch, band, &inputs.rendered, sheets, meta)?;
+        let patches = process_grid(gdal, cfg, layout, epoch, band, &inputs.rendered, sheets, meta)?;
         inputs.rendered.extend(patches.iter().cloned());
         inputs.light.extend(patches);
     }
@@ -214,7 +238,7 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
     buildvrt(&inputs.rendered)?;
     let ts = Instant::now();
     if !meta.is_empty() {
-        let patches = process_seams(gdal, cfg, layout, epoch, band, &vrt, sheets, meta)?;
+        let patches = process_seams(gdal, cfg, layout, epoch, band, &vrt, &inputs.rendered, sheets, meta)?;
         if !patches.is_empty() {
             inputs.rendered.extend(patches.iter().cloned());
             inputs.light.extend(patches);

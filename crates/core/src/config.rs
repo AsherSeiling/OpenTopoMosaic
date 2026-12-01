@@ -80,6 +80,13 @@ pub struct BandConfig {
     /// (no contours).
     #[serde(default = "default_exclude_variations")]
     pub exclude_variations: Vec<String>,
+    /// Optional coarser fallback scales (e.g. [48000, 50000, 62500, 63360]) used only to fill
+    /// uncovered gaps where this band has no eligible line-drawn sheet.
+    #[serde(default)]
+    pub fallback_scales: Vec<u32>,
+    /// Grid sizes accepted for `fallback_scales`; empty = any grid size.
+    #[serde(default)]
+    pub fallback_grid_sizes: Vec<String>,
 }
 
 fn default_exclude_variations() -> Vec<String> {
@@ -193,6 +200,9 @@ pub struct MosaicConfig {
     /// Find and remove printed 1000 m UTM grid lines (later reprints) before mosaicking.
     #[serde(default = "default_true")]
     pub remove_grid: bool,
+    /// Also remove red PLSS / land-survey grid lines along expected grid windows.
+    #[serde(default)]
+    pub remove_red_grid: bool,
     /// Build an external `<vrt>.ovr` pyramid over the combined VRT in `combine`. Off by default
     /// so `combine` delegates zooms to the block COGs' internal overviews + overviewed seam patches.
     #[serde(default)]
@@ -212,6 +222,7 @@ impl Default for MosaicConfig {
             color: ColorConfig::default(),
             seam_fix_px: default_seam_fix_px(),
             remove_grid: true,
+            remove_red_grid: false,
             combine_external_overviews: false,
         }
     }
