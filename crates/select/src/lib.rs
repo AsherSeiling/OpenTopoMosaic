@@ -272,15 +272,14 @@ pub fn build_plan_with(
             // placed BEFORE primary sheets so all valid primary quads paint on top.
             let mut fallback_cands: Vec<Cand<'_>> = Vec::new();
             let mut fallback_selected: Vec<usize> = Vec::new();
-            if !band.fallback_scales.is_empty() && winner.iter().any(|w| w.is_none()) {
+            let fb_scales = band.effective_fallback_scales();
+            if !fb_scales.is_empty() && winner.iter().any(|w| w.is_none()) {
                 let mut fb_seen = HashSet::new();
                 for s in candidates {
-                    if !fb_seen.insert(s.scan_id) || !band.fallback_scales.contains(&s.scale) {
+                    if !fb_seen.insert(s.scan_id) || !fb_scales.contains(&s.scale) {
                         continue;
                     }
-                    if !band.fallback_grid_sizes.is_empty()
-                        && !band.fallback_grid_sizes.iter().any(|g| g.eq_ignore_ascii_case(s.grid_size.trim()))
-                    {
+                    if !band.fallback_grid_matches(&s.grid_size) {
                         continue;
                     }
                     if !intersects_aoi(aoi, s) || overrides.is_blacklisted(s.scan_id) || s.has_variation(&band.exclude_variations) || !has_valid_url(&s.geotiff_url) {

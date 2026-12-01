@@ -82,11 +82,39 @@ pub struct BandConfig {
     pub exclude_variations: Vec<String>,
     /// Optional coarser fallback scales (e.g. [48000, 50000, 62500, 63360]) used only to fill
     /// uncovered gaps where this band has no eligible line-drawn sheet.
+    /// When omitted on the `"24k"` band, defaults to 15' 1:62,500 sheets (`"15 X 15 Minute"`);
+    /// set `fallback_scales = []` to disable fallback.
     #[serde(default)]
-    pub fallback_scales: Vec<u32>,
+    pub fallback_scales: Option<Vec<u32>>,
     /// Grid sizes accepted for `fallback_scales`; empty = any grid size.
     #[serde(default)]
     pub fallback_grid_sizes: Vec<String>,
+}
+
+const DEFAULT_24K_FALLBACK_SCALES: &[u32] = &[48000, 50000, 62500, 63360];
+const DEFAULT_24K_FALLBACK_GRIDS: &[&str] = &["15 X 15 Minute"];
+
+impl BandConfig {
+    /// Scales accepted as coarser gap-fillers when no sheet in `self.scales` covers a cell.
+    pub fn effective_fallback_scales(&self) -> &[u32] {
+        match &self.fallback_scales {
+            Some(v) => v.as_slice(),
+            None if self.name == "24k" => DEFAULT_24K_FALLBACK_SCALES,
+            None => &[],
+        }
+    }
+
+    /// Grid sizes required for `effective_fallback_scales` (`["15 X 15 Minute"]` by default for 24k).
+    pub fn fallback_grid_matches(&self, grid_size: &str) -> bool {
+        let g = grid_size.trim();
+        if !self.fallback_grid_sizes.is_empty() {
+            return self.fallback_grid_sizes.iter().any(|x| x.eq_ignore_ascii_case(g));
+        }
+        if self.fallback_scales.is_none() && self.name == "24k" {
+            return DEFAULT_24K_FALLBACK_GRIDS.iter().any(|x| x.eq_ignore_ascii_case(g));
+        }
+        true
+    }
 }
 
 fn default_exclude_variations() -> Vec<String> {

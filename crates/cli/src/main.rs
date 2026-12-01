@@ -503,22 +503,23 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                 match stage_fetch_clip(ctx, resume) {
                     Ok(((fi, fnote, fsecs), (ci, mut cnote))) => {
                         let secs = ts.elapsed().as_secs_f64();
-                        // If clip quarantined any scan (e.g. CRS mismatch) during a full pipeline
-                        // run, exclude those scan IDs for this run and re-plan once to fall back
-                        // to an earlier valid edition instead of leaving a hole in the mosaic.
+                        // If fetch or clip quarantined any scan (e.g. 404/network error or CRS mismatch)
+                        // during a full pipeline run, exclude those scan IDs for this run and re-plan
+                        // once to fall back to an earlier edition or coarser 62.5k sheet instead of
+                        // leaving a hole in the mosaic.
                         if !clip_replanned && queue.contains(&Stage::Mosaic) {
                             let q_now = Quarantine::load(&ctx.layout);
                             let bad: Vec<u64> = q_now
                                 .entries
                                 .iter()
-                                .filter(|e| e.stage == "clip" && !ctx.clip_excluded.contains(&e.scan_id))
+                                .filter(|e| (e.stage == "clip" || e.stage == "fetch") && !ctx.clip_excluded.contains(&e.scan_id))
                                 .map(|e| e.scan_id)
                                 .collect();
                             if !bad.is_empty() {
                                 clip_replanned = true;
                                 resume = true;
                                 ctx.clip_excluded.extend(&bad);
-                                cnote.push_str(&format!("; re-planning to replace {} clip-quarantined scan(s)", bad.len()));
+                                cnote.push_str(&format!("; re-planning to replace {} quarantined scan(s)", bad.len()));
                                 queue.splice(i + 2..i + 2, [Stage::Plan, Stage::Fetch, Stage::Clip]);
                             }
                         }
@@ -850,7 +851,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
                                                 && (c.geotiff_url.starts_with("http://") || c.geotiff_url.starts_with("https://"))
                                                 && cfg.band(bname).is_some_and(|bc| {
                                                     !c.has_variation(&bc.exclude_variations)
-                                                        && (bc.scales.contains(&c.scale) || bc.fallback_scales.contains(&c.scale))
+                                                        && (bc.scales.contains(&c.scale) || bc.effective_fallback_scales().contains(&c.scale))
                                                 })
                                         })
                                     });
