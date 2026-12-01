@@ -7,6 +7,7 @@ pub mod content;
 pub mod distortion;
 pub mod gdal;
 pub mod geom;
+pub mod grid;
 pub mod hash;
 pub mod model;
 pub mod overrides;

@@ -10,8 +10,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const MAX_DEPTH: usize = 8;
-const DARK: u8 = 110;
 const EDGE_NAMES: [&str; 4] = ["N", "E", "S", "W"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,92 +74,11 @@ pub struct QaReport {
     pub sheet_hashes: std::collections::BTreeMap<u64, String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct PixelStats {
-    /// Residue width per edge [north, east, south, west].
-    pub collar_px: [u32; 4],
-    pub neatline_found: [bool; 4],
-    /// col0,row0,col1,row1 inclusive.
-    pub valid_bbox: Option<[usize; 4]>,
-    pub valid_count: usize,
-}
-
-/// Collar residue for one edge. `idx(line, i)` = pixel index at depth `i` from the edge.
-fn edge_residue(
-    rgba: &[u8],
-    wh: usize,
-    lines: usize,
-    len: usize,
-    white: u8,
-    idx: impl Fn(usize, usize) -> usize,
-) -> (u32, bool) {
-    let alpha = &rgba[3 * wh..4 * wh];
-    let (r, g, b) = (&rgba[..wh], &rgba[wh..2 * wh], &rgba[2 * wh..3 * wh]);
-    let mut n = [0usize; MAX_DEPTH + 1];
-    let mut nwhite = [0usize; MAX_DEPTH + 1];
-    let mut ndark = [0usize; MAX_DEPTH + 1];
-    for line in 0..lines {
-        let Some(first) = (0..len).find(|&i| alpha[idx(line, i)] > 0) else { continue };
-        for d in 0..=MAX_DEPTH {
-            let i = first + d;
-            if i >= len {
-                break;
-            }
-            let p = idx(line, i);
-            if alpha[p] == 0 {
-                continue;
-            }
-            n[d] += 1;
-            if r[p] >= white && g[p] >= white && b[p] >= white {
-                nwhite[d] += 1;
-            }
-            if r[p] < DARK && g[p] < DARK && b[p] < DARK {
-                ndark[d] += 1;
-            }
-        }
-    }
-    let frac = |c: &[usize], d: usize| if n[d] == 0 { 0.0 } else { c[d] as f64 / n[d] as f64 };
-    let leading = |thr: f64, upto: usize| (0..upto).take_while(|&d| frac(&nwhite, d) >= thr).count() as u32;
-    match (0..=MAX_DEPTH).find(|&d| frac(&ndark, d) >= 0.5) {
-        Some(k) => {
-            let all = (0..k).all(|d| frac(&nwhite, d) >= 0.6);
-            (if all { k as u32 } else { leading(0.6, k) }, true)
-        }
-        None => (leading(0.9, MAX_DEPTH + 1), false),
-    }
-}
+pub use histopo_core::model::QaPixelStats as PixelStats;
 
 /// Pure analysis of one sheet's RGBA pixels (band-sequential, width*height per band).
 pub fn analyze_pixels(rgba: &[u8], width: usize, height: usize, white: u8) -> PixelStats {
-    let wh = width * height;
-    assert!(rgba.len() >= 4 * wh, "rgba buffer too small");
-    let alpha = &rgba[3 * wh..4 * wh];
-    let (mut c0, mut r0, mut c1, mut r1) = (usize::MAX, usize::MAX, 0usize, 0usize);
-    let mut count = 0usize;
-    for row in 0..height {
-        for col in 0..width {
-            if alpha[row * width + col] > 0 {
-                count += 1;
-                c0 = c0.min(col);
-                c1 = c1.max(col);
-                r0 = r0.min(row);
-                r1 = r1.max(row);
-            }
-        }
-    }
-    let valid_bbox = if count > 0 { Some([c0, r0, c1, r1]) } else { None };
-    let w = width;
-    let h = height;
-    let n = edge_residue(rgba, wh, w, h, white, |l, i| i * w + l);
-    let e = edge_residue(rgba, wh, h, w, white, |l, i| l * w + (w - 1 - i));
-    let s = edge_residue(rgba, wh, w, h, white, |l, i| (h - 1 - i) * w + l);
-    let west = edge_residue(rgba, wh, h, w, white, |l, i| l * w + i);
-    PixelStats {
-        collar_px: [n.0, e.0, s.0, west.0],
-        neatline_found: [n.1, e.1, s.1, west.1],
-        valid_bbox,
-        valid_count: count,
-    }
+    histopo_core::model::analyze_rgba_bsq(rgba, width, height, white)
 }
 
 /// Parse `samples` and `lines` from an ENVI header.
@@ -231,21 +148,24 @@ fn check_dir(layout: &Layout) -> Result<PathBuf> {
 
 pub fn check_sheet(gdal: &Gdal, cfg: &Config, layout: &Layout, sheet: &Sheet, clipped: &ClippedSheet) -> Result<SheetQa> {
     let id = sheet.scan_id;
-    let (w, h) = (clipped.width as usize, clipped.height as usize);
-    let src = PathBuf::from(&clipped.path);
-    let rgba = match histopo_core::raster::read_rgba_bsq(&src) {
-        Ok((tw, th, buf)) if tw == w && th == h => buf,
-        _ => {
-            let scratch = Scratch(check_dir(layout)?.join(format!("qa_{id}.bin")));
-            gdal.run("gdal_translate", &[s(Path::new("-q")), s(Path::new("-of")), s(Path::new("ENVI")), s(Path::new("-ot")), s(Path::new("Byte")), s(Path::new("-co")), s(Path::new("INTERLEAVE=BSQ")), s(&src), s(&scratch.0)])?;
-            std::fs::read(&scratch.0)?
+    let st = if let Some(pre) = clipped.qa_stats.as_ref().filter(|s| s.white_threshold == cfg.qa.white_threshold) {
+        pre.clone()
+    } else {
+        let (w, h) = (clipped.width as usize, clipped.height as usize);
+        let src = PathBuf::from(&clipped.path);
+        let rgba = match histopo_core::raster::read_rgba_bsq(&src) {
+            Ok((tw, th, buf)) if tw == w && th == h => buf,
+            _ => {
+                let scratch = Scratch(check_dir(layout)?.join(format!("qa_{id}.bin")));
+                gdal.run("gdal_translate", &[s(Path::new("-q")), s(Path::new("-of")), s(Path::new("ENVI")), s(Path::new("-ot")), s(Path::new("Byte")), s(Path::new("-co")), s(Path::new("INTERLEAVE=BSQ")), s(&src), s(&scratch.0)])?;
+                std::fs::read(&scratch.0)?
+            }
+        };
+        if rgba.len() != 4 * w * h {
+            bail!("sheet {id}: raw size {} != 4*{w}*{h} (is the clipped file RGBA?)", rgba.len());
         }
+        analyze_pixels(&rgba, w, h, cfg.qa.white_threshold)
     };
-    if rgba.len() != 4 * w * h {
-        bail!("sheet {id}: raw size {} != 4*{w}*{h} (is the clipped file RGBA?)", rgba.len());
-    }
-    let st = analyze_pixels(&rgba, w, h, cfg.qa.white_threshold);
-    drop(rgba);
 
     let mut failures = Vec::new();
     for i in 0..4 {

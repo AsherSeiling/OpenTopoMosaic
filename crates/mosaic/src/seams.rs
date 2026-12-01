@@ -414,30 +414,32 @@ pub fn process_with_sources(
             }
         }
     }
-    std::fs::write(&bin, bytes)?;
-    let hdr_txt = format!(
-        "ENVI\nsamples = {rw}\nlines = {rh}\nbands = 4\nheader offset = 0\nfile type = ENVI Standard\ndata type = 1\ninterleave = bsq\nbyte order = 0\n"
-    );
-    std::fs::write(stem.with_extension("hdr"), hdr_txt)?;
     let ulx = gt[0] + xoff as f64 * gt[1];
     let uly = gt[3] + yoff as f64 * gt[5];
     let lrx = ulx + rw as f64 * gt[1];
     let lry = uly + rh as f64 * gt[5];
     let tif = if internal_mask { stem.with_extension("m.tif") } else { stem.with_extension("tif") };
-    let base_args: Vec<&str> = if internal_mask {
-        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4", "-a_srs", "EPSG:3857"]
+    if internal_mask {
+        std::fs::write(&bin, bytes)?;
+        let hdr_txt = format!(
+            "ENVI\nsamples = {rw}\nlines = {rh}\nbands = 4\nheader offset = 0\nfile type = ENVI Standard\ndata type = 1\ninterleave = bsq\nbyte order = 0\n"
+        );
+        std::fs::write(stem.with_extension("hdr"), hdr_txt)?;
+        let base_args = ["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4", "-a_srs", "EPSG:3857"];
+        let ullr: [std::ffi::OsString; 5] = ["-a_ullr".into(), format!("{ulx:.9}").into(), format!("{uly:.9}").into(), format!("{lrx:.9}").into(), format!("{lry:.9}").into()];
+        let args: Vec<std::ffi::OsString> = base_args
+            .into_iter()
+            .map(Into::into)
+            .chain(ullr)
+            .chain([bin.as_os_str().to_owned(), tif.as_os_str().to_owned()])
+            .collect();
+        gdal.run("gdal_translate", &args).with_context(|| format!("writing seam patch {a}/{b}"))?;
+        cleanup(&stem);
     } else {
-        vec!["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-colorinterp", "red,green,blue,alpha", "-a_srs", "EPSG:3857"]
-    };
-    let ullr: [std::ffi::OsString; 5] = ["-a_ullr".into(), format!("{ulx:.9}").into(), format!("{uly:.9}").into(), format!("{lrx:.9}").into(), format!("{lry:.9}").into()];
-    let args: Vec<std::ffi::OsString> = base_args
-        .into_iter()
-        .map(Into::into)
-        .chain(ullr)
-        .chain([bin.as_os_str().to_owned(), tif.as_os_str().to_owned()])
-        .collect();
-    gdal.run("gdal_translate", &args).with_context(|| format!("writing seam patch {a}/{b}"))?;
-    cleanup(&stem);
+        histopo_core::raster::write_rgba_bsq_geotiff(&tif, rw, rh, &bytes, [ulx, lry, lrx, uly])
+            .with_context(|| format!("writing seam patch {a}/{b}"))?;
+        cleanup(&stem);
+    }
     out.fixed_px = fixed_px;
     out.patch = Some(tif.display().to_string());
     Ok(out)

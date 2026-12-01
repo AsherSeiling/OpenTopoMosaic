@@ -128,7 +128,8 @@ pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>,
         )
     });
     let dist = (c.distortion && shift.is_none()).then_some(distortion::DISTORTION_VERSION);
-    hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist))
+    let grid = cfg.mosaic.remove_grid.then_some((histopo_core::grid::GRID_VERSION, cfg.mosaic.remove_red_grid));
+    hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist, grid))
 }
 
 fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
@@ -515,10 +516,12 @@ fn warp_sheet(
     std::fs::create_dir_all(&dir).map_err(|e| other(e.into()))?;
     let final_path = ctx.layout.clipped_path(band, id);
     let tmp = dir.join(format!("{id}.tmp.tif"));
-    let r = format!("{:.12}", geom::zoom_res(zoom));
+    let zoom_m = geom::zoom_res(zoom);
+    let r = format!("{:.12}", zoom_m);
     let has_lut = color_corr.is_some() || color_plane.is_some();
-    let warp_target = if has_lut { dir.join(format!("{id}.raw.tmp.tif")) } else { tmp.clone() };
-    if has_lut {
+    let use_raw = has_lut || ctx.cfg.mosaic.remove_grid;
+    let warp_target = if use_raw { dir.join(format!("{id}.raw.tmp.tif")) } else { tmp.clone() };
+    if use_raw {
         scratch_files.push(warp_target.clone());
     }
     let threads_opt = format!("NUM_THREADS={}", ctx.cfg.clip.threads_per_job.max(1));
@@ -537,19 +540,19 @@ fn warp_sheet(
         os(&r),
         os("-tap"),
         os("-r"),
-        os(&resampling_for(&ctx.cfg.clip.resampling, native, geom::zoom_res(zoom))),
+        os(&resampling_for(&ctx.cfg.clip.resampling, native, zoom_m)),
         os("-dstalpha"),
         os("-multi"),
         os("-wo"),
         os(&threads_opt),
         os("-co"),
-        os(if has_lut { "COMPRESS=NONE" } else { "COMPRESS=ZSTD" }),
+        os(if use_raw { "COMPRESS=NONE" } else { "COMPRESS=ZSTD" }),
         os("-co"),
         os("TILED=YES"),
         os("-co"),
         os("BIGTIFF=IF_SAFER"),
     ];
-    if !has_lut {
+    if !use_raw {
         args.extend([os("-co"), os("PREDICTOR=2")]);
     }
     args.extend([input.as_os_str().into(), warp_target.as_os_str().into()]);
@@ -557,19 +560,46 @@ fn warp_sheet(
         args.splice(0..0, [os("-order"), os(&order.to_string())]);
     }
     ctx.gdal.run("gdalwarp", &args).map_err(WarpError::Warp)?;
-    if has_lut {
-        let lut = color_corr.as_ref().map(|c| c.build_lut());
-        histopo_core::raster::transform_uncompressed_rgba_tif(&warp_target, |u, v, px| {
-            let p = match &color_plane {
-                Some(sp) => sp.apply(u, v, px),
-                None => px,
-            };
-            match &lut {
-                Some(l) => l.eval_u8(p),
-                None => p,
+    let mut qa_stats = None;
+    let mut grid_rec = None;
+    if use_raw {
+        if has_lut {
+            let lut = color_corr.as_ref().map(|c| c.build_lut());
+            histopo_core::raster::transform_uncompressed_rgba_tif(&warp_target, |u, v, px| {
+                let p = match &color_plane {
+                    Some(sp) => sp.apply(u, v, px),
+                    None => px,
+                };
+                match &lut {
+                    Some(l) => l.eval_u8(p),
+                    None => p,
+                }
+            })
+            .map_err(|e| other(e.context("applying 3D colour LUT")))?;
+        }
+        if let Ok((rw, rh, ext)) = histopo_core::raster::read_geotiff_bounds(&warp_target) {
+            if let Ok((bw, bh, mut bsq)) = histopo_core::raster::read_rgba_bsq(&warp_target) {
+                if bw == rw as usize && bh == rh as usize {
+                    qa_stats = Some(histopo_core::model::analyze_rgba_bsq(&bsq, bw, bh, ctx.cfg.qa.white_threshold));
+                    if ctx.cfg.mosaic.remove_grid {
+                        match histopo_core::grid::process_bsq_in_place(ctx.gdal, &mut bsq, bw, bh, ext, zoom_m, sheet, ctx.cfg.mosaic.remove_red_grid) {
+                            Ok((rep, changed)) => {
+                                if changed {
+                                    histopo_core::raster::write_rgba_bsq_geotiff_compressed(&warp_target, bw, bh, &bsq, ext, false)
+                                        .map_err(|e| other(e.context("writing grid-cleaned raster")))?;
+                                }
+                                grid_rec = Some(histopo_core::model::ClippedGridRecord {
+                                    version: histopo_core::grid::GRID_VERSION,
+                                    allow_red: ctx.cfg.mosaic.remove_red_grid,
+                                    report: rep,
+                                });
+                            }
+                            Err(e) => tracing::warn!(sheet = id, "grid removal in clip failed, deferring to mosaic: {e:#}"),
+                        }
+                    }
+                }
             }
-        })
-        .map_err(|e| other(e.context("applying 3D colour LUT")))?;
+        }
         let t_args: Vec<std::ffi::OsString> = vec![
             os("-q"),
             os("-co"),
@@ -621,6 +651,8 @@ fn warp_sheet(
         pruned: false,
         color: color_rec,
         distortion: dist_rec,
+        qa_stats,
+        grid: grid_rec,
     };
     write_json(&ctx.layout.clipped_meta(band, id), &sidecar).map_err(other)?;
     Ok(out_bytes)

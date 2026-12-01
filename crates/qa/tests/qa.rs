@@ -70,6 +70,8 @@ fn clip(gdal: &Gdal, layout: &Layout, sh: &Sheet, fixture: &str) -> ClippedSheet
         pruned: false,
         color: None,
         distortion: None,
+        qa_stats: None,
+        grid: None,
     };
     write_json(&layout.clipped_meta("24k", sh.scan_id), &c).unwrap();
     c

@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub mod combine;
-pub mod grid;
+pub use histopo_core::grid;
 pub mod pmtiles;
 pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
-pub const MOSAIC_VERSION: u32 = 10;
+pub const MOSAIC_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMosaic {
@@ -115,6 +115,9 @@ fn process_grid(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &
         .par_iter()
         .zip(srcs.par_iter())
         .filter_map(|(cs, src)| {
+            if let Some(pre) = cs.grid.as_ref().filter(|g| g.version == grid::GRID_VERSION && g.allow_red == cfg.mosaic.remove_red_grid) {
+                return Some(pre.report.clone());
+            }
             let sheet = meta.get(&cs.scan_id)?;
             match grid::process_with(gdal, src, cs, sheet, &dir, cfg.mosaic.remove_red_grid) {
                 Ok(r) => {

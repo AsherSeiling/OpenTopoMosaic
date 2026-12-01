@@ -443,6 +443,74 @@ where
     Ok(())
 }
 
+/// Write an EPSG:3857 8-bit chunky RGBA GeoTIFF with fast Deflate compression directly in Rust,
+/// avoiding `gdal_translate` subprocess overhead and intermediate ENVI files for temporary patches.
+pub fn write_rgba_geotiff(path: &Path, w: usize, h: usize, rgba_interleaved: &[u8], extent: [f64; 4]) -> Result<()> {
+    use std::io::BufWriter;
+    use tiff::encoder::colortype::RGBA8;
+    use tiff::encoder::{Compression, DeflateLevel, TiffEncoder};
+
+    anyhow::ensure!(w > 0 && h > 0, "empty GeoTIFF dimensions {w}x{h}");
+    anyhow::ensure!(rgba_interleaved.len() >= 4 * w * h, "short RGBA buffer for {w}x{h}");
+    let rx = (extent[2] - extent[0]) / w as f64;
+    let ry = (extent[3] - extent[1]) / h as f64;
+    anyhow::ensure!(rx > 0.0 && ry > 0.0, "invalid extent {extent:?}");
+
+    let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut enc = TiffEncoder::new(BufWriter::new(f))?.with_compression(Compression::Deflate(DeflateLevel::Fast));
+    let mut img = enc.new_image::<RGBA8>(w as u32, h as u32)?;
+    // RGBA8 already counts 4 samples in row_samples; write ExtraSamples directly so GDAL maps band 4 to Alpha.
+    img.encoder().write_tag(Tag::ExtraSamples, &[2u16][..])?;
+    img.encoder().write_tag(Tag::ModelPixelScaleTag, &[rx, ry, 0.0_f64][..])?;
+    img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0_f64, 0.0, 0.0, extent[0], extent[3], 0.0][..])?;
+    // GeoTIFF keys: ModelTypeProjected=1, RasterTypePixelIsArea=1, ProjectedCSType=EPSG:3857.
+    img.encoder().write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857][..])?;
+    img.write_data(&rgba_interleaved[..4 * w * h])?;
+    Ok(())
+}
+
+/// Convert a band-sequential `[R | G | B | A]` byte buffer into an EPSG:3857 Deflate RGBA GeoTIFF.
+pub fn write_rgba_bsq_geotiff(path: &Path, w: usize, h: usize, bsq: &[u8], extent: [f64; 4]) -> Result<()> {
+    write_rgba_bsq_geotiff_compressed(path, w, h, bsq, extent, true)
+}
+
+/// Convert a band-sequential `[R | G | B | A]` byte buffer into an EPSG:3857 RGBA GeoTIFF
+/// (uncompressed when writing fast scratch for immediate `gdal_translate ZSTD`).
+pub fn write_rgba_bsq_geotiff_compressed(path: &Path, w: usize, h: usize, bsq: &[u8], extent: [f64; 4], deflate: bool) -> Result<()> {
+    use std::io::BufWriter;
+    use tiff::encoder::colortype::RGBA8;
+    use tiff::encoder::{Compression, DeflateLevel, TiffEncoder};
+
+    let n = w * h;
+    anyhow::ensure!(bsq.len() >= 4 * n, "short BSQ RGBA buffer for {w}x{h}");
+    let (r, rest) = bsq.split_at(n);
+    let (g, rest) = rest.split_at(n);
+    let (b, a) = rest.split_at(n);
+    let mut interleaved = Vec::with_capacity(4 * n);
+    for i in 0..n {
+        interleaved.push(r[i]);
+        interleaved.push(g[i]);
+        interleaved.push(b[i]);
+        interleaved.push(a[i]);
+    }
+    if deflate {
+        return write_rgba_geotiff(path, w, h, &interleaved, extent);
+    }
+    let rx = (extent[2] - extent[0]) / w as f64;
+    let ry = (extent[3] - extent[1]) / h as f64;
+    anyhow::ensure!(rx > 0.0 && ry > 0.0, "invalid extent {extent:?}");
+    let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut enc = TiffEncoder::new(BufWriter::new(f))?.with_compression(Compression::Uncompressed);
+    let mut img = enc.new_image::<RGBA8>(w as u32, h as u32)?;
+    let _ = DeflateLevel::Fast;
+    img.encoder().write_tag(Tag::ExtraSamples, &[2u16][..])?;
+    img.encoder().write_tag(Tag::ModelPixelScaleTag, &[rx, ry, 0.0_f64][..])?;
+    img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0_f64, 0.0, 0.0, extent[0], extent[3], 0.0][..])?;
+    img.encoder().write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857][..])?;
+    img.write_data(&interleaved)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -615,5 +683,34 @@ mod tests {
         let f = File::open(&path).unwrap();
         let mut dec = Decoder::new(BufReader::new(f)).unwrap();
         assert_eq!(dec.get_tag_f64_vec(Tag::ModelPixelScaleTag).unwrap(), vec![2.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn write_rgba_bsq_geotiff_roundtrips_with_georef_and_gdal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patch.tif");
+        let (w, h) = (10usize, 8usize);
+        let n = w * h;
+        let mut bsq = vec![0u8; 4 * n];
+        for i in 0..n {
+            bsq[i] = (i % 255) as u8;
+            bsq[n + i] = 120;
+            bsq[2 * n + i] = 200;
+            bsq[3 * n + i] = if i % 2 == 0 { 255 } else { 0 };
+        }
+        let extent = [-7900000.0, 5600000.0, -7899950.0, 5600040.0];
+        write_rgba_bsq_geotiff(&path, w, h, &bsq, extent).unwrap();
+        let (rw, rh, ext) = read_geotiff_bounds(&path).unwrap();
+        assert_eq!((rw, rh), (10, 8));
+        assert_eq!(ext, extent);
+        let (dw, dh, back) = read_rgba_bsq(&path).unwrap();
+        assert_eq!((dw, dh), (10, 8));
+        assert_eq!(back, bsq);
+        if let Ok(gdal) = crate::Gdal::detect() {
+            let info = gdal.info_json(&path).unwrap();
+            let bands = info["bands"].as_array().unwrap();
+            assert_eq!(bands.len(), 4);
+            assert_eq!(bands[3]["colorInterpretation"].as_str(), Some("Alpha"));
+        }
     }
 }
