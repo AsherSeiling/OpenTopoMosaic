@@ -160,6 +160,7 @@
           <select id="sel-rule">
             <option value="latest">Latest edition</option>
             <option value="earliest">Earliest edition</option>
+            <option value="nearest">Nearest Year (distribution + bias)</option>
             <option value="series">Series window (from–to)</option>
             <option value="decade">Strict decade</option>
             <option value="edition">Exact Edition (map year + imprint)</option>
@@ -167,6 +168,17 @@
             <option value="custom_order">Custom year priority</option>
           </select>
         </div>
+      </div>
+
+      <div id="rule-nearest" style="display:none; margin-top:8px">
+        <div class="grid2">
+          <div><label>Target Year (base or rev)</label><input id="inp-target-year" type="number" value="1975" /></div>
+          <div>
+            <label>Age Bias: <span id="lbl-year-bias" style="color:var(--accent)">Balanced (0.0)</span></label>
+            <input id="inp-year-bias" type="range" min="-1" max="1" step="0.1" value="0" />
+          </div>
+        </div>
+        <div class="muted" style="font-size:10.5px; margin-top:2px;">Closest base or photorevised year wins (base year wins ties). Slide left to bias older (before year), right for newer (after year).</div>
       </div>
 
       <div id="rule-series" style="display:none; margin-top:8px" class="grid2">
@@ -365,7 +377,7 @@
       <h3>2. Narrow Editions &amp; Multi-Year Datasets</h3>
       <ul>
         <li><strong>Scale Band:</strong> Choose <code>24k</code> (7.5′), <code>62.5k</code> (15′), <code>100k</code>, or <code>250k</code>.</li>
-        <li><strong>Edition Rule:</strong> Pick <em>Latest</em>, <em>Earliest</em>, <em>Series window</em>, <em>Strict decade</em>, <em>Exact Edition</em> (filter by specific Map Year e.g. <code>1954</code> + Revision/Imprint Year e.g. <code>1983</code>), <em>Every Edition Dataset</em> (generates a separate layer for each year / revision type in your AOI), or <em>Custom year priority</em>.</li>
+        <li><strong>Edition Rule:</strong> Pick <em>Latest</em>, <em>Earliest</em>, <em>Nearest Year (distribution + bias)</em> (picks closest base or photorevised/imprint year with base-year priority and an older-vs-newer bias slider), <em>Series window</em>, <em>Strict decade</em>, <em>Exact Edition</em> (filter by specific Map Year e.g. <code>1954</code> + Revision/Imprint Year e.g. <code>1983</code>), <em>Every Edition Dataset</em> (generates a separate layer for each year / revision type in your AOI), or <em>Custom year priority</em>.</li>
         <li><strong>Filters:</strong> Exclude Orthophoto/Planimetric aerial editions (recommended), restrict to Standard releases or Woodland-tinted scans, or clamp <code>Min/Max Year</code>.</li>
       </ul>
       <h3>3. Inspect &amp; Override Single Quads</h3>
@@ -457,6 +469,8 @@
           : null,
         band: document.getElementById("sel-band").value,
         rule,
+        target_year: parseInt(document.getElementById("inp-target-year").value || "1975", 10),
+        year_bias: parseFloat(document.getElementById("inp-year-bias").value || "0"),
         year_from: parseInt(document.getElementById("inp-from").value || "1950", 10),
         year_to: parseInt(document.getElementById("inp-to").value || "1959", 10),
         decade: parseInt(document.getElementById("inp-decade").value || "1950", 10),
@@ -822,23 +836,36 @@
     };
 
     // Filter controls
+    function syncBiasLabel() {
+      const b = parseFloat(document.getElementById("inp-year-bias").value || "0");
+      const lbl = document.getElementById("lbl-year-bias");
+      if (b <= -0.99) lbl.textContent = "Strictly Older (≤ year)";
+      else if (b < 0) lbl.textContent = `Older (${b.toFixed(1)})`;
+      else if (b >= 0.99) lbl.textContent = "Strictly Newer (≥ year)";
+      else if (b > 0) lbl.textContent = `Newer (+${b.toFixed(1)})`;
+      else lbl.textContent = "Balanced (0.0)";
+    }
     document.getElementById("sel-rule").onchange = () => {
       const r = document.getElementById("sel-rule").value;
+      document.getElementById("rule-nearest").style.display = r === "nearest" ? "block" : "none";
       document.getElementById("rule-series").style.display = r === "series" ? "grid" : "none";
       document.getElementById("rule-decade").style.display = r === "decade" ? "block" : "none";
       document.getElementById("rule-edition").style.display = r === "edition" ? "grid" : "none";
       document.getElementById("rule-all-editions").style.display = r === "all_editions" ? "block" : "none";
       document.getElementById("rule-custom").style.display = r === "custom_order" ? "block" : "none";
+      syncBiasLabel();
       refreshQuery();
     };
-    ["sel-band", "inp-from", "inp-to", "inp-decade", "inp-ed-year", "inp-ed-imprint", "sel-layer-by",
+    ["sel-band", "inp-target-year", "inp-year-bias", "inp-from", "inp-to", "inp-decade", "inp-ed-year", "inp-ed-imprint", "sel-layer-by",
      "inp-custom-years", "inp-ymin", "inp-ymax", "chk-excl-ortho", "chk-std-only", "chk-wood-only"].forEach(id => {
       document.getElementById(id).addEventListener("change", () => {
+        if (id === "inp-year-bias") syncBiasLabel();
         if (id === "inp-custom-years") renderCustomChips();
         if (id === "sel-layer-by") state.selectedEpochs.clear();
         refreshQuery();
       });
     });
+    document.getElementById("inp-year-bias").addEventListener("input", syncBiasLabel);
     document.getElementById("btn-ed-all").onclick = () => {
       state.availableEditionLayers.forEach(l => state.selectedEpochs.add(l.epoch));
       refreshQuery();

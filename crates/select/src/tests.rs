@@ -337,3 +337,70 @@ fn unregistered_urls_skipped_and_fallback_fills_holes() {
     assert!(!l.sheets.contains(&10) && !l.sheets.contains(&11));
     assert!((l.aoi_coverage - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn nearest_prefers_closest_base_or_rev_with_base_priority_and_bias() {
+    // cell 0: photorevised 1975 (base 1953) vs base 1974 -> photorevised 1975 is closer (0 vs 1)
+    let mut rev_1975 = sheet(10, 0, Some(1953));
+    rev_1975.imprint_year = Some(1975);
+    let base_1974 = sheet(11, 0, Some(1974));
+
+    // cell 1: equal distance 0 at 1975: base 1975 strictly beats photorevised 1975
+    let mut base_1975 = sheet(20, 1, Some(1975));
+    base_1975.imprint_year = Some(1978);
+    let mut rev_also_1975 = sheet(21, 1, Some(1956));
+    rev_also_1975.imprint_year = Some(1975);
+
+    // cell 2: symmetric 3-yr split around 1975 (1972 vs 1978)
+    let older_1972 = sheet(30, 2, Some(1972));
+    let newer_1978 = sheet(31, 2, Some(1978));
+
+    // cell 3: closer newer (1976, +1) vs older (1968, -7); strict older bias (-1.0) prefers 1968,
+    // soft older bias (-0.5, 2x penalty on after -> +1*2=2 vs 7) still picks closest 1976.
+    let older_1968 = sheet(40, 3, Some(1968));
+    let newer_1976 = sheet(41, 3, Some(1976));
+
+    let all = vec![rev_1975, base_1974, base_1975, rev_also_1975, older_1972, newer_1978, older_1968, newer_1976];
+
+    // Neutral (bias = 0.0)
+    let mut c = cfg("strict");
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "n1975", "rule": "nearest", "year": 1975, "bias": 0.0})).unwrap()];
+    let (p_mid, _) = build_plan(&c, &aoi(), &all, &Overrides::default()).unwrap();
+    let mut g_mid = p_mid.layer("n1975", "24k").unwrap().sheets.clone();
+    g_mid.sort();
+    assert_eq!(g_mid, vec![10, 20, 31, 41]);
+
+    // Soft older bias (-0.5): equal-dist cell 2 flips to 1972 (30), cell 3 still picks close 1976 (41)
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "n1975", "rule": "nearest", "year": 1975, "bias": -0.5})).unwrap()];
+    let (p_old, _) = build_plan(&c, &aoi(), &all, &Overrides::default()).unwrap();
+    let mut g_old = p_old.layer("n1975", "24k").unwrap().sheets.clone();
+    g_old.sort();
+    assert_eq!(g_old, vec![10, 20, 30, 41]);
+
+    // Strict older bias (-1.0): cell 3 prefers pre-1975 (40) over 1976 (41)
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "n1975", "rule": "nearest", "year": 1975, "bias": -1.0})).unwrap()];
+    let (p_strict_old, _) = build_plan(&c, &aoi(), &all, &Overrides::default()).unwrap();
+    let mut g_sold = p_strict_old.layer("n1975", "24k").unwrap().sheets.clone();
+    g_sold.sort();
+    assert_eq!(g_sold, vec![10, 20, 30, 40]);
+
+    // Soft newer bias (+0.5): equal-dist cell 2 picks 1978 (31)
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "n1975", "rule": "nearest", "year": 1975, "bias": 0.5})).unwrap()];
+    let (p_new, _) = build_plan(&c, &aoi(), &all, &Overrides::default()).unwrap();
+    let mut g_new = p_new.layer("n1975", "24k").unwrap().sheets.clone();
+    g_new.sort();
+    assert_eq!(g_new, vec![10, 20, 31, 41]);
+}
+
+#[test]
+fn nearest_requires_valid_year_and_bias() {
+    let base = "work_dir = \"/tmp/x\"\n[aoi]\nname = \"t\"\ngeoid = \"1\"\n[[bands]]\nname = \"24k\"\nscales = [24000]\n";
+    let no_year: histopo_core::Config = toml::from_str(&format!("{base}[[epochs]]\nname = \"n\"\nrule = \"nearest\"\n")).unwrap();
+    assert!(no_year.validate().is_err());
+
+    let bad_bias: histopo_core::Config = toml::from_str(&format!("{base}[[epochs]]\nname = \"n\"\nrule = \"nearest\"\nyear = 1975\nbias = 1.5\n")).unwrap();
+    assert!(bad_bias.validate().is_err());
+
+    let ok: histopo_core::Config = toml::from_str(&format!("{base}[[epochs]]\nname = \"n\"\nrule = \"distribution\"\nyear = 1975\nbias = -0.4\n")).unwrap();
+    ok.validate().unwrap();
+}

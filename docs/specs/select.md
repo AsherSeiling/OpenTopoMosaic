@@ -66,6 +66,7 @@ pub fn build_plan(cfg: &Config, aoi: &aoi::Aoi, candidates: &[Sheet], overrides:
      date_on_map) → scan_id asc.
    - `decade` (d): date_on_map in [d, d+9]; pick like `latest` within that range.
    - `edition`: optional `year` (`date_on_map == year`), optional `imprint` (`imprint_year == imprint`), and optional `from`/`to` inclusive bounds on `date_on_map`; pick like `latest` among matching editions.
+   - `nearest` (aliases `target`, `distribution`): required `year` (`date_on_map` target) plus optional `bias` in `-1.0..=1.0` (`< 0` favors older maps at/before `year`, `0.0` balanced, `> 0` favors newer maps at/after `year`; `-1.0`/`+1.0` strictly prefer one side and fall back across `year` only to fill gaps) and optional `from`/`to` bounds. Evaluates both `date_on_map` (base year) and `imprint_year` (photorevised/reprint year); picks minimum weighted distance, breaking equal distances in favor of base year over photorevised/imprint, then directional tie-break (`< 0` older, `>= 0` newer), woodland tint, and Standard release.
    - Override: `overrides.forced_for_epoch(epoch)` — if a forced scan_id is eligible-except-date
      and in this band/cell, it wins regardless of rule.
 4. Layer order (`PlannedLayer.sheets`, bottom→top): `earliest` → date desc (oldest on top);

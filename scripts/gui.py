@@ -204,6 +204,11 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
     series_from = int(params.get("year_from") or 1950)
     series_to = int(params.get("year_to") or 1959)
     decade = int(params.get("decade") or 1950)
+    target_year = int(params.get("target_year") or params.get("edition_year") or 1975)
+    try:
+        year_bias = max(-1.0, min(1.0, float(params.get("year_bias") or 0.0)))
+    except (TypeError, ValueError):
+        year_bias = 0.0
     edition_year = int(params["edition_year"]) if params.get("edition_year") not in (None, "") else None
     edition_imprint = int(params["edition_imprint"]) if params.get("edition_imprint") not in (None, "") else None
     layer_by = params.get("layer_by") or "year_imprint"
@@ -304,6 +309,24 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
                 return False
         return True
 
+    def _nearest_year_score(y: int, is_rev: bool) -> tuple[int, int, int, int]:
+        delta = y - target_year
+        if delta == 0:
+            wrong_side, eff_dist = False, 0.0
+        elif year_bias <= -0.999:
+            wrong_side, eff_dist = delta > 0, float(abs(delta))
+        elif year_bias >= 0.999:
+            wrong_side, eff_dist = delta < 0, float(abs(delta))
+        elif year_bias < 0.0:
+            wrong_side = False
+            eff_dist = float(-delta) if delta < 0 else float(delta) / (1.0 + year_bias)
+        elif year_bias > 0.0:
+            wrong_side = False
+            eff_dist = float(delta) if delta > 0 else float(-delta) / (1.0 - year_bias)
+        else:
+            wrong_side, eff_dist = False, float(abs(delta))
+        return (int(wrong_side), int(round(eff_dist * 1_000_000.0)), int(is_rev), y)
+
     def rank_key(item: dict):
         yr = item["date_on_map"] or 0
         has_wood = 1 if "woodland" in (item["variations"] or "").lower() else 0
@@ -315,6 +338,13 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
         if rule == "series":
             dist = 0 if series_from <= yr <= series_to else (series_from - yr if yr < series_from else yr - series_to)
             return (-dist, yr, has_wood, std, imp, sid)
+        if rule == "nearest":
+            cands = [_nearest_year_score(int(yr), False)]
+            if item["imprint_year"] is not None and int(item["imprint_year"]) != int(yr):
+                cands.append(_nearest_year_score(int(item["imprint_year"]), True))
+            best = min(cands, key=lambda t: (t[0], t[1], t[2]))
+            dir_mul = -1 if year_bias < 0.0 else 1
+            return (-best[0], -best[1], -best[2], dir_mul * best[3], has_wood, std, dir_mul * yr, dir_mul * imp, sid)
         if rule == "custom_order" and custom_rank:
             # Lower index in custom_years is higher priority.
             return (-custom_rank[yr], has_wood, std, imp, sid)
@@ -628,6 +658,16 @@ def build_toml(params: dict, work_dir_str: str = "~/histopo-work") -> str:
     elif rule == "series":
         y0, y1 = int(params.get("year_from") or 1950), int(params.get("year_to") or 1959)
         epoch_block = f'[[epochs]]\nname = "{y0}_{y1}"\nrule = "series"\nfrom = {min(y0, y1)}\nto = {max(y0, y1)}\n'
+    elif rule == "nearest":
+        ty = int(params.get("target_year") or 1975)
+        try:
+            bias = max(-1.0, min(1.0, float(params.get("year_bias") or 0.0)))
+        except (TypeError, ValueError):
+            bias = 0.0
+        lines = ["[[epochs]]", f'name = "nearest_{ty}"', 'rule = "nearest"', f"year = {ty}"]
+        if abs(bias) > 1e-9:
+            lines.append(f"bias = {round(bias, 3)}")
+        epoch_block = "\n".join(lines) + "\n"
     elif rule == "decade":
         dec = int(params.get("decade") or 1950)
         epoch_block = f'[[epochs]]\nname = "{dec}s"\nrule = "decade"\ndecade = {dec}\n'
@@ -752,6 +792,7 @@ def build_overrides_toml(params: dict) -> str:
     rule = params.get("rule") or "latest"
     epoch_name = (
         "custom" if rule == "custom_order"
+        else f"nearest_{int(params.get('target_year') or 1975)}" if rule == "nearest"
         else f"{params.get('year_from', 1950)}_{params.get('year_to', 1959)}" if rule == "series"
         else f"{params.get('decade', 1950)}s" if rule == "decade"
         else "earliest" if rule == "earliest"

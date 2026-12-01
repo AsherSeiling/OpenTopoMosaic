@@ -128,6 +128,91 @@ fn series_cmp(a: &Sheet, b: &Sheet, from: i32, to: i32, wood: &dyn Fn(&Sheet) ->
     series_distance(b, from, to).cmp(&series_distance(a, from, to)).then_with(|| latest_cmp(a, b, wood))
 }
 
+/// Score `(wrong_side, eff_dist_micros, is_rev, matched_year)` for matching one year (`date_on_map`
+/// or photorevised `imprint_year`) against `target` with directional `bias` in `-1.0..=1.0`.
+/// Lower tuple = closer / higher priority.
+fn nearest_year_score(yr: i32, is_rev: bool, target: i32, bias: f64) -> (bool, i64, bool, i32) {
+    let delta = yr - target;
+    let bias = bias.clamp(-1.0, 1.0);
+    let (wrong_side, eff_dist) = if delta == 0 {
+        (false, 0.0)
+    } else if bias <= -0.999 {
+        (delta > 0, delta.abs() as f64)
+    } else if bias >= 0.999 {
+        (delta < 0, delta.abs() as f64)
+    } else if bias < 0.0 {
+        let d = if delta < 0 {
+            (-delta) as f64
+        } else {
+            (delta as f64) / (1.0 + bias)
+        };
+        (false, d)
+    } else if bias > 0.0 {
+        let d = if delta > 0 {
+            delta as f64
+        } else {
+            ((-delta) as f64) / (1.0 - bias)
+        };
+        (false, d)
+    } else {
+        (false, delta.abs() as f64)
+    };
+    let dist_scaled = (eff_dist * 1_000_000.0).round() as i64;
+    (wrong_side, dist_scaled, is_rev, yr)
+}
+
+/// Pick whichever of base `date_on_map` or photorevised/reprint `imprint_year` places `s` closest
+/// to `target` (base year wins any equal-distance tie).
+fn best_nearest_match(s: &Sheet, target: i32, bias: f64) -> (bool, i64, bool, i32) {
+    let base = s.date_on_map.map(|y| nearest_year_score(y, false, target, bias));
+    let rev = s
+        .imprint_year
+        .filter(|&imp| Some(imp) != s.date_on_map)
+        .map(|imp| nearest_year_score(imp, true, target, bias));
+    match (base, rev) {
+        (Some(bk), Some(rk)) => {
+            // (wrong_side, dist_scaled, is_rev) compares smaller = better; is_rev=false < true
+            // guarantees base year wins if weighted distance is equal.
+            if (bk.0, bk.1, bk.2) <= (rk.0, rk.1, rk.2) {
+                bk
+            } else {
+                rk
+            }
+        }
+        (Some(bk), None) => bk,
+        (None, Some(rk)) => rk,
+        (None, None) => (true, i64::MAX / 2, true, i32::MIN),
+    }
+}
+
+/// Ordering where Greater means "preferred" under the `nearest` (target-year distribution) rule:
+/// 1. Smallest weighted distance to `target` across base year (`date_on_map`) and photorevised /
+///    imprint year (`imprint_year`), honoring `bias` (`< 0` favors older maps, `> 0` favors newer).
+/// 2. Base year strictly beats photorevised/imprint at equal distance (`is_rev: false` wins).
+/// 3. Exact weighted-distance ties prefer older when `bias < 0`, newer when `bias >= 0`.
+/// 4. Scans with woodland tint, then Standard release, then base/imprint proximity, then scan_id.
+fn nearest_cmp(a: &Sheet, b: &Sheet, target: i32, bias: f64, wood: &dyn Fn(&Sheet) -> bool) -> Ordering {
+    let ka = best_nearest_match(a, target, bias);
+    let kb = best_nearest_match(b, target, bias);
+    let prefer_older = bias < 0.0;
+    let cmp_dir_year = |ya: i32, yb: i32| {
+        if prefer_older {
+            yb.cmp(&ya)
+        } else {
+            ya.cmp(&yb)
+        }
+    };
+    kb.0.cmp(&ka.0)
+        .then_with(|| kb.1.cmp(&ka.1))
+        .then_with(|| kb.2.cmp(&ka.2))
+        .then_with(|| cmp_dir_year(ka.3, kb.3))
+        .then_with(|| wood(a).cmp(&wood(b)))
+        .then_with(|| standard_first(a, b))
+        .then_with(|| cmp_dir_year(a.date_on_map.unwrap_or(0), b.date_on_map.unwrap_or(0)))
+        .then_with(|| cmp_dir_year(a.imprint_year.unwrap_or(0), b.imprint_year.unwrap_or(0)))
+        .then_with(|| a.scan_id.cmp(&b.scan_id))
+}
+
 fn ratio(n: usize, d: usize) -> f64 {
     if d == 0 {
         0.0
@@ -243,6 +328,7 @@ pub fn build_plan_with(
                 match epoch.rule {
                     EpochRule::Earliest => earliest_cmp(a, b, &wood),
                     EpochRule::Series => series_cmp(a, b, epoch.from.unwrap_or(i32::MIN), epoch.to.unwrap_or(i32::MAX), &wood),
+                    EpochRule::Nearest => nearest_cmp(a, b, epoch.year.unwrap_or(1975), epoch.bias.unwrap_or(0.0), &wood),
                     _ => latest_cmp(a, b, &wood),
                 }
             };
@@ -429,6 +515,10 @@ pub fn build_plan_with(
 fn in_epoch(epoch: &EpochConfig, c: &Cand) -> bool {
     match epoch.rule {
         EpochRule::Latest | EpochRule::Earliest | EpochRule::Series => true,
+        EpochRule::Nearest => {
+            epoch.from.is_none_or(|y0| c.sheet.date_on_map.is_some_and(|y| y >= y0) || c.sheet.imprint_year.is_some_and(|y| y >= y0))
+                && epoch.to.is_none_or(|y1| c.sheet.date_on_map.is_some_and(|y| y <= y1) || c.sheet.imprint_year.is_some_and(|y| y <= y1))
+        }
         EpochRule::Decade => epoch.decade.is_some_and(|d| c.sheet.date_on_map.is_some_and(|y| y >= d && y <= d + 9)),
         EpochRule::Edition => {
             epoch.year.is_none_or(|y| c.sheet.date_on_map == Some(y))

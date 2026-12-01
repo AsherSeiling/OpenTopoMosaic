@@ -122,7 +122,7 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
   samples); mismatch with the file CRS => quarantine.
 - Catalog `product_filesize` is the GeoPDF size, NOT the GeoTIFF: size-check downloads against
   Content-Length.
-- Standard epochs (`latest`, `earliest`, `decade`) filter by `date_on_map`; `EpochRule::Edition` (`rule = "edition"`) matches optional `year` (`date_on_map`) and `imprint` (`imprint_year`), plus optional `from`/`to` bounds.
+- Standard epochs (`latest`, `earliest`, `decade`) filter by `date_on_map`; `EpochRule::Edition` (`rule = "edition"`) matches optional `year` (`date_on_map`) and `imprint` (`imprint_year`), plus optional `from`/`to` bounds; `EpochRule::Nearest` (`rule = "nearest"`, aliases `"target"`, `"distribution"`) picks the edition closest to `year` across either `date_on_map` (base) or `imprint_year` (photorevised/reprint), prioritizing base years on ties, with optional directional `bias` in `-1.0..=1.0` (`< 0` favors older maps, `> 0` favors newer).
 - Resolution: band zoom level = finest Web-Mercator zoom not finer than the measured native
   pixel size / (1 + `clip.upsample_tolerance`, default 0.10 -> 24k z16). Resampling "auto":
   bilinear near 1:1, average when downsampling >1.2x.

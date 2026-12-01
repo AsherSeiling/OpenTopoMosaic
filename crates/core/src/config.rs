@@ -134,12 +134,18 @@ pub struct EpochConfig {
     pub from: Option<i32>,
     #[serde(default)]
     pub to: Option<i32>,
-    /// Exact `date_on_map` year filter (used when rule = "edition").
+    /// Exact `date_on_map` year filter (used when rule = "edition"), or target center year
+    /// (used when rule = "nearest").
     #[serde(default)]
     pub year: Option<i32>,
     /// Exact `imprint_year` filter (used when rule = "edition", e.g. 1983 reprint of 1954 map).
     #[serde(default)]
     pub imprint: Option<i32>,
+    /// Directional age bias for rule = "nearest" in `-1.0..=1.0` (`< 0` favors older maps at/before
+    /// `year`, `0.0` balanced symmetric distance, `> 0` favors newer maps at/after `year`; `-1.0` /
+    /// `+1.0` strictly prefer one side and only fall back across `year` to fill gaps).
+    #[serde(default)]
+    pub bias: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +156,8 @@ pub enum EpochRule {
     Decade,
     Series,
     Edition,
+    #[serde(alias = "target", alias = "distribution")]
+    Nearest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -348,6 +356,16 @@ impl Config {
                 && !matches!((e.from, e.to), (Some(a), Some(b)) if a <= b)
             {
                 bail!("config: epoch {} has rule=edition but no `year`, `imprint`, or `from`/`to` filter", e.name);
+            }
+            if e.rule == EpochRule::Nearest {
+                if e.year.is_none() {
+                    bail!("config: epoch {} has rule=nearest but no `year` target", e.name);
+                }
+                if let Some(bias) = e.bias {
+                    if !bias.is_finite() || !(-1.0..=1.0).contains(&bias) {
+                        bail!("config: epoch {} `bias` must be finite and in -1.0..=1.0 (got {bias})", e.name);
+                    }
+                }
             }
         }
         if !(1..=100).contains(&self.mosaic.jpeg_quality) {

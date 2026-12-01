@@ -135,7 +135,7 @@ See **[How-To-Use Guide](docs/how-to-use.md)** and **[Install & Building Guide](
 | View | What You Can Do |
 |---|---|
 | ![Planner GUI with Cell Editions Inspector](docs/images/gui_main_inspector.png) | **Pick areas & inspect quads:** Drag a BBox, pick individual 7.5′ cells, load a **State** boundary (cached from TIGERweb), query a Census **County**, or upload/load any `.geojson`. Click any quad to inspect all historical editions and **Pin** (`[[force_edition]]`) or **Ban** (`blacklist`) scans. |
-| ![Planner GUI with Series Window filter](docs/images/gui_series_filter.png) | **Narrow editions & build edition datasets:** Switch scale bands (`24k`, `62.5k`, `100k`, `250k`) and rules (`Latest`, `Earliest`, `Series window`, `Strict decade`, `Exact Edition (year + imprint)`, `Every Edition Dataset`, or `Custom year priority`), download `editions_dataset.{csv,json}`, and launch single-AOI or State/CONUS block builds from the browser. |
+| ![Planner GUI with Series Window filter](docs/images/gui_series_filter.png) | **Narrow editions & build edition datasets:** Switch scale bands (`24k`, `62.5k`, `100k`, `250k`) and rules (`Latest`, `Earliest`, `Nearest Year (distribution + bias)`, `Series window`, `Strict decade`, `Exact Edition (year + imprint)`, `Every Edition Dataset`, or `Custom year priority`), download `editions_dataset.{csv,json}`, and launch single-AOI or State/CONUS block builds from the browser. |
 | ![Planner GUI Entire Country CONUS view](docs/images/gui_conus.png) | **Entire Country (CONUS):** Preview all ~53,423 contiguous-US cells aggregated as 1°×0.5° blocks with exact nationwide coverage/size estimates, zoom into any block, and export a `scripts/blocks.py --state CONUS` config. |
 | ![Planner GUI Quick Help modal](docs/images/gui_help.png) | **In-app Quick Help:** Built-in `? Help` modal documenting every control, filter, override, and export path. |
 
@@ -265,10 +265,13 @@ or replaced on its own. The CLI pipelines **fetch and clip** (a bounded channel;
 - **Filtering:** bands filter by `scales`, `grid_sizes` and `exclude_variations` (by default
   `OrthophotoQuad`, `OrthophotoMap` and `Planimetric` are dropped), so "latest" means the newest
   **real line-drawn topo**, not a 2000s photo-image map.
-- **Epochs:** `latest` (currently the only one built), `earliest`, `decade`, or `series` (latest
+- **Epochs:** `latest` (currently the only one built), `earliest`, `decade`, `series` (latest
   edition within a `from`/`to` year window, nearest edition where a cell has none; see
-  `configs/tn_1950s.toml`). Epochs always use
-  **`date_on_map`**; the imprint year only breaks ties between reprints.
+  `configs/tn_1950s.toml`), `edition` (exact `year` / `imprint`), or `nearest` (target `year`
+  distribution picking the map closest to `year` across either `date_on_map` base year or
+  photorevised `imprint_year`, prioritizing base years at equal distance, with optional `bias` in
+  `-1.0..=1.0` to favor older vs newer maps). Standard rules use **`date_on_map`** with
+  `imprint_year` for reprint tie-breaks.
 - **Duplicate scans** of one edition: the scan with the **woodland green plate** wins (a cheap
   probe of the overview, cached in `catalog/woodland.json`). This avoids black-and-white or
   faded duplicates.

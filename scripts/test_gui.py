@@ -85,6 +85,18 @@ class GuiTests(unittest.TestCase):
         r_ed = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "edition", "edition_year": 1954, "edition_imprint": 1983})
         self.assertEqual([c["winner"]["scan_id"] for c in r_ed["cells"] if c["winner"]], [104])
 
+        # Nearest distribution around 1978:
+        # Cookeville: 102 has imprint 1978 (dist 0 via rev) vs 104 imprint 1983 (5) vs 101 (25) -> 102 wins
+        # Algood: 201 (1955, -23) vs 202 (1988, +10); balanced picks 202, strict older (-1.0) picks 201
+        r_nr = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "nearest", "target_year": 1978, "year_bias": 0.0})
+        self.assertEqual(sorted(c["winner"]["scan_id"] for c in r_nr["cells"]), [102, 202])
+        r_nr_old = gui.select_editions(self.db, {"bbox": bbox, "band": "24k", "rule": "nearest", "target_year": 1978, "year_bias": -1.0})
+        self.assertEqual(sorted(c["winner"]["scan_id"] for c in r_nr_old["cells"]), [102, 201])
+        toml_nr = gui.build_toml({"aoi_name": "nr_test", "rule": "nearest", "target_year": 1978, "year_bias": -0.5})
+        self.assertIn('rule = "nearest"', toml_nr)
+        self.assertIn("year = 1978", toml_nr)
+        self.assertIn("bias = -0.5", toml_nr)
+
         # Every edition dataset grouping
         self.assertIn("y1954_imp1983", [l["epoch"] for l in r["edition_layers"]])
         toml_multi = gui.build_toml({
