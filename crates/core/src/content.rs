@@ -72,23 +72,33 @@ impl ContentStore {
     fn paths(layout: &Layout) -> (PathBuf, PathBuf) {
         (layout.catalog_dir().join("content_check.json"), layout.catalog_dir().join("fingerprints.json"))
     }
-    pub fn load(layout: &Layout) -> ContentStore {
-        let (a, b) = Self::paths(layout);
+    /// Load only `content_check.json` (titles + exclusions), skipping `fingerprints.json`.
+    pub fn load_titles(layout: &Layout) -> ContentStore {
+        let (a, _) = Self::paths(layout);
         let mut s: ContentStore = std::fs::read(&a).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
-        s.fingerprints = std::fs::read(&b).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
         // When TITLE_VERSION bumps, drop stale auto-exclusions from older OCR mismatch checks so they are re-evaluated.
         s.excluded.retain(|id, why| {
             !why.starts_with("title reads ") || s.titles.get(id).is_some_and(|t| t.version == TITLE_VERSION)
         });
         s
     }
+    pub fn load(layout: &Layout) -> ContentStore {
+        let (_, b) = Self::paths(layout);
+        let mut s = Self::load_titles(layout);
+        s.fingerprints = std::fs::read(&b).ok().and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        s
+    }
+    /// Persist only `content_check.json` (atomic PID/seq temp rename).
+    pub fn save_titles(&self, layout: &Layout) -> Result<()> {
+        let (a, _) = Self::paths(layout);
+        crate::report::write_json(&a, self)
+    }
     pub fn save(&self, layout: &Layout) -> Result<()> {
-        let (a, b) = Self::paths(layout);
-        std::fs::create_dir_all(layout.catalog_dir())?;
-        let tmp = a.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, &a)?;
-        let tmp = b.with_extension("json.tmp");
+        static FP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (_, b) = Self::paths(layout);
+        self.save_titles(layout)?;
+        let seq = FP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = PathBuf::from(format!("{}.tmp.{}.{}", b.display(), std::process::id(), seq));
         std::fs::write(&tmp, serde_json::to_vec(&self.fingerprints)?)?;
         std::fs::rename(&tmp, &b)?;
         Ok(())
@@ -424,5 +434,32 @@ mod tests {
         assert!(similarity(&fa, &fa2) > 0.9);
         assert!(similarity(&fa, &fb).abs() < 0.2);
         assert_eq!(decode(&encode(&fa)), fa);
+    }
+
+    #[test]
+    fn load_titles_ignores_fingerprints_and_preserves_them_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path(), "t");
+        std::fs::create_dir_all(layout.catalog_dir()).unwrap();
+        let fp_path = layout.catalog_dir().join("fingerprints.json");
+        std::fs::write(&fp_path, b"not-even-parsed-or-touched").unwrap();
+
+        let mut st = ContentStore::default();
+        st.titles.insert(
+            42,
+            TitleCheck { verdict: Verdict::Match, read: "TEST".into(), backend: "vision".into(), version: TITLE_VERSION },
+        );
+        st.titles.insert(
+            99,
+            TitleCheck { verdict: Verdict::Mismatch, read: "WRONG".into(), backend: "vision".into(), version: TITLE_VERSION },
+        );
+        st.excluded.insert(99, "title reads \"WRONG QUADRANGLE\", catalog says TEST".into());
+        st.save_titles(&layout).unwrap();
+
+        let reloaded = ContentStore::load_titles(&layout);
+        assert!(reloaded.fingerprints.is_empty());
+        assert_eq!(reloaded.titles.get(&42).map(|t| t.verdict), Some(Verdict::Match));
+        assert_eq!(reloaded.excluded.len(), 1);
+        assert_eq!(std::fs::read(&fp_path).unwrap(), b"not-even-parsed-or-touched");
     }
 }

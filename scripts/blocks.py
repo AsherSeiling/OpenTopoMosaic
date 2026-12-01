@@ -33,7 +33,8 @@ ap.add_argument("--peak-mb-per-sheet", type=float, default=180.0)
 ap.add_argument("--bin", default="target/release/histopo")
 ap.add_argument("--jobs", type=int, default=1, help="max concurrent blocks to build (overlapping downloads, clips, and COG encoding)")
 ap.add_argument("--dry-run", action="store_true")
-ap.add_argument("--plan-only", action="store_true", help="only run `histopo plan` per block (selection catalog, no downloads or build) and skip combine")
+ap.add_argument("--plan-only", action="store_true", help="only plan all blocks (batched local catalog selection via `histopo plan-blocks`, no downloads or build) and skip combine")
+ap.add_argument("--full-plan", action="store_true", help="with --plan-only: run remote /vsicurl/ title OCR and woodland probes during planning instead of fast local selection")
 a = ap.parse_args()
 
 work = os.path.expanduser(a.work)
@@ -92,12 +93,13 @@ def _load_sizes():
     return sizes
 
 
-_block_sizes = _load_sizes()
+_block_sizes = {} if a.plan_only else _load_sizes()
 
 
 def _save_sizes():
-    tmp = SIZE_LEDGER + ".tmp"
-    json.dump(_block_sizes, open(tmp, "w"))
+    tmp = f"{SIZE_LEDGER}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(_block_sizes, f)
     os.replace(tmp, SIZE_LEDGER)
 
 
@@ -146,9 +148,19 @@ if a.state.upper() != "CONUS" and os.path.exists(region):
     geoms = [f["geometry"] for f in g["features"]] if "features" in g else [g]
     rings = [poly[0] for gm in geoms for poly in (gm["coordinates"] if gm["type"] == "MultiPolygon" else [gm["coordinates"]])]
 
+    ring_boxes = []
+    for r in rings:
+        if not r:
+            continue
+        rxs = [p[0] for p in r]
+        rys = [p[1] for p in r]
+        ring_boxes.append((r, min(rxs), min(rys), max(rxs), max(rys)))
+
     def inside(x, y):
         c = False
-        for r in rings:
+        for r, rx0, ry0, rx1, ry1 in ring_boxes:
+            if not (rx0 <= x <= rx1 and ry0 <= y <= ry1):
+                continue
             for i in range(len(r) - 1):
                 (x1, y1), (x2, y2) = r[i], r[i + 1]
                 if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
@@ -159,9 +171,11 @@ if a.state.upper() != "CONUS" and os.path.exists(region):
     xs, ys = [p[0] for p in verts], [p[1] for p in verts]
 
     def overlaps(w, s, n=8):
+        if not any(rx0 <= w + 0.125 and rx1 >= w and ry0 <= s + 0.125 and ry1 >= s for _, rx0, ry0, rx1, ry1 in ring_boxes):
+            return False
         if any(inside(w + (i + 0.5) / n * 0.125, s + (j + 0.5) / n * 0.125) for i in range(n) for j in range(n)):
             return True
-        return any(w < x < w + 0.125 and s < y < s + 0.125 for x, y in verts)  # sliver: boundary vertex in the cell
+        return any(w < x < w + 0.125 and s < y < s + 0.125 for r, rx0, ry0, rx1, ry1 in ring_boxes if rx0 <= w + 0.125 and rx1 >= w and ry0 <= s + 0.125 and ry1 >= s for x, y in r)  # sliver: boundary vertex in the cell
 
     border = {(round(w * 8) / 8, round(s * 8) / 8) for (w, s) in db.execute(
         "select west, south from sheets where grid_size like '7.5%' and west > ? and west < ? and south > ? and south < ?",
@@ -267,6 +281,50 @@ if a.dry_run:
         log(f"would build {aoi} ({n_cells} cells)")
         configs.append(cfg)
         block_rows.append([aoi, n_cells, "dry_run", "-", "-"])
+elif a.plan_only:
+    plan_items = []
+    e = 0.002
+    for i, key in enumerate(order):
+        cs = blocks[key]
+        aoi = f"{a.name}_{key[0]:+07.2f}_{key[1]:05.2f}".replace("+", "e").replace("-", "w").replace(".", "")
+        cfg = make_config(aoi, aoi_dir=f"blocks/{a.name}/aois/{aoi}")
+        d = os.path.join(aois_root, aoi)
+        os.makedirs(d, exist_ok=True)
+        feats = [[[[w + e, s + e], [w + 0.125 - e, s + e], [w + 0.125 - e, s + 0.125 - e], [w + e, s + 0.125 - e], [w + e, s + e]]] for w, s in cs]
+        with open(os.path.join(d, "aoi.geojson"), "w") as f:
+            json.dump({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"block": aoi},
+                       "geometry": {"type": "MultiPolygon", "coordinates": feats}}]}, f)
+        plan_items.append((i, aoi, len(cs), cfg))
+    manifest = os.path.join(block_root, "plan_manifest.txt")
+    with open(manifest, "w") as f:
+        for _, _, _, cfg in plan_items:
+            f.write(cfg + "\n")
+    mode_label = "full" if a.full_plan else "fast"
+    log(f"batch-planning {len(plan_items)} blocks via histopo plan-blocks ({mode_label})")
+    t0 = time.time()
+    cmd = [binary, "plan-blocks", "--blocks-file", manifest]
+    if not a.full_plan:
+        cmd.append("--fast")
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    dt = time.time() - t0
+    by_aoi = {}
+    for line in r.stdout.splitlines():
+        if line.startswith("[plan-block] "):
+            rest = line[len("[plan-block] "):]
+            blk_name, _, note = rest.partition(":")
+            by_aoi[blk_name.strip()] = note.strip()
+        elif line.startswith("["):
+            log("  " + line[:160])
+    if r.returncode != 0:
+        log("  PLAN-BLOCKS FAILED: " + (r.stderr.strip().splitlines() or ["?"])[-1][:300])
+        for _, aoi, n_cells, _ in plan_items:
+            block_rows.append([aoi, n_cells, f"FAILED ({r.returncode})", f"{dt:.1f}s", "-"])
+    else:
+        log(f"planned {len(plan_items)} blocks in {dt:.2f}s ({mode_label})")
+        for _, aoi, n_cells, cfg in plan_items:
+            configs.append(cfg)
+            done.append(aoi)
+            block_rows.append([aoi, n_cells, "ok (0)", f"{dt:.1f}s", by_aoi.get(aoi, "planned")])
 else:
     jobs = max(1, int(a.jobs))
     results_by_idx = {}

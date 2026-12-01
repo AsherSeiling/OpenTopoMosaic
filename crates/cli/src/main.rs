@@ -35,7 +35,26 @@ enum Cmd {
         cmd: CatalogCmd,
     },
     /// Load the AOI, refresh the catalog if stale, select editions, write plan.json + coverage.json.
-    Plan,
+    Plan {
+        /// Skip remote title OCR / woodland probes and plan PDF generation for fast local chunk planning.
+        #[arg(long)]
+        fast: bool,
+    },
+    /// Batch-plan many block configs in one process (single catalog query + shared caches + parallel selection).
+    PlanBlocks {
+        /// Block config files.
+        #[arg(long, num_args = 0..)]
+        blocks: Vec<std::path::PathBuf>,
+        /// File containing one block config path per line.
+        #[arg(long)]
+        blocks_file: Option<std::path::PathBuf>,
+        /// Skip remote title OCR / woodland probes (defer them to `histopo run`).
+        #[arg(long)]
+        fast: bool,
+        /// Also generate per-block plan PDF reports (skipped by default).
+        #[arg(long)]
+        pdf: bool,
+    },
     /// Run the pipeline (all stages, or one with --stage).
     Run {
         /// Reuse outputs whose input hash matches (skip finished work).
@@ -329,6 +348,9 @@ fn main() -> ExitCode {
 }
 
 fn real_main(cli: Cli) -> Result<u8> {
+    if let Cmd::PlanBlocks { blocks, blocks_file, fast, pdf } = cli.cmd {
+        return plan_blocks(&blocks, blocks_file.as_deref(), fast, pdf);
+    }
     let cfg = Config::load(&cli.config)?;
     let layout = Layout::from_config(&cfg);
     std::fs::create_dir_all(layout.reports_dir())?;
@@ -355,7 +377,16 @@ fn real_main(cli: Cli) -> Result<u8> {
             }
             Ok(0)
         }
-        Cmd::Plan => run_stages(&mut ctx, &[Stage::Plan], false, &cli.config),
+        Cmd::Plan { fast } => {
+            if fast {
+                let (_, note) = stage_plan_with(&mut ctx, true, false)?;
+                println!("[   plan] ok           {note}");
+                Ok(0)
+            } else {
+                run_stages(&mut ctx, &[Stage::Plan], false, &cli.config)
+            }
+        }
+        Cmd::PlanBlocks { .. } => unreachable!(),
         Cmd::Run { resume, stage } => {
             let stages: Vec<Stage> = match stage {
                 Some(s) => vec![s],
@@ -740,7 +771,7 @@ fn report_json<T: Serialize>(v: &T) -> serde_json::Value {
 /// Returns (soft issue count, one-line note).
 fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String)> {
     match stage {
-        Stage::Plan => stage_plan(ctx),
+        Stage::Plan => stage_plan_with(ctx, false, true),
         Stage::Fetch => stage_fetch(ctx, resume),
         Stage::Clip => {
             let plan = ctx.plan()?;
@@ -797,7 +828,30 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
     }
 }
 
-fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
+fn has_backup_candidate(
+    id: u64,
+    plan: &Plan,
+    cfg: &Config,
+    ov: &Overrides,
+    candidates: &[histopo_core::Sheet],
+) -> bool {
+    plan.sheets.get(&id).is_some_and(|sh| {
+        let (cx, cy) = sh.bounds.center();
+        let bname = plan.sheet_band.get(&id).map(String::as_str).unwrap_or("");
+        candidates.iter().any(|c| {
+            c.scan_id != id
+                && !ov.is_blacklisted(c.scan_id)
+                && c.bounds.contains_point(cx, cy)
+                && (c.geotiff_url.starts_with("http://") || c.geotiff_url.starts_with("https://"))
+                && cfg.band(bname).is_some_and(|bc| {
+                    !c.has_variation(&bc.exclude_variations)
+                        && (bc.scales.contains(&c.scale) || bc.effective_fallback_scales().contains(&c.scale))
+                })
+        })
+    })
+}
+
+fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize, String)> {
     let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
     let (cfg, layout) = (&cfg, &layout);
     let aoi = histopo_select::aoi::load_or_fetch(cfg, layout).context("loading AOI")?;
@@ -810,7 +864,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     let mut ov = Overrides::load_or_init(&layout.overrides())?;
     ov.blacklist.extend(&ctx.clip_excluded);
     // Scans found to be another quad (title / duplicate checks, shared by every AOI).
-    let mut store = histopo_core::content::ContentStore::load(layout);
+    let mut store = histopo_core::content::ContentStore::load_titles(layout);
     for (id, why) in &store.excluded {
         if candidates.iter().any(|c| c.scan_id == *id) {
             tracing::info!(scan_id = id, "excluded by content check: {why}");
@@ -823,7 +877,9 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
     let mut woodland: std::collections::HashMap<u64, f64> = read_json(&cache_path).unwrap_or_default();
     let (mut plan, mut cov) = histopo_select::build_plan_with(cfg, &aoi, &candidates, &ov, &woodland)?;
     let twins = histopo_select::edition_twins(&plan, &candidates);
-    let todo: Vec<histopo_core::Sheet> = {
+    let todo: Vec<histopo_core::Sheet> = if fast {
+        Vec::new()
+    } else {
         let mut v: Vec<histopo_core::Sheet> = twins.values().flatten().filter(|s| !woodland.contains_key(&s.scan_id)).cloned().collect();
         v.sort_by_key(|s| s.scan_id);
         v.dedup_by_key(|s| s.scan_id);
@@ -860,7 +916,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
         tracing::info!(map = %group[0].map_name, year = ?group[0].date_on_map, picked = pick, "edition twins: woodland shares {}", shares.join(" "));
     }
     let mut title_note = String::new();
-    if cfg.qa.title_check {
+    if !fast && cfg.qa.title_check {
         match histopo_core::content::ocr_backend(layout) {
             Some(ocr) => {
                 use rayon::prelude::*;
@@ -888,22 +944,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
                             Ok(t) => {
                                 read += 1;
                                 if t.verdict == histopo_core::content::Verdict::Mismatch {
-                                    let sheet_opt = plan.sheets.get(&id);
-                                    let has_backup = sheet_opt.is_some_and(|sh| {
-                                        let (cx, cy) = sh.bounds.center();
-                                        let bname = plan.sheet_band.get(&id).map(String::as_str).unwrap_or("");
-                                        candidates.iter().any(|c| {
-                                            c.scan_id != id
-                                                && !ov.is_blacklisted(c.scan_id)
-                                                && c.bounds.contains_point(cx, cy)
-                                                && (c.geotiff_url.starts_with("http://") || c.geotiff_url.starts_with("https://"))
-                                                && cfg.band(bname).is_some_and(|bc| {
-                                                    !c.has_variation(&bc.exclude_variations)
-                                                        && (bc.scales.contains(&c.scale) || bc.effective_fallback_scales().contains(&c.scale))
-                                                })
-                                        })
-                                    });
-                                    if has_backup {
+                                    if has_backup_candidate(id, &plan, cfg, &ov, &candidates) {
                                         let why = format!("title reads \"{} QUADRANGLE\", catalog says {name}", t.read);
                                         tracing::warn!(scan_id = id, "{why}: excluded, next edition used");
                                         store.excluded.insert(id, why);
@@ -918,7 +959,7 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
                             Err(e) => tracing::warn!(scan_id = id, "title check failed: {e:#}"),
                         }
                     }
-                    store.save(layout)?;
+                    store.save_titles(layout)?;
                     mismatched += new_excl;
                     if new_excl == 0 {
                         break;
@@ -931,34 +972,262 @@ fn stage_plan(ctx: &mut Ctx) -> Result<(usize, String)> {
             None => tracing::warn!("title check skipped: no OCR backend (install tesseract)"),
         }
     }
-    write_json(&layout.plan_json(), &plan)?;
-    write_report(layout, "coverage", &cov)?;
-    let published: Vec<String> = plan.layers.iter().filter(|l| l.publish).map(|l| format!("{}/{}", l.epoch, l.band)).collect();
-    #[derive(Serialize)]
-    struct PlanSummary<'a> {
-        candidates: usize,
-        sheets: usize,
-        layers_total: usize,
-        layers_published: &'a [String],
-    }
-    write_report(
-        layout,
-        "plan",
-        &PlanSummary { candidates: candidates.len(), sheets: plan.sheets.len(), layers_total: plan.layers.len(), layers_published: &published },
-    )?;
-    if let Err(e) = histopo_report::tools::write_plan_pdf(cfg, layout, &plan, &report_json(&cov), &candidates) {
-        tracing::warn!("plan PDF report not written: {e:#}");
-    }
+    let published_count = write_plan_outputs(cfg, layout, &plan, &cov, &candidates, write_pdf)?;
     Ok((
         0,
         format!(
             "{} candidates -> {} sheets, {}/{} layers published{title_note}",
             candidates.len(),
             plan.sheets.len(),
-            published.len(),
+            published_count,
             plan.layers.len()
         ),
     ))
+}
+
+#[derive(Serialize)]
+struct PlanSummary<'a> {
+    candidates: usize,
+    sheets: usize,
+    layers_total: usize,
+    layers_published: &'a [String],
+}
+
+fn write_plan_outputs(
+    cfg: &Config,
+    layout: &Layout,
+    plan: &Plan,
+    cov: &histopo_select::CoverageReport,
+    candidates: &[histopo_core::Sheet],
+    write_pdf: bool,
+) -> Result<usize> {
+    write_json(&layout.plan_json(), plan)?;
+    write_report(layout, "coverage", cov)?;
+    let published: Vec<String> = plan.layers.iter().filter(|l| l.publish).map(|l| format!("{}/{}", l.epoch, l.band)).collect();
+    write_report(
+        layout,
+        "plan",
+        &PlanSummary { candidates: candidates.len(), sheets: plan.sheets.len(), layers_total: plan.layers.len(), layers_published: &published },
+    )?;
+    if write_pdf {
+        if let Err(e) = histopo_report::tools::write_plan_pdf(cfg, layout, plan, &report_json(cov), candidates) {
+            tracing::warn!("plan PDF report not written: {e:#}");
+        }
+    }
+    Ok(published.len())
+}
+
+fn union_bounds(a: histopo_core::Bounds, b: histopo_core::Bounds) -> histopo_core::Bounds {
+    histopo_core::Bounds {
+        west: a.west.min(b.west),
+        south: a.south.min(b.south),
+        east: a.east.max(b.east),
+        north: a.north.max(b.north),
+    }
+}
+
+fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: bool, pdf: bool) -> Result<u8> {
+    use rayon::prelude::*;
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let t0 = Instant::now();
+    let mut cfg_paths = blocks.to_vec();
+    if let Some(mf) = blocks_file {
+        let text = std::fs::read_to_string(mf).with_context(|| format!("reading blocks manifest {}", mf.display()))?;
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            cfg_paths.push(PathBuf::from(line));
+        }
+    }
+    anyhow::ensure!(!cfg_paths.is_empty(), "plan-blocks: pass --blocks or --blocks-file");
+
+    struct BlockInput {
+        idx: usize,
+        cfg: Config,
+        layout: Layout,
+        aoi: histopo_select::aoi::Aoi,
+        ov: Overrides,
+    }
+    let loaded: Vec<BlockInput> = cfg_paths
+        .par_iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let cfg = Config::load(p).with_context(|| format!("loading config {}", p.display()))?;
+            let layout = Layout::from_config(&cfg);
+            let aoi = histopo_select::aoi::load_or_fetch(&cfg, &layout).with_context(|| format!("loading AOI for {}", cfg.aoi.name))?;
+            let ov = Overrides::load_or_init(&layout.overrides())?;
+            Ok(BlockInput { idx, cfg, layout, aoi, ov })
+        })
+        .collect::<Result<_>>()?;
+
+    let mut by_db: BTreeMap<PathBuf, Vec<BlockInput>> = BTreeMap::new();
+    for item in loaded {
+        by_db.entry(item.layout.catalog_db()).or_default().push(item);
+    }
+
+    let mut summaries: Vec<(usize, String)> = Vec::with_capacity(cfg_paths.len());
+    let gdal = if fast { None } else { Some(Gdal::detect()?) };
+
+    for (_db_path, mut items) in by_db {
+        let mut ub = items[0].aoi.bbox;
+        for it in &items[1..] {
+            ub = union_bounds(ub, it.aoi.bbox);
+        }
+        let ref_cfg = items[0].cfg.clone();
+        let ref_layout = items[0].layout.clone();
+        if let Some(r) = histopo_catalog::ensure_fresh(&ref_cfg, &ref_layout, Some(ub))? {
+            write_report(&ref_layout, "catalog", &r)?;
+            tracing::info!("catalog synced: {} rows from {}", r.rows_inserted, r.source);
+        }
+        let cat = histopo_catalog::Catalog::open(&ref_layout.catalog_db())?;
+        let union_candidates = cat.query_bbox(&ub)?;
+        let mut store = histopo_core::content::ContentStore::load_titles(&ref_layout);
+        let cache_path = ref_layout.catalog_dir().join("woodland.json");
+        let mut woodland: HashMap<u64, f64> = read_json(&cache_path).unwrap_or_default();
+
+        // Filter candidates per block once in parallel.
+        let per_block_cands: Vec<Vec<histopo_core::Sheet>> = items
+            .par_iter()
+            .map(|it| union_candidates.iter().filter(|s| s.bounds.intersects(&it.aoi.bbox)).cloned().collect())
+            .collect();
+
+        for (it, cands) in items.iter_mut().zip(per_block_cands.iter()) {
+            for id in store.excluded.keys() {
+                if cands.iter().any(|c| c.scan_id == *id) {
+                    it.ov.blacklist.push(*id);
+                }
+            }
+        }
+
+        let mut built: Vec<(Plan, histopo_select::CoverageReport)> = items
+            .par_iter()
+            .zip(per_block_cands.par_iter())
+            .map(|(it, cands)| histopo_select::build_plan_with(&it.cfg, &it.aoi, cands, &it.ov, &woodland))
+            .collect::<Result<_>>()?;
+
+        if let Some(gdal) = &gdal {
+            let mut todo_map: BTreeMap<u64, histopo_core::Sheet> = BTreeMap::new();
+            for ((plan, _), cands) in built.iter().zip(per_block_cands.iter()) {
+                for group in histopo_select::edition_twins(plan, cands).into_values() {
+                    for s in group {
+                        if !woodland.contains_key(&s.scan_id) {
+                            todo_map.entry(s.scan_id).or_insert(s);
+                        }
+                    }
+                }
+            }
+            if !todo_map.is_empty() {
+                let todo: Vec<histopo_core::Sheet> = todo_map.into_values().collect();
+                let tmp = ref_layout.reports_dir().join("tmp_batch_woodland");
+                let measured: Vec<(u64, Result<f64>)> = todo
+                    .par_iter()
+                    .map(|s| {
+                        let local = ref_layout.existing_download_path(s.scan_id);
+                        let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
+                        (s.scan_id, histopo_clip::woodland_share(gdal, &src, &tmp))
+                    })
+                    .collect();
+                for (id, r) in measured {
+                    if let Ok(v) = r {
+                        woodland.insert(id, v);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&tmp);
+                write_json(&cache_path, &woodland)?;
+                built = items
+                    .par_iter()
+                    .zip(per_block_cands.par_iter())
+                    .map(|(it, cands)| histopo_select::build_plan_with(&it.cfg, &it.aoi, cands, &it.ov, &woodland))
+                    .collect::<Result<_>>()?;
+            }
+
+            if ref_cfg.qa.title_check {
+                if let Some(ocr) = histopo_core::content::ocr_backend(&ref_layout) {
+                    let tmp = ref_layout.reports_dir().join("tmp_batch_title");
+                    let mut tried = HashSet::new();
+                    for _round in 0..5 {
+                        let mut todo_titles: BTreeMap<u64, histopo_core::Sheet> = BTreeMap::new();
+                        for (plan, _) in &built {
+                            for s in plan.sheets.values() {
+                                if store.title(s.scan_id).is_none() && !tried.contains(&s.scan_id) {
+                                    todo_titles.entry(s.scan_id).or_insert_with(|| s.clone());
+                                }
+                            }
+                        }
+                        if todo_titles.is_empty() {
+                            break;
+                        }
+                        let todo: Vec<histopo_core::Sheet> = todo_titles.into_values().collect();
+                        let res: Vec<(u64, String, Result<histopo_core::content::TitleCheck>)> = todo
+                            .par_iter()
+                            .map(|s| {
+                                let local = ref_layout.existing_download_path(s.scan_id);
+                                let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
+                                (s.scan_id, s.map_name.clone(), histopo_core::content::title_check(gdal, &ocr, &src, &s.map_name, &tmp))
+                            })
+                            .collect();
+                        let mut excluded_now: HashSet<u64> = HashSet::new();
+                        for (id, name, r) in res {
+                            tried.insert(id);
+                            if let Ok(t) = r {
+                                if t.verdict == histopo_core::content::Verdict::Mismatch {
+                                    let has_backup = items.iter().zip(per_block_cands.iter()).zip(built.iter()).any(|((it, cands), (plan, _))| {
+                                        has_backup_candidate(id, plan, &it.cfg, &it.ov, cands)
+                                    });
+                                    if has_backup {
+                                        let why = format!("title reads \"{} QUADRANGLE\", catalog says {name}", t.read);
+                                        store.excluded.insert(id, why);
+                                        excluded_now.insert(id);
+                                    }
+                                }
+                                store.titles.insert(id, t);
+                            }
+                        }
+                        store.save_titles(&ref_layout)?;
+                        if excluded_now.is_empty() {
+                            break;
+                        }
+                        for it in &mut items {
+                            it.ov.blacklist.extend(&excluded_now);
+                        }
+                        built = items
+                            .par_iter()
+                            .zip(per_block_cands.par_iter())
+                            .map(|(it, cands)| histopo_select::build_plan_with(&it.cfg, &it.aoi, cands, &it.ov, &woodland))
+                            .collect::<Result<_>>()?;
+                    }
+                    let _ = std::fs::remove_dir_all(&tmp);
+                }
+            }
+        }
+
+        let block_lines: Vec<(usize, String)> = items
+            .par_iter()
+            .zip(per_block_cands.par_iter())
+            .zip(built.par_iter())
+            .map(|((it, cands), (plan, cov))| {
+                let pub_n = write_plan_outputs(&it.cfg, &it.layout, plan, cov, cands, pdf)?;
+                Ok((
+                    it.idx,
+                    format!(
+                        "[plan-block] {}: {} candidates -> {} sheets, {}/{} layers",
+                        it.cfg.aoi.name,
+                        cands.len(),
+                        plan.sheets.len(),
+                        pub_n,
+                        plan.layers.len()
+                    ),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        summaries.extend(block_lines);
+    }
+
+    summaries.sort_by_key(|(idx, _)| *idx);
+    for (_, line) in &summaries {
+        println!("{line}");
+    }
+    println!("[plan-blocks] {} blocks planned in {:.2}s (mode={})", summaries.len(), t0.elapsed().as_secs_f64(), if fast { "fast" } else { "full" });
+    Ok(0)
 }
 
 #[derive(Serialize, Default)]

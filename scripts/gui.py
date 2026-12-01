@@ -99,7 +99,19 @@ def geojson_bbox(gj: dict) -> list[float] | None:
     return [min(xs), min(ys), max(xs), max(ys)]
 
 
-def _in_ring(x: float, y: float, ring: list[tuple[float, float]]) -> bool:
+def _ring_bbox(ring: list[tuple[float, float]]) -> tuple[float, float, float, float]:
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    return (min(xs), min(ys), max(xs), max(ys)) if xs and ys else (0.0, 0.0, -1.0, -1.0)
+
+
+def _poly_bbox(poly: list[list[tuple[float, float]]]) -> tuple[float, float, float, float]:
+    return _ring_bbox(poly[0]) if poly else (0.0, 0.0, -1.0, -1.0)
+
+
+def _in_ring(x: float, y: float, ring: list[tuple[float, float]], bbox: tuple[float, float, float, float] | None = None) -> bool:
+    if bbox is not None and not (bbox[0] <= x <= bbox[2] and bbox[1] <= y <= bbox[3]):
+        return False
     inside = False
     n = len(ring)
     for i in range(n):
@@ -110,17 +122,20 @@ def _in_ring(x: float, y: float, ring: list[tuple[float, float]]) -> bool:
     return inside
 
 
-def _in_poly(x: float, y: float, poly: list[list[tuple[float, float]]]) -> bool:
-    return bool(poly) and _in_ring(x, y, poly[0]) and not any(_in_ring(x, y, h) for h in poly[1:])
+def _in_poly(x: float, y: float, poly: list[list[tuple[float, float]]], bbox: tuple[float, float, float, float] | None = None) -> bool:
+    return bool(poly) and _in_ring(x, y, poly[0], bbox) and not any(_in_ring(x, y, h) for h in poly[1:])
 
 
-def _rect_intersects_polys(w: float, s: float, e: float, n: float, polys: list) -> bool:
+def _rect_intersects_polys(w: float, s: float, e: float, n: float, polys: list, poly_bboxes: list | None = None) -> bool:
     if not polys:
         return True
     cx, cy = (w + e) / 2.0, (s + n) / 2.0
     pts = [(cx, cy), (w + 0.01, s + 0.01), (e - 0.01, s + 0.01), (e - 0.01, n - 0.01), (w + 0.01, n - 0.01)]
-    for poly in polys:
-        if any(_in_poly(px, py, poly) for px, py in pts):
+    for idx, poly in enumerate(polys):
+        bb = poly_bboxes[idx] if poly_bboxes is not None else None
+        if bb is not None and (bb[2] < w or bb[0] > e or bb[3] < s or bb[1] > n):
+            continue
+        if any(_in_poly(px, py, poly, bb) for px, py in pts):
             return True
         if any(w < vx < e and s < vy < n for r in poly for vx, vy in r):
             return True
@@ -244,6 +259,8 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
 
     by_cell: dict[str, list[dict]] = collections.defaultdict(list)
     all_cells_bounds: dict[str, tuple[float, float, float, float]] = {}
+    poly_bboxes = [_poly_bbox(p) for p in polys] if polys else []
+    poly_hit: dict[str, bool] = {}
 
     for row in rows:
         rw, rs, re_, rn = float(row["west"]), float(row["south"]), float(row["east"]), float(row["north"])
@@ -258,8 +275,13 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
         ck = _cell_key((rw, rs, re_, rn))
         if selected_cells and ck not in selected_cells:
             continue
-        if polys and not _rect_intersects_polys(rw, rs, re_, rn, polys):
-            continue
+        if polys:
+            hit = poly_hit.get(ck)
+            if hit is None:
+                hit = _rect_intersects_polys(rw, rs, re_, rn, polys, poly_bboxes)
+                poly_hit[ck] = hit
+            if not hit:
+                continue
         all_cells_bounds[ck] = (rw, rs, re_, rn)
         item = {
             "scan_id": int(row["scan_id"]),

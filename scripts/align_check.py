@@ -12,8 +12,13 @@ the frames shapefile by scan_id.
 
   scripts/align_check.py --config configs/putnam.toml [--raster path/to/mosaic.tif|vrt]
 """
-import argparse, json, math, os, re, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import argparse, concurrent.futures, json, math, os, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 import numpy as np
+
+try:
+    import cv2  # type: ignore
+except ImportError:
+    cv2 = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pdf_report import PdfReport  # noqa: E402
@@ -33,6 +38,7 @@ ap.add_argument("--limit", type=int, default=0)
 ap.add_argument("--write-overrides", action="store_true", help="write reliable alignment shifts as [[shift]] entries in overrides.toml")
 ap.add_argument("--min-r", type=float, default=0.25, help="minimum correlation r when writing overrides (default 0.25)")
 ap.add_argument("--max-shift-m", type=float, default=60.0, help="clamp/reject outlier shifts above this distance in metres")
+ap.add_argument("--jobs", type=int, default=4, help="concurrent sheets to fetch/correlate (default 4)")
 a = ap.parse_args()
 
 toml = open(a.config).read()
@@ -69,6 +75,9 @@ def read_envi(path, bands, w, h):
 
 
 def blur(m, s=2):
+    if cv2 is not None:
+        ksize = int(6 * s + 1) | 1
+        return cv2.GaussianBlur(m.astype(np.float32), (ksize, ksize), sigmaX=s, sigmaY=s, borderType=cv2.BORDER_CONSTANT)
     k = np.exp(-0.5 * (np.arange(-3 * s, 3 * s + 1) / s) ** 2)
     k /= k.sum()
     m = np.apply_along_axis(lambda v: np.convolve(v, k, "same"), 0, m)
@@ -76,16 +85,24 @@ def blur(m, s=2):
 
 
 def xcorr(scan, ref):
-    """Shift (dx, dy) px of `scan` relative to `ref` and the peak z-score."""
-    a, b = blur(scan.astype(float)), blur(ref.astype(float))
-    a -= a.mean(); b -= b.mean()
+    """Shift (dx, dy) px of `scan` relative to `ref` and the peak correlation r."""
+    a, b = blur(scan), blur(ref)
     if a.std() == 0 or b.std() == 0:
         return None
-    c = np.fft.irfft2(np.fft.rfft2(a) * np.conj(np.fft.rfft2(b)), s=a.shape)
-    c = np.fft.fftshift(c)
-    cy, cx = a.shape[0] // 2, a.shape[1] // 2
-    win = c[cy - SEARCH:cy + SEARCH + 1, cx - SEARCH:cx + SEARCH + 1]
-    iy, ix = np.unravel_index(np.argmax(win), win.shape)
+    if cv2 is not None and a.shape[0] > 2 * SEARCH + 4 and a.shape[1] > 2 * SEARCH + 4:
+        templ = b[SEARCH:-SEARCH, SEARCH:-SEARCH]
+        if templ.std() == 0:
+            return None
+        win = cv2.matchTemplate(a, templ, cv2.TM_CCOEFF_NORMED).astype(np.float64)
+        _, _, _, (ix, iy) = cv2.minMaxLoc(win)
+    else:
+        a = a.astype(float) - float(a.mean())
+        b = b.astype(float) - float(b.mean())
+        c = np.fft.irfft2(np.fft.rfft2(a) * np.conj(np.fft.rfft2(b)), s=a.shape)
+        c = np.fft.fftshift(c)
+        cy, cx = a.shape[0] // 2, a.shape[1] // 2
+        win = c[cy - SEARCH:cy + SEARCH + 1, cx - SEARCH:cx + SEARCH + 1] / (a.std() * b.std() * a.size)
+        iy, ix = np.unravel_index(np.argmax(win), win.shape)
     if iy in (0, 2 * SEARCH) or ix in (0, 2 * SEARCH):
         return None  # peak on the search border: no clear match
     # sub-pixel parabola
@@ -94,14 +111,10 @@ def xcorr(scan, ref):
         return 0.0 if d == 0 else 0.5 * (m1 - p1) / d
     dy = iy - SEARCH + sub(win[iy - 1, ix], win[iy, ix], win[iy + 1, ix])
     dx = ix - SEARCH + sub(win[iy, ix - 1], win[iy, ix], win[iy, ix + 1])
-    ncc = win[iy, ix] / (a.std() * b.std() * a.size)  # Pearson r at the best shift
-    return dx, dy, ncc
+    return dx, dy, float(win[iy, ix])
 
 
-rows = []
-layer = plan["layers"][0]
-ids = layer["sheets"][: a.limit or None]
-for sid in ids:
+def _process_sheet(idx, sid):
     s = plan["sheets"][str(sid)]
     b = s["bounds"]
     m = 0.004  # stay inside the neatline
@@ -111,8 +124,9 @@ for sid in ids:
     lat = (b["south"] + b["north"]) / 2
     ground = RES * math.cos(math.radians(lat))
     rec = {"scan_id": sid, "name": s["map_name"], "year": s["date_on_map"]}
+    stmp = tempfile.mkdtemp(prefix=f"s{sid}_", dir=tmp)
     try:
-        scan = os.path.join(tmp, f"{sid}.bin")
+        scan = os.path.join(stmp, f"{sid}.bin")
         subprocess.run([f"{BIN}/gdal_translate", "-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-b", "1", "-b", "2", "-b", "3",
                         "-projwin", str(x0), str(y1), str(x1), str(y0), "-outsize", str(w), str(h), "-r", "average", raster, scan], check=True)
         px = np.fromfile(scan, np.uint8).reshape(3, h, w).astype(int)
@@ -122,7 +136,7 @@ for sid in ids:
         brown = (r - bl > 60) & (r > g + 10) & (g > 0.45 * r) & (lum < 215)
         rec["blue_px"], rec["brown_px"] = int(blue.sum()), int(brown.sum())
         # DEM contours
-        dem = os.path.join(tmp, f"{sid}_dem.tif")
+        dem = os.path.join(stmp, f"{sid}_dem.tif")
         http(DEM_URL, {"bbox": f"{x0},{y0},{x1},{y1}", "bboxSR": 3857, "imageSR": 3857, "size": f"{w // 2},{h // 2}", "format": "tiff",
                        "pixelType": "F32", "interpolation": "RSP_BilinearInterpolation", "f": "image"}, dem)
         demb = dem + ".bin"
@@ -136,11 +150,11 @@ for sid in ids:
         if res:
             rec.update(dem_dx_m=round(res[0] * ground, 1), dem_dy_m=round(-res[1] * ground, 1), dem_r=round(float(res[2]), 3))
         # NHD flowlines
-        gj = os.path.join(tmp, f"{sid}_nhd.geojson")
+        gj = os.path.join(stmp, f"{sid}_nhd.geojson")
         http(NHD_URL, {"geometry": f"{x0},{y0},{x1},{y1}", "geometryType": "esriGeometryEnvelope", "inSR": 3857, "outSR": 3857,
                        "spatialRel": "esriSpatialRelIntersects", "where": "1=1", "outFields": "ftype", "returnGeometry": "true",
                        "f": "geojson"}, gj)
-        nb = os.path.join(tmp, f"{sid}_nhd.u8")
+        nb = os.path.join(stmp, f"{sid}_nhd.u8")
         subprocess.run([f"{BIN}/gdal_rasterize", "-q", "-of", "ENVI", "-burn", "1", "-ot", "Byte", "-te", str(x0), str(y0), str(x1), str(y1),
                         "-ts", str(w), str(h), "-a_srs", "EPSG:3857", gj, nb], check=True)
         nhd = np.fromfile(nb, np.uint8).reshape(h, w) > 0
@@ -150,11 +164,29 @@ for sid in ids:
             rec.update(nhd_dx_m=round(res[0] * ground, 1), nhd_dy_m=round(-res[1] * ground, 1), nhd_r=round(float(res[2]), 3))
     except Exception as e:  # keep going; record why
         rec["error"] = str(e)[:200]
-    for f in os.listdir(tmp):
-        os.remove(os.path.join(tmp, f))
-    rows.append(rec)
-    print(json.dumps(rec), flush=True)
-os.rmdir(tmp)
+    finally:
+        shutil.rmtree(stmp, ignore_errors=True)
+    return idx, rec
+
+
+rows_by_idx = {}
+layer = plan["layers"][0]
+ids = layer["sheets"][: a.limit or None]
+jobs = max(1, int(a.jobs))
+if jobs == 1 or len(ids) <= 1:
+    for idx, sid in enumerate(ids):
+        _, rec = _process_sheet(idx, sid)
+        rows_by_idx[idx] = rec
+        print(json.dumps(rec), flush=True)
+else:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        futs = [ex.submit(_process_sheet, idx, sid) for idx, sid in enumerate(ids)]
+        for fut in concurrent.futures.as_completed(futs):
+            idx, rec = fut.result()
+            rows_by_idx[idx] = rec
+            print(json.dumps(rec), flush=True)
+rows = [rows_by_idx[i] for i in sorted(rows_by_idx)]
+shutil.rmtree(tmp, ignore_errors=True)
 
 out = os.path.join(adir, "reports", "alignment.json")
 json.dump(rows, open(out, "w"), indent=1)

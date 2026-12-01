@@ -74,11 +74,11 @@ re-decoding ZSTD or writing grid patch TIFFs (`MOSAIC_VERSION = 12`). Seams also
 jog across each edge (`jog_px`).
 
 Large areas: `scripts/blocks.py` cuts a state into 1x0.5 deg blocks of 7.5' cells (one AOI each,
-pruning on, fixed colour targets, `--jobs N` concurrent block runner with thread-safe disk budget via cached `<name>_sizes.json` and PID/seq-unique atomic JSON writes in `core::report::write_json`), then `histopo combine --blocks <cfgs>` makes one
+pruning on, fixed colour targets, `--jobs N` concurrent block runner with thread-safe disk budget via cached `<name>_sizes.json` and PID/seq-unique atomic JSON writes in `core::report::write_json`, plus `--plan-only` batching all blocks into a single `histopo plan-blocks --fast` pass without loading `fingerprints.json` or running remote `/vsicurl/` probes; pass `--full-plan` to include remote OCR), then `histopo combine --blocks <cfgs>` makes one
 VRT over the block COGs with the seams between blocks repaired (with internal overviews on each
 patch and `<OverviewList>` delegating to block COGs; set `mosaic.combine_external_overviews = true` to
 materialize `<vrt>.ovr`), merged shapefiles and one QGIS project. Alignment vs 3DEP contours / NHD flowlines (measurement only):
-`scripts/align_check.py --config <cfg>` -> `reports/alignment.{json,csv}`. Benchmark & quality diff between two runs:
+`scripts/align_check.py --config <cfg> [--jobs N]` (`cv2.GaussianBlur` + `cv2.matchTemplate` accelerated, NumPy fallback) -> `reports/alignment.{json,csv}`. Benchmark & quality diff between two runs:
 `scripts/bench_compare.py <baseline_aoi> <candidate_aoi>`. CONUS multi-year stackable quad design: `docs/specs/conus_multiyear.md`.
 
 ## Commands
@@ -87,7 +87,8 @@ source ~/.cargo/env
 cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release
 ./target/release/histopo catalog sync --config configs/putnam.toml
-./target/release/histopo plan --config configs/putnam.toml
+./target/release/histopo plan --config configs/putnam.toml [--fast]
+./target/release/histopo plan-blocks --blocks-file <manifest> [--fast] [--pdf]
 ./target/release/histopo run --config configs/putnam.toml [--resume] [--stage clip]
 ./target/release/histopo qa --config configs/putnam.toml
 ./target/release/histopo publish --config configs/putnam.toml --target qgis
