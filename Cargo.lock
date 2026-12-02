@@ -948,6 +948,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "rayon",
  "serde",
  "serde_json",
  "sha2",
@@ -955,6 +956,7 @@ dependencies = [
  "tiff",
  "toml",
  "tracing",
+ "zstd",
 ]
 
 [[package]]
@@ -978,6 +980,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "histopo-core",
+ "quick-xml",
  "rayon",
  "rusqlite",
  "serde",
@@ -1034,6 +1037,7 @@ dependencies = [
  "geo",
  "geojson",
  "histopo-core",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",

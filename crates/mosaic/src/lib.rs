@@ -137,6 +137,59 @@ fn process_grid(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str, band: &
     Ok(results.iter().flat_map(|r| r.lines.iter().filter_map(|l| l.patch.as_ref().map(PathBuf::from))).collect())
 }
 
+/// Parse raster dimensions and 6-element GeoTransform directly from a GDAL `.vrt` XML file,
+/// avoiding a `gdalinfo` subprocess per layer build.
+pub(crate) fn vrt_size_and_gt(vrt: &Path) -> Result<((i64, i64), [f64; 6])> {
+    use quick_xml::events::Event;
+    use quick_xml::Reader;
+
+    let xml = std::fs::read_to_string(vrt).with_context(|| format!("reading VRT {}", vrt.display()))?;
+    let mut reader = Reader::from_str(&xml);
+    let mut size: Option<(i64, i64)> = None;
+    let mut gt: Option<[f64; 6]> = None;
+    let mut in_gt = false;
+    let mut gt_text = String::new();
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf)? {
+            Event::Start(ref e) if e.name().as_ref() == b"VRTDataset" => {
+                let (mut w, mut h) = (None, None);
+                for a in e.attributes().flatten() {
+                    match a.key.as_ref() {
+                        b"rasterXSize" => w = a.unescape_value().ok().and_then(|v| v.parse::<i64>().ok()),
+                        b"rasterYSize" => h = a.unescape_value().ok().and_then(|v| v.parse::<i64>().ok()),
+                        _ => {}
+                    }
+                }
+                if let (Some(w), Some(h)) = (w, h) {
+                    size = Some((w, h));
+                }
+            }
+            Event::Start(ref e) if e.name().as_ref() == b"GeoTransform" => {
+                in_gt = true;
+                gt_text.clear();
+            }
+            Event::Text(e) if in_gt => {
+                gt_text.push_str(&e.unescape()?);
+            }
+            Event::End(ref e) if e.name().as_ref() == b"GeoTransform" => {
+                in_gt = false;
+                let vals: Vec<f64> = gt_text.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+                if vals.len() == 6 {
+                    gt = Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok((
+        size.with_context(|| format!("missing VRTDataset size in {}", vrt.display()))?,
+        gt.with_context(|| format!("missing GeoTransform in {}", vrt.display()))?,
+    ))
+}
+
 /// Measure and repair the seams of a built layer VRT; returns the patch rasters.
 #[allow(clippy::too_many_arguments)]
 fn process_seams(
@@ -156,11 +209,16 @@ fn process_seams(
     let _ = std::fs::remove_dir_all(&dir);
     let ids: Vec<u64> = sheets.iter().map(|s| s.scan_id).collect();
     let located = seams::locate(gdal, meta, &ids)?;
-    let info = gdal.info_json(vrt)?;
-    let size = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
-    let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
-    anyhow::ensure!(g.len() == 6, "no geotransform for {}", vrt.display());
-    let gt = [g[0], g[1], g[2], g[3], g[4], g[5]];
+    let (size, gt) = match vrt_size_and_gt(vrt) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let info = gdal.info_json(vrt)?;
+            let sz = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
+            let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
+            anyhow::ensure!(g.len() == 6, "no geotransform for {}", vrt.display());
+            (sz, [g[0], g[1], g[2], g[3], g[4], g[5]])
+        }
+    };
     // Direct TIFF window compositing works whenever every rendered layer input is an already-georeferenced .tif
     // (no color VRT wrapper) and grid patch overlays won't need re-compositing across seams.
     let direct_sources: Vec<(PathBuf, [f64; 4])> = if rendered.iter().all(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif"))) && rendered.len() == sheets.len() {
@@ -338,13 +396,17 @@ fn color_inputs(cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: 
 }
 
 pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resume: bool) -> Result<MosaicReport> {
+    use rayon::prelude::*;
+
     let t0 = Instant::now();
     let quarantine = Quarantine::load(layout);
-    let mut layers = Vec::new();
-    let (mut built, mut reused) = (0usize, 0usize);
+    let mut layers: Vec<Option<LayerMosaic>> = vec![None; plan.layers.len()];
+    let mut built = 0usize;
+    let mut reused = 0usize;
     let mut needs_restore: Vec<u64> = Vec::new();
+    let mut to_build: Vec<(usize, String, String, PathBuf, Vec<ClippedSheet>, LayerMosaic)> = Vec::new();
 
-    for pl in &plan.layers {
+    for (idx, pl) in plan.layers.iter().enumerate() {
         let lt = Instant::now();
         let cog = layout.cog_path(&pl.epoch, &pl.band);
         let mut rec = LayerMosaic {
@@ -363,7 +425,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
         if !pl.publish {
             remove_stale(&cog);
             rec.status = "skipped_policy".into();
-            layers.push(rec);
+            layers[idx] = Some(rec);
             continue;
         }
         let mut sources = Vec::new();
@@ -382,7 +444,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
             remove_stale(&cog);
             rec.status = "empty".into();
             rec.seconds = lt.elapsed().as_secs_f64();
-            layers.push(rec);
+            layers[idx] = Some(rec);
             continue;
         }
         rec.sheets_used = sources.iter().map(|s| s.scan_id).collect();
@@ -392,23 +454,69 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
         if resume && cog.exists() && stored.is_some_and(|s| s.hash == rec.hash) {
             rec.status = "reused".into();
             reused += 1;
+            rec.vrt = layout.vrt_path(&pl.epoch, &pl.band).exists().then(|| layout.vrt_path(&pl.epoch, &pl.band).display().to_string());
+            rec.cog = Some(cog.display().to_string());
+            rec.bytes = std::fs::metadata(&cog).map(|m| m.len()).unwrap_or(0);
+            rec.seconds = lt.elapsed().as_secs_f64();
+            layers[idx] = Some(rec);
         } else if sources.iter().any(|s| !Path::new(&s.path).exists()) {
             let missing: Vec<u64> = sources.iter().filter(|s| !Path::new(&s.path).exists()).map(|s| s.scan_id).collect();
             tracing::warn!(epoch = %pl.epoch, band = %pl.band, ?missing, "layer must be rebuilt but sheets were pruned");
             needs_restore.extend(missing);
             rec.status = "needs_restore".into();
+            rec.vrt = layout.vrt_path(&pl.epoch, &pl.band).exists().then(|| layout.vrt_path(&pl.epoch, &pl.band).display().to_string());
+            rec.cog = Some(cog.display().to_string());
+            rec.bytes = std::fs::metadata(&cog).map(|m| m.len()).unwrap_or(0);
+            rec.seconds = lt.elapsed().as_secs_f64();
+            layers[idx] = Some(rec);
         } else {
-            tracing::info!(epoch = %pl.epoch, band = %pl.band, sheets = sources.len(), "building mosaic");
-            build_layer_with(gdal, cfg, layout, &pl.epoch, &pl.band, &sources, &plan.sheets)?;
-            rec.status = "built".into();
-            built += 1;
+            to_build.push((idx, pl.epoch.clone(), pl.band.clone(), cog, sources, rec));
         }
-        rec.vrt = layout.vrt_path(&pl.epoch, &pl.band).exists().then(|| layout.vrt_path(&pl.epoch, &pl.band).display().to_string());
-        rec.cog = Some(cog.display().to_string());
-        rec.bytes = std::fs::metadata(&cog).map(|m| m.len()).unwrap_or(0);
-        rec.seconds = lt.elapsed().as_secs_f64();
-        layers.push(rec);
     }
+
+    if !to_build.is_empty() {
+        let build_results: Vec<(usize, LayerMosaic)> = if to_build.len() == 1 {
+            to_build
+                .into_iter()
+                .map(|(idx, epoch, band, cog, sources, mut rec)| {
+                    let lt = Instant::now();
+                    tracing::info!(epoch = %epoch, band = %band, sheets = sources.len(), "building mosaic");
+                    build_layer_with(gdal, cfg, layout, &epoch, &band, &sources, &plan.sheets)?;
+                    rec.status = "built".into();
+                    rec.vrt = layout.vrt_path(&epoch, &band).exists().then(|| layout.vrt_path(&epoch, &band).display().to_string());
+                    rec.cog = Some(cog.display().to_string());
+                    rec.bytes = std::fs::metadata(&cog).map(|m| m.len()).unwrap_or(0);
+                    rec.seconds = lt.elapsed().as_secs_f64();
+                    Ok((idx, rec))
+                })
+                .collect::<Result<_>>()?
+        } else {
+            let max_concurrent = cfg.clip.jobs.clamp(1, to_build.len());
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(max_concurrent).build().context("building mosaic pool")?;
+            pool.install(|| {
+                to_build
+                    .into_par_iter()
+                    .map(|(idx, epoch, band, cog, sources, mut rec)| {
+                        let lt = Instant::now();
+                        tracing::info!(epoch = %epoch, band = %band, sheets = sources.len(), "building mosaic");
+                        build_layer_with(gdal, cfg, layout, &epoch, &band, &sources, &plan.sheets)?;
+                        rec.status = "built".into();
+                        rec.vrt = layout.vrt_path(&epoch, &band).exists().then(|| layout.vrt_path(&epoch, &band).display().to_string());
+                        rec.cog = Some(cog.display().to_string());
+                        rec.bytes = std::fs::metadata(&cog).map(|m| m.len()).unwrap_or(0);
+                        rec.seconds = lt.elapsed().as_secs_f64();
+                        Ok((idx, rec))
+                    })
+                    .collect::<Result<_>>()
+            })?
+        };
+        built += build_results.len();
+        for (idx, rec) in build_results {
+            layers[idx] = Some(rec);
+        }
+    }
+
+    let layers: Vec<LayerMosaic> = layers.into_iter().flatten().collect();
     needs_restore.sort_unstable();
     needs_restore.dedup();
     remove_unplanned_cogs(layout, plan);

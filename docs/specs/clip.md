@@ -131,6 +131,8 @@ and in the clip input hash (versions + standard).
 - Tint: if no woodland bin reaches 2%, the modal colour of woodland pixels with g-b >= paper's
   g-b + 25 (>= 0.5% of the sample) is used. Fixes vivid scattered woodland (Greeneville, Mosheim).
 
-### Colour v22, single-pass in-memory post-warp, & QA precomputation
+### Colour v22, single-pass in-memory post-warp, direct ZSTD & YCbCr reads
 - `COLOR_VERSION = 22`: raw scan sampling (1600 px interior window + margin collar strips for dark/forested sheets), USGS water anchor calibration, optional low-order 2D spatial paper flat-field, and a `33x33x33` tetrahedral 3D LUT.
-- For standard compressed-TIFF warps (`use_raw`), `clip` decodes the warped `.raw.tmp.tif` **once** (`raster::read_rgba_bsq_and_bounds`), applies the spatial flat-field + `33x33x33` LUT, runs `grid::process_bsq_in_place` (`mosaic.remove_grid`, `GRID_VERSION = 3`), computes `QaPixelStats` (`core::model::analyze_rgba_bsq`), and writes back the modified buffer at most once (`raster::write_rgba_bsq_geotiff_compressed`) before final `gdal_translate -co COMPRESS=ZSTD`, avoiding 3–4 full uncompressed raster disk round-trips per sheet.
+- Raw YCbCr JPEG TIFF chunks (`ColorType::YCbCr(8)`) are decoded and converted in Rust inside `raster::{read_band_boxes_u8, sample_rgb_full_grid_u8, sample_rgb_window_u8}`, avoiding `gdal_translate -of ENVI` full-sheet decompressions for distortion and colour sampling.
+- Intermediate `_rgb.vrt` / `_shift.vrt` steps reuse source `info` metadata instead of spawning extra `gdalinfo` subprocesses.
+- For standard warps (`use_raw`), `clip` decodes `.raw.tmp.tif` once (`raster::read_rgba_bsq_and_bounds`), applies the 2D flat-field + `33x33x33` LUT, runs `grid::process_bsq_in_place` (`mosaic.remove_grid`, `GRID_VERSION = 3`), computes `QaPixelStats` (`core::model::analyze_rgba_bsq`), and writes the final 256×256 tiled ZSTD (`PREDICTOR=2`) EPSG:3857 RGBA GeoTIFF directly in parallel from RAM (`raster::write_rgba_bsq_tiled_zstd_geotiff`), bypassing both the intermediate uncompressed TIFF write and final `gdal_translate -co COMPRESS=ZSTD`.

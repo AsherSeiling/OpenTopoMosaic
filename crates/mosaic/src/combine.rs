@@ -83,11 +83,16 @@ pub fn combine_layer_with(
     // seams between sheets of different blocks
     let ids: Vec<u64> = block_of.keys().copied().collect();
     let cross: Vec<seams::SeamGeom> = seams::locate(gdal, &meta, &ids)?.into_iter().filter(|s| block_of.get(&s.0) != block_of.get(&s.1)).collect();
-    let info = gdal.info_json(&vrt)?;
-    let size = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
-    let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
-    anyhow::ensure!(g.len() == 6, "no geotransform for {}", vrt.display());
-    let gt = [g[0], g[1], g[2], g[3], g[4], g[5]];
+    let (size, gt) = match crate::vrt_size_and_gt(&vrt) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            let info = gdal.info_json(&vrt)?;
+            let sz = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
+            let g: Vec<f64> = info["geoTransform"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default();
+            anyhow::ensure!(g.len() == 6, "no geotransform for {}", vrt.display());
+            (sz, [g[0], g[1], g[2], g[3], g[4], g[5]])
+        }
+    };
     let dir = vrt_dir.join(format!("cross_seams_{epoch}_{band}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;

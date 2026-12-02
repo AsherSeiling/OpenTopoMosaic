@@ -119,7 +119,7 @@ pub fn mbtiles_to_pmtiles(mbtiles: &Path, pmtiles: &Path, layer_name: &str) -> R
     };
 
     let mut stmt = conn.prepare("SELECT zoom_level, tile_column, tile_row, tile_data FROM tiles")?;
-    let mut raw_tiles: Vec<(u64, u8, Vec<u8>)> = Vec::new();
+    let mut raw_tiles: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut min_z = u8::MAX;
     let mut max_z = 0u8;
     for row in stmt.query_map([], |r| {
@@ -135,26 +135,32 @@ pub fn mbtiles_to_pmtiles(mbtiles: &Path, pmtiles: &Path, layer_name: &str) -> R
         let id = zxy_to_tile_id(z, x, xyz_y);
         min_z = min_z.min(z);
         max_z = max_z.max(z);
-        raw_tiles.push((id, z, data));
+        raw_tiles.push((id, data));
     }
     anyhow::ensure!(!raw_tiles.is_empty(), "MBTiles {} contains no raster tiles", mbtiles.display());
     raw_tiles.sort_by_key(|t| t.0);
 
-    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    if let Some(p) = pmtiles.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let out_parent = pmtiles.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut blob_spool = BufWriter::with_capacity(256 * 1024, tempfile::NamedTempFile::new_in(out_parent)?);
     let mut seen: HashMap<[u8; 32], (u64, u32)> = HashMap::new();
+    let mut unique_blobs = 0u64;
     let mut data_cursor = 0u64;
     let mut entries: Vec<DirEntry> = Vec::with_capacity(raw_tiles.len());
     let addressed_tiles = raw_tiles.len() as u64;
 
-    for (tile_id, _z, data) in raw_tiles {
+    for (tile_id, data) in raw_tiles {
         let digest: [u8; 32] = Sha256::digest(&data).into();
         let (offset, length) = if let Some(&cached) = seen.get(&digest) {
             cached
         } else {
             let off = data_cursor;
             let len = data.len() as u32;
+            blob_spool.write_all(&data)?;
             data_cursor += data.len() as u64;
-            blobs.push(data);
+            unique_blobs += 1;
             seen.insert(digest, (off, len));
             (off, len)
         };
@@ -166,6 +172,8 @@ pub fn mbtiles_to_pmtiles(mbtiles: &Path, pmtiles: &Path, layer_name: &str) -> R
         }
         entries.push(DirEntry { tile_id, offset, length, run_length: 1 });
     }
+    let mut blob_file = blob_spool.into_inner().map_err(|e| e.into_error())?;
+    std::io::Seek::seek(&mut blob_file, std::io::SeekFrom::Start(0))?;
 
     let bounds: [f64; 4] = meta
         .get("bounds")
@@ -196,11 +204,10 @@ pub fn mbtiles_to_pmtiles(mbtiles: &Path, pmtiles: &Path, layer_name: &str) -> R
     let leaf_off = meta_off + meta_len;
     let data_off = leaf_off;
 
-    if let Some(p) = pmtiles.parent() {
-        std::fs::create_dir_all(p)?;
-    }
-    let tmp = pmtiles.with_extension("pmtiles.tmp");
-    let mut w = BufWriter::new(File::create(&tmp)?);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = pmtiles.with_extension(format!("pmtiles.tmp.{}.{seq}", std::process::id()));
+    let mut w = BufWriter::with_capacity(256 * 1024, File::create(&tmp)?);
     let mut hdr = [0u8; 127];
     hdr[0..7].copy_from_slice(b"PMTiles");
     hdr[7] = 3;
@@ -216,7 +223,7 @@ pub fn mbtiles_to_pmtiles(mbtiles: &Path, pmtiles: &Path, layer_name: &str) -> R
     put_u64(&mut hdr, 64, data_cursor);
     put_u64(&mut hdr, 72, addressed_tiles);
     put_u64(&mut hdr, 80, entries.len() as u64);
-    put_u64(&mut hdr, 88, blobs.len() as u64);
+    put_u64(&mut hdr, 88, unique_blobs);
     hdr[96] = 1; // clustered = true
     hdr[97] = 1; // internal_compression = None
     hdr[98] = 1; // tile_compression = None
@@ -234,11 +241,10 @@ pub fn mbtiles_to_pmtiles(mbtiles: &Path, pmtiles: &Path, layer_name: &str) -> R
     w.write_all(&hdr)?;
     w.write_all(&root_dir)?;
     w.write_all(&meta_bytes)?;
-    for blob in &blobs {
-        w.write_all(blob)?;
-    }
+    std::io::copy(&mut blob_file, &mut w)?;
     w.flush()?;
     drop(w);
+    drop(blob_file);
     std::fs::rename(&tmp, pmtiles)?;
 
     Ok(ExportSummary {
@@ -248,7 +254,7 @@ pub fn mbtiles_to_pmtiles(mbtiles: &Path, pmtiles: &Path, layer_name: &str) -> R
         min_zoom: min_z,
         max_zoom: max_z,
         tiles: addressed_tiles,
-        unique_blobs: blobs.len() as u64,
+        unique_blobs,
         bytes: std::fs::metadata(pmtiles).map(|m| m.len()).unwrap_or(0),
     })
 }

@@ -10,13 +10,26 @@ use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
 use tiff::ColorType;
 
-fn samples_per_pixel(ct: ColorType) -> Result<usize> {
+fn samples_and_ycbcr(ct: ColorType) -> Result<(usize, bool)> {
     match ct {
-        ColorType::Gray(8) => Ok(1),
-        ColorType::RGB(8) => Ok(3),
-        ColorType::RGBA(8) => Ok(4),
+        ColorType::Gray(8) => Ok((1, false)),
+        ColorType::RGB(8) => Ok((3, false)),
+        ColorType::RGBA(8) => Ok((4, false)),
+        ColorType::YCbCr(8) => Ok((3, true)),
         other => bail!("unsupported TIFF color type for direct decode: {other:?}"),
     }
+}
+
+#[inline]
+fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
+    let yf = y as i32;
+    let cbf = cb as i32 - 128;
+    let crf = cr as i32 - 128;
+    [
+        (yf + ((91881 * crf + 32768) >> 16)).clamp(0, 255) as u8,
+        (yf - ((22554 * cbf + 46802 * crf + 32768) >> 16)).clamp(0, 255) as u8,
+        (yf + ((116130 * cbf + 32768) >> 16)).clamp(0, 255) as u8,
+    ]
 }
 
 fn check_chunky(dec: &mut Decoder<BufReader<File>>) -> Result<()> {
@@ -201,12 +214,12 @@ pub fn read_rgba_window_bsq(path: &Path, x0: usize, y0: usize, ww: usize, wh: us
     Ok(bsq)
 }
 
-/// Read one 1-based band of an 8-bit Gray/RGB/RGBA TIFF directly in Rust.
+/// Read one 1-based band of an 8-bit Gray/RGB/RGBA/YCbCr TIFF directly in Rust.
 pub fn read_band_u8(path: &Path, band_1based: usize) -> Result<(usize, usize, Vec<u8>)> {
     let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
     let (w, h) = dec.dimensions()?;
-    let spp = samples_per_pixel(dec.colortype()?)?;
+    let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(band_1based >= 1 && band_1based <= spp, "band {band_1based} out of range {spp}");
     check_chunky(&mut dec)?;
     let (w, h) = (w as usize, h as usize);
@@ -219,7 +232,10 @@ pub fn read_band_u8(path: &Path, band_1based: usize) -> Result<(usize, usize, Ve
         return Ok((w, h, raw[..n].to_vec()));
     }
     let ch = band_1based - 1;
-    let out: Vec<u8> = raw[..spp * n].chunks_exact(spp).map(|px| px[ch]).collect();
+    let out: Vec<u8> = raw[..spp * n]
+        .chunks_exact(spp)
+        .map(|px| if is_ycbcr { ycbcr_to_rgb(px[0], px[1], px[2])[ch] } else { px[ch] })
+        .collect();
     Ok((w, h, out))
 }
 
@@ -243,7 +259,7 @@ pub fn read_geotiff_bounds(path: &Path) -> Result<(u32, u32, [f64; 4])> {
     Ok((w, h, [ulx, uly - sy * h as f64, ulx + sx * w as f64, uly]))
 }
 
-/// Sample the center `frac` window of an 8-bit RGB/RGBA TIFF down to at most `max_px` on the
+/// Sample the center `frac` window of an 8-bit RGB/RGBA/YCbCr TIFF down to at most `max_px` on the
 /// longer side using nearest-neighbor chunk decoding, skipping outer border and unsampled strips/tiles.
 pub fn sample_rgb_window_u8(path: &Path, frac: f64, max_px: usize) -> Result<Vec<[u8; 3]>> {
     use std::collections::BTreeMap;
@@ -251,7 +267,7 @@ pub fn sample_rgb_window_u8(path: &Path, frac: f64, max_px: usize) -> Result<Vec
     let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
     let (w, h) = dec.dimensions()?;
-    let spp = samples_per_pixel(dec.colortype()?)?;
+    let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(spp >= 3 && w > 0 && h > 0, "unsupported TIFF {}x{} ({spp} spp) for RGB sample", w, h);
     check_chunky(&mut dec)?;
     let (w, h) = (w as usize, h as usize);
@@ -297,7 +313,11 @@ pub fn sample_rgb_window_u8(path: &Path, frac: f64, max_px: usize) -> Result<Vec
                         continue;
                     }
                     let si = (ly * dw + lx) * spp;
-                    grid[dy * sw + dx] = [chunk[si], chunk[si + 1], chunk[si + 2]];
+                    grid[dy * sw + dx] = if is_ycbcr {
+                        ycbcr_to_rgb(chunk[si], chunk[si + 1], chunk[si + 2])
+                    } else {
+                        [chunk[si], chunk[si + 1], chunk[si + 2]]
+                    };
                 }
             }
         }
@@ -335,7 +355,7 @@ pub fn read_band_boxes_u8(path: &Path, band_1based: usize, boxes: &[(usize, usiz
     let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
     let (w, h) = dec.dimensions()?;
-    let spp = samples_per_pixel(dec.colortype()?)?;
+    let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(band_1based >= 1 && band_1based <= spp, "band {band_1based} out of range {spp}");
     check_chunky(&mut dec)?;
     let (w, h) = (w as usize, h as usize);
@@ -378,6 +398,8 @@ pub fn read_band_boxes_u8(path: &Path, band_1based: usize, boxes: &[(usize, usiz
         anyhow::ensure!(raw.len() >= n * spp, "short TIFF chunk");
         let band_px = if spp == 1 {
             raw[..n].to_vec()
+        } else if is_ycbcr {
+            raw[..n * spp].chunks_exact(spp).map(|px| ycbcr_to_rgb(px[0], px[1], px[2])[b]).collect()
         } else {
             raw[..n * spp].chunks_exact(spp).map(|px| px[b]).collect()
         };
@@ -386,7 +408,7 @@ pub fn read_band_boxes_u8(path: &Path, band_1based: usize, boxes: &[(usize, usiz
     Ok(SparseBandU8 { w, h, cw, ch, chunks })
 }
 
-/// Sample the full `[0..w, 0..h]` grid of an 8-bit RGB/RGBA TIFF down to at most `max_px`
+/// Sample the full `[0..w, 0..h]` grid of an 8-bit RGB/RGBA/YCbCr TIFF down to at most `max_px`
 /// on the longer side using nearest-neighbour chunk decoding. Preserves row-major `(sw, sh)`
 /// layout so callers can extract both the central map region and margin collar strips.
 pub fn sample_rgb_full_grid_u8(path: &Path, max_px: usize) -> Result<(usize, usize, Vec<[u8; 3]>)> {
@@ -395,7 +417,7 @@ pub fn sample_rgb_full_grid_u8(path: &Path, max_px: usize) -> Result<(usize, usi
     let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
     let (w, h) = dec.dimensions()?;
-    let spp = samples_per_pixel(dec.colortype()?)?;
+    let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(spp >= 3 && w > 0 && h > 0, "unsupported TIFF {}x{} ({spp} spp) for grid sample", w, h);
     check_chunky(&mut dec)?;
     let (w, h) = (w as usize, h as usize);
@@ -439,7 +461,11 @@ pub fn sample_rgb_full_grid_u8(path: &Path, max_px: usize) -> Result<(usize, usi
                         continue;
                     }
                     let si = (ly * dw + lx) * spp;
-                    grid[dy * sw + dx] = [chunk[si], chunk[si + 1], chunk[si + 2]];
+                    grid[dy * sw + dx] = if is_ycbcr {
+                        ycbcr_to_rgb(chunk[si], chunk[si + 1], chunk[si + 2])
+                    } else {
+                        [chunk[si], chunk[si + 1], chunk[si + 2]]
+                    };
                 }
             }
         }
@@ -598,6 +624,166 @@ pub fn write_rgba_bsq_geotiff_compressed(path: &Path, w: usize, h: usize, bsq: &
     img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0_f64, 0.0, 0.0, extent[0], extent[3], 0.0][..])?;
     img.encoder().write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857][..])?;
     img.write_data(&interleaved)?;
+    Ok(())
+}
+
+/// Write an EPSG:3857 256x256 tiled ZSTD (`COMPRESS=ZSTD`, `PREDICTOR=2`) RGBA GeoTIFF directly
+/// from an in-memory band-sequential `[R | G | B | A]` buffer using parallel tile compression,
+/// bypassing intermediate uncompressed disk writes and `gdal_translate`.
+pub fn write_rgba_bsq_tiled_zstd_geotiff(path: &Path, w: usize, h: usize, bsq: &[u8], extent: [f64; 4]) -> Result<()> {
+    use rayon::prelude::*;
+    use std::io::{BufWriter, Write};
+
+    const TILE: usize = 256;
+    const COMPRESSION_ZSTD: u32 = 50000;
+    const PREDICTOR_HORIZONTAL: u32 = 2;
+    const TYPE_SHORT: u16 = 3;
+    const TYPE_LONG: u16 = 4;
+    const TYPE_DOUBLE: u16 = 12;
+
+    anyhow::ensure!(w > 0 && h > 0, "empty GeoTIFF dimensions {w}x{h}");
+    let n = w * h;
+    anyhow::ensure!(bsq.len() >= 4 * n, "short BSQ RGBA buffer for {w}x{h}");
+    let rx = (extent[2] - extent[0]) / w as f64;
+    let ry = (extent[3] - extent[1]) / h as f64;
+    anyhow::ensure!(rx > 0.0 && ry > 0.0, "invalid extent {extent:?}");
+
+    let (r_p, rest) = bsq.split_at(n);
+    let (g_p, rest) = rest.split_at(n);
+    let (b_p, a_p) = rest.split_at(n);
+
+    let tiles_x = w.div_ceil(TILE);
+    let tiles_y = h.div_ceil(TILE);
+    let n_tiles = tiles_x * tiles_y;
+    let row_bytes = TILE * 4;
+
+    let compressed_tiles: Vec<Vec<u8>> = (0..n_tiles)
+        .into_par_iter()
+        .map(|t_idx| {
+            let tx = t_idx % tiles_x;
+            let ty = t_idx / tiles_x;
+            let x0 = tx * TILE;
+            let y0 = ty * TILE;
+            let dw = (w - x0).min(TILE);
+            let dh = (h - y0).min(TILE);
+            let mut tile = vec![0u8; TILE * row_bytes];
+            for ly in 0..dh {
+                let src_row = (y0 + ly) * w + x0;
+                let dst = &mut tile[ly * row_bytes..ly * row_bytes + dw * 4];
+                for (lx, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let si = src_row + lx;
+                    px[0] = r_p[si];
+                    px[1] = g_p[si];
+                    px[2] = b_p[si];
+                    px[3] = a_p[si];
+                }
+                // Apply TIFF Predictor=2 horizontal differencing on the entire padded tile row.
+                let full_row = &mut tile[ly * row_bytes..(ly + 1) * row_bytes];
+                for i in (4..row_bytes).rev() {
+                    full_row[i] = full_row[i].wrapping_sub(full_row[i - 4]);
+                }
+            }
+            zstd::bulk::compress(&tile, 3).map_err(anyhow::Error::from)
+        })
+        .collect::<Result<_>>()?;
+
+    let mut tile_counts: Vec<u32> = Vec::with_capacity(n_tiles);
+    let mut total_tile_bytes = 0u64;
+    for t in &compressed_tiles {
+        let len = u32::try_from(t.len()).context("tile > 4GB")?;
+        tile_counts.push(len);
+        total_tile_bytes += t.len() as u64;
+    }
+
+    // ClassicTIFF layout: header (8) + IFD (2 + 16*12 + 4 = 198) + 2-byte align pad -> offset 208.
+    let ifd_entries: u16 = 16;
+    let ext_start: u32 = 208;
+    let bps_off = ext_start; // 8 bytes (BitsPerSample: [8,8,8,8])
+    let mut cursor = bps_off + 8;
+    let tile_arr_bytes = if n_tiles > 1 { (n_tiles * 4) as u32 } else { 0 };
+    let offsets_off = cursor;
+    cursor += tile_arr_bytes;
+    let counts_off = cursor;
+    cursor += tile_arr_bytes;
+    // Align DOUBLE tags to 8 bytes.
+    let align_pad = ((8 - (cursor % 8)) % 8) as usize;
+    cursor += align_pad as u32;
+    let scale_off = cursor;
+    cursor += 24;
+    let tie_off = cursor;
+    cursor += 48;
+    let geo_off = cursor;
+    cursor += 32;
+
+    anyhow::ensure!(u64::from(cursor) + total_tile_bytes < u32::MAX as u64 - 1024, "GeoTIFF exceeds ClassicTIFF 4GB limit");
+    let mut tile_offsets: Vec<u32> = Vec::with_capacity(n_tiles);
+    let mut tc = cursor;
+    for &len in &tile_counts {
+        tile_offsets.push(tc);
+        tc += len;
+    }
+
+    let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut out = BufWriter::with_capacity(256 * 1024, f);
+    // TIFF Little-Endian header ("II", 42, IFD at offset 8)
+    out.write_all(&[b'I', b'I', 42, 0, 8, 0, 0, 0])?;
+    out.write_all(&ifd_entries.to_le_bytes())?;
+
+    let mut write_tag = |tag: u16, ty: u16, count: u32, val_or_off: u32| -> Result<()> {
+        out.write_all(&tag.to_le_bytes())?;
+        out.write_all(&ty.to_le_bytes())?;
+        out.write_all(&count.to_le_bytes())?;
+        out.write_all(&val_or_off.to_le_bytes())?;
+        Ok(())
+    };
+    let short_inline = |v: u32| -> u32 { v }; // Little-endian SHORT in low 16 bits of 4-byte field.
+
+    write_tag(256, TYPE_LONG, 1, w as u32)?; // ImageWidth
+    write_tag(257, TYPE_LONG, 1, h as u32)?; // ImageLength
+    write_tag(258, TYPE_SHORT, 4, bps_off)?; // BitsPerSample
+    write_tag(259, TYPE_SHORT, 1, short_inline(COMPRESSION_ZSTD))?; // Compression
+    write_tag(262, TYPE_SHORT, 1, short_inline(2))?; // PhotometricInterpretation = RGB
+    write_tag(277, TYPE_SHORT, 1, short_inline(4))?; // SamplesPerPixel
+    write_tag(284, TYPE_SHORT, 1, short_inline(1))?; // PlanarConfiguration = Chunky
+    write_tag(317, TYPE_SHORT, 1, short_inline(PREDICTOR_HORIZONTAL))?; // Predictor = Horizontal
+    write_tag(322, TYPE_LONG, 1, TILE as u32)?; // TileWidth
+    write_tag(323, TYPE_LONG, 1, TILE as u32)?; // TileLength
+    write_tag(324, TYPE_LONG, n_tiles as u32, if n_tiles == 1 { tile_offsets[0] } else { offsets_off })?;
+    write_tag(325, TYPE_LONG, n_tiles as u32, if n_tiles == 1 { tile_counts[0] } else { counts_off })?;
+    write_tag(338, TYPE_SHORT, 1, short_inline(2))?; // ExtraSamples = Unassociated Alpha
+    write_tag(33550, TYPE_DOUBLE, 3, scale_off)?; // ModelPixelScaleTag
+    write_tag(33922, TYPE_DOUBLE, 6, tie_off)?; // ModelTiepointTag
+    write_tag(34735, TYPE_SHORT, 16, geo_off)?; // GeoKeyDirectoryTag
+    out.write_all(&0u32.to_le_bytes())?; // Next IFD = 0
+    out.write_all(&[0u8; 2])?; // Pad 206 -> 208
+
+    for &bps in &[8u16, 8, 8, 8] {
+        out.write_all(&bps.to_le_bytes())?;
+    }
+    if n_tiles > 1 {
+        for &off in &tile_offsets {
+            out.write_all(&off.to_le_bytes())?;
+        }
+        for &cnt in &tile_counts {
+            out.write_all(&cnt.to_le_bytes())?;
+        }
+    }
+    if align_pad > 0 {
+        out.write_all(&vec![0u8; align_pad])?;
+    }
+    for d in [rx, ry, 0.0_f64] {
+        out.write_all(&d.to_le_bytes())?;
+    }
+    for d in [0.0_f64, 0.0, 0.0, extent[0], extent[3], 0.0] {
+        out.write_all(&d.to_le_bytes())?;
+    }
+    for gk in [1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857] {
+        out.write_all(&gk.to_le_bytes())?;
+    }
+    for t in &compressed_tiles {
+        out.write_all(t)?;
+    }
+    out.flush()?;
     Ok(())
 }
 
@@ -837,5 +1023,89 @@ mod tests {
             assert_eq!(bands.len(), 4);
             assert_eq!(bands[3]["colorInterpretation"].as_str(), Some("Alpha"));
         }
+    }
+
+    #[test]
+    fn write_tiled_zstd_roundtrips_with_gdal_and_tiff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiled_zstd.tif");
+        let (w, h) = (300usize, 280usize); // crosses 256x256 tile boundary (2x2 tiles, partial right/bottom)
+        let n = w * h;
+        let mut bsq = vec![0u8; 4 * n];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                bsq[i] = ((x * 3 + y) % 256) as u8;
+                bsq[n + i] = ((x + y * 5) % 256) as u8;
+                bsq[2 * n + i] = ((x ^ y) % 256) as u8;
+                bsq[3 * n + i] = if x >= 4 && y >= 3 { 255 } else { 0 };
+            }
+        }
+        let extent = [-8000000.0, 5000000.0, -7999400.0, 5000560.0];
+        write_rgba_bsq_tiled_zstd_geotiff(&path, w, h, &bsq, extent).unwrap();
+        let (dw, dh, ext, back) = read_rgba_bsq_and_bounds(&path).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(ext, extent);
+        assert_eq!(back, bsq);
+        let alpha_win = read_alpha_window_padded(&path, -1, 0, 6, 4).unwrap();
+        assert_eq!(alpha_win[0], 0);
+        assert_eq!(alpha_win[3 * 6 + 5], 255); // image (4, 3) -> 255
+        if let Ok(gdal) = crate::Gdal::detect() {
+            let info = gdal.info_json(&path).unwrap();
+            assert_eq!(info["bands"].as_array().unwrap().len(), 4);
+            assert_eq!(info["bands"][0]["block"][0].as_u64(), Some(256));
+            assert_eq!(info["metadata"]["IMAGE_STRUCTURE"]["COMPRESSION"].as_str(), Some("ZSTD"));
+        }
+    }
+
+    #[test]
+    fn ycbcr_jpeg_tiff_direct_decode_matches_rgb() {
+        let Ok(gdal) = crate::Gdal::detect() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("rgb.tif");
+        let jpg = dir.path().join("ycbcr.tif");
+        let (w, h) = (64usize, 64usize);
+        let mut bsq = vec![0u8; 4 * w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                // Green interior, white collar outside 8 px
+                let inner = (8..56).contains(&x) && (8..56).contains(&y);
+                bsq[i] = if inner { 60 } else { 250 };
+                bsq[w * h + i] = if inner { 210 } else { 250 };
+                bsq[2 * w * h + i] = if inner { 70 } else { 250 };
+                bsq[3 * w * h + i] = 255;
+            }
+        }
+        write_rgba_bsq_geotiff(&raw, w, h, &bsq, [-85.75, 36.125, -85.625, 36.25]).unwrap();
+        gdal.run(
+            "gdal_translate",
+            &[
+                "-q".as_ref(),
+                "-b".as_ref(),
+                "1".as_ref(),
+                "-b".as_ref(),
+                "2".as_ref(),
+                "-b".as_ref(),
+                "3".as_ref(),
+                "-co".as_ref(),
+                "COMPRESS=JPEG".as_ref(),
+                "-co".as_ref(),
+                "PHOTOMETRIC=YCBCR".as_ref(),
+                "-co".as_ref(),
+                "TILED=YES".as_ref(),
+                raw.as_os_str(),
+                jpg.as_os_str(),
+            ],
+        )
+        .unwrap();
+
+        let (gw, gh, grid) = sample_rgb_full_grid_u8(&jpg, 64).unwrap();
+        assert_eq!((gw, gh), (64, 64));
+        let mid = grid[32 * 64 + 32];
+        assert!(mid[1] > mid[0] + 80 && mid[1] > mid[2] + 80, "expected green center, got {mid:?}");
+        let sp = read_band_boxes_u8(&jpg, 2, &[(0, 0, 8, 8), (28, 28, 36, 36)]).unwrap();
+        assert!(sp.at(2, 2).unwrap() > 235);
+        assert!(sp.at(32, 32).unwrap() > 180);
     }
 }

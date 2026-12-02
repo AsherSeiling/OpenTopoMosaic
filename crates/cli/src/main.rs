@@ -461,19 +461,40 @@ fn real_main(cli: Cli) -> Result<u8> {
                 let bd = band.or_else(|| ctx.cfg.bands.last().map(|b| b.name.clone())).unwrap_or_else(|| "24k".into());
                 vec![(ep, bd)]
             };
-            for (ep, bd) in targets {
-                let cog = ctx.layout.cog_path(&ep, &bd);
-                let vrt = ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.vrt", ctx.layout.aoi_name));
-                let src = if cog.exists() { cog } else { vrt };
-                if all && !src.exists() {
-                    continue;
-                }
-                let dst = if !all {
-                    out.clone().unwrap_or_else(|| ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.{ext}", ctx.layout.aoi_name)))
-                } else {
-                    ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.{ext}", ctx.layout.aoi_name))
-                };
-                let sum = histopo_mosaic::pmtiles::export_raster(&gdal, &src, &dst, fmt, &format!("{}_{ep}_{bd}", ctx.layout.aoi_name), ctx.cfg.mosaic.jpeg_quality)?;
+            let jobs: Vec<(String, String, PathBuf, PathBuf)> = targets
+                .into_iter()
+                .filter_map(|(ep, bd)| {
+                    let cog = ctx.layout.cog_path(&ep, &bd);
+                    let vrt = ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.vrt", ctx.layout.aoi_name));
+                    let src = if cog.exists() { cog } else { vrt };
+                    if all && !src.exists() {
+                        return None;
+                    }
+                    let dst = if !all {
+                        out.clone().unwrap_or_else(|| ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.{ext}", ctx.layout.aoi_name)))
+                    } else {
+                        ctx.layout.aoi_dir().join(format!("histopo_{ep}_{bd}_{}.{ext}", ctx.layout.aoi_name))
+                    };
+                    Some((ep, bd, src, dst))
+                })
+                .collect();
+            use rayon::prelude::*;
+            let summaries: Vec<(String, String, histopo_mosaic::pmtiles::ExportSummary)> = if jobs.len() <= 1 {
+                jobs.into_iter()
+                    .map(|(ep, bd, src, dst)| {
+                        let sum = histopo_mosaic::pmtiles::export_raster(&gdal, &src, &dst, fmt, &format!("{}_{ep}_{bd}", ctx.layout.aoi_name), ctx.cfg.mosaic.jpeg_quality)?;
+                        Ok((ep, bd, sum))
+                    })
+                    .collect::<Result<_>>()?
+            } else {
+                jobs.into_par_iter()
+                    .map(|(ep, bd, src, dst)| {
+                        let sum = histopo_mosaic::pmtiles::export_raster(&gdal, &src, &dst, fmt, &format!("{}_{ep}_{bd}", ctx.layout.aoi_name), ctx.cfg.mosaic.jpeg_quality)?;
+                        Ok((ep, bd, sum))
+                    })
+                    .collect::<Result<_>>()?
+            };
+            for (ep, bd, sum) in summaries {
                 write_report(&ctx.layout, &format!("export_{ep}_{bd}"), &sum)?;
                 println!("[export] {} ({} tiles, {} unique blobs, zooms {}..{}, {:.1} MB) -> {}", sum.source, sum.tiles, sum.unique_blobs, sum.min_zoom, sum.max_zoom, sum.bytes as f64 / 1e6, sum.output);
             }
@@ -513,12 +534,27 @@ fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
     let mut keys: Vec<(String, String)> = blocks.iter().flat_map(|(_, p)| p.layers.iter().filter(|l| l.publish).map(|l| (l.epoch.clone(), l.band.clone()))).collect();
     keys.sort();
     keys.dedup();
-    let mut layers = Vec::new();
-    let mut done = Vec::new();
-    for (epoch, band) in &keys {
-        let r = histopo_mosaic::combine::combine_layer_with(&gdal, fix_px, ctx.cfg.mosaic.jpeg_quality, ctx.cfg.mosaic.combine_external_overviews, &ctx.layout, epoch, band, &blocks)?;
+    use rayon::prelude::*;
+    let built: Vec<(String, String, histopo_mosaic::combine::CombinedLayer)> = if keys.len() <= 1 {
+        keys.iter()
+            .map(|(epoch, band)| {
+                let r = histopo_mosaic::combine::combine_layer_with(&gdal, fix_px, ctx.cfg.mosaic.jpeg_quality, ctx.cfg.mosaic.combine_external_overviews, &ctx.layout, epoch, band, &blocks)?;
+                Ok((epoch.clone(), band.clone(), r))
+            })
+            .collect::<Result<_>>()?
+    } else {
+        keys.par_iter()
+            .map(|(epoch, band)| {
+                let r = histopo_mosaic::combine::combine_layer_with(&gdal, fix_px, ctx.cfg.mosaic.jpeg_quality, ctx.cfg.mosaic.combine_external_overviews, &ctx.layout, epoch, band, &blocks)?;
+                Ok((epoch.clone(), band.clone(), r))
+            })
+            .collect::<Result<_>>()?
+    };
+    let mut layers = Vec::with_capacity(built.len());
+    let mut done = Vec::with_capacity(built.len());
+    for (epoch, band, r) in built {
         println!("[combine] {epoch}/{band}: {} blocks, {} sheets, {} cross-block seams repaired, {:.1} GB of COGs -> {}", r.blocks, r.sheets, r.cross_seams, r.bytes as f64 / 1e9, r.vrt);
-        layers.push(histopo_publish::PublishedLayer { epoch: epoch.clone(), band: band.clone(), path: r.vrt.clone(), visible_below: ctx.cfg.band(band).and_then(|b| b.visible_below) });
+        layers.push(histopo_publish::PublishedLayer { epoch: epoch.clone(), band: band.clone(), path: r.vrt.clone(), visible_below: ctx.cfg.band(&band).and_then(|b| b.visible_below) });
         done.push(r);
     }
     let block_layouts: Vec<Layout> = blocks.iter().map(|(l, _)| l.clone()).collect();
@@ -1294,39 +1330,64 @@ fn duplicate_check(ctx: &mut Ctx) -> Result<DupReport> {
         }
     }
     let all: Vec<(u64, String, String, Vec<i8>)> = store.fingerprints.iter().map(|(id, f)| (*id, f.cell.clone(), f.name.clone(), content::decode(&f.v))).collect();
-    let confirmed = |id: u64| store.title(id).is_some_and(|t| t.verdict == Verdict::Match);
-    let mut new_excl: Vec<(u64, String)> = Vec::new();
-    for s in plan.sheets.values() {
-        let Some(me) = all.iter().find(|x| x.0 == s.scan_id) else { continue };
-        for other in all.iter().filter(|x| x.0 != me.0 && x.1 != me.1) {
-            if other.0 < me.0 && plan.sheets.contains_key(&other.0) {
-                continue; // pair already seen from the other side
-            }
-            let sim = content::similarity(&me.3, &other.3);
-            if sim < content::DUP_THRESHOLD {
-                continue;
-            }
-            let (ca, cb) = (confirmed(me.0), confirmed(other.0));
-            let victim = match (ca, cb) {
-                (true, false) => Some(other),
-                (false, true) => Some(me),
-                _ => None,
-            };
-            let action = match victim {
-                Some(v) => {
-                    let keep = if v.0 == me.0 { other } else { me };
-                    new_excl.push((v.0, format!("duplicate of {} ({}), similarity {sim:.2}; title not confirmed", keep.2, keep.0)));
-                    format!("excluded {}", v.0)
-                }
-                None => {
-                    rep.review += 1;
-                    "review: titles do not tell which scan is wrong".into()
-                }
-            };
-            tracing::warn!(a = me.0, b = other.0, sim, "duplicate content: {} vs {}: {action}", me.2, other.2);
-            rep.pairs.push(DupPair { a: me.0, a_name: me.2.clone(), b: other.0, b_name: other.2.clone(), similarity: sim, action });
-        }
+    let idx_by_id: std::collections::HashMap<u64, usize> = all.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
+    let plan_vals: Vec<&histopo_core::Sheet> = plan.sheets.values().collect();
+    struct DupMatch {
+        pair: DupPair,
+        excl: Option<(u64, String)>,
+        is_review: bool,
     }
+    let matches: Vec<DupMatch> = plan_vals
+        .par_iter()
+        .flat_map_iter(|s| {
+            let Some(&mi) = idx_by_id.get(&s.scan_id) else { return Vec::new().into_iter() };
+            let me = &all[mi];
+            let confirmed_me = store.title(me.0).is_some_and(|t| t.verdict == Verdict::Match);
+            let mut found = Vec::new();
+            for other in all.iter().filter(|x| x.0 != me.0 && x.1 != me.1) {
+                if other.0 < me.0 && plan.sheets.contains_key(&other.0) {
+                    continue; // pair already seen from the other side
+                }
+                let sim = content::similarity(&me.3, &other.3);
+                if sim < content::DUP_THRESHOLD {
+                    continue;
+                }
+                let confirmed_other = store.title(other.0).is_some_and(|t| t.verdict == Verdict::Match);
+                let victim = match (confirmed_me, confirmed_other) {
+                    (true, false) => Some(other),
+                    (false, true) => Some(me),
+                    _ => None,
+                };
+                let (excl, is_review, action) = match victim {
+                    Some(v) => {
+                        let keep = if v.0 == me.0 { other } else { me };
+                        let why = format!("duplicate of {} ({}), similarity {sim:.2}; title not confirmed", keep.2, keep.0);
+                        (Some((v.0, why)), false, format!("excluded {}", v.0))
+                    }
+                    None => (None, true, "review: titles do not tell which scan is wrong".into()),
+                };
+                tracing::warn!(a = me.0, b = other.0, sim, "duplicate content: {} vs {}: {action}", me.2, other.2);
+                found.push(DupMatch {
+                    pair: DupPair { a: me.0, a_name: me.2.clone(), b: other.0, b_name: other.2.clone(), similarity: sim, action },
+                    excl,
+                    is_review,
+                });
+            }
+            found.into_iter()
+        })
+        .collect();
+    let mut new_excl: Vec<(u64, String)> = Vec::new();
+    for m in matches {
+        if m.is_review {
+            rep.review += 1;
+        }
+        if let Some(e) = m.excl {
+            new_excl.push(e);
+        }
+        rep.pairs.push(m.pair);
+    }
+    rep.pairs.sort_by_key(|p| (p.a, p.b));
+    new_excl.sort_by_key(|e| e.0);
     for (id, why) in new_excl {
         if store.excluded.insert(id, why).is_none() {
             rep.excluded.push(id);

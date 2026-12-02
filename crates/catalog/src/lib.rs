@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS sheets(
   datum TEXT, projection TEXT, print_release TEXT, publishers TEXT, grid_size TEXT,
   geotiff_url TEXT, source TEXT, variations TEXT NOT NULL DEFAULT '');
 CREATE VIRTUAL TABLE IF NOT EXISTS sheets_rtree USING rtree(id, minx, maxx, miny, maxy);
+CREATE INDEX IF NOT EXISTS idx_sheets_state_scale ON sheets(state, scale);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 ";
 
@@ -164,51 +165,72 @@ impl Catalog {
         let (mut read, mut inserted, mut skipped) = (0u64, 0u64, 0u64);
         let mut examples = Vec::new();
         let mut rec = csv::StringRecord::new();
-        while rdr.read_record(&mut rec)? {
-            read += 1;
-            let g = |i: usize| rec.get(i).unwrap_or("").trim();
-            let mut skip = |id: &str, why: &str| {
-                skipped += 1;
-                if examples.len() < 10 {
-                    examples.push(format!("{id}: {why}"));
+        {
+            const PAD: f64 = 1e-5;
+            let mut stmt_sheet = tx.prepare_cached(
+                "INSERT OR REPLACE INTO sheets(scan_id,map_name,state,scale,west,south,east,north,date_on_map,\
+                 imprint_year,datum,projection,print_release,publishers,grid_size,geotiff_url,source,variations) \
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            )?;
+            let mut stmt_rtree = tx.prepare_cached(
+                "INSERT OR REPLACE INTO sheets_rtree(id,minx,maxx,miny,maxy) VALUES(?,?,?,?,?)",
+            )?;
+            while rdr.read_record(&mut rec)? {
+                read += 1;
+                let g = |i: usize| rec.get(i).unwrap_or("").trim();
+                let id_s = g(i_id);
+                let mut push_skip = |why: &str| {
+                    skipped += 1;
+                    if examples.len() < 10 {
+                        examples.push(format!("{id_s}: {why}"));
+                    }
+                };
+                let Ok(scan_id) = id_s.parse::<u64>() else { push_skip("unparsable scan_id"); continue };
+                let Some(scale) = g(i_scale).parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0) else {
+                    push_skip("unparsable scale");
+                    continue;
+                };
+                let pf = |i: usize| g(i).parse::<f64>().ok();
+                let (Some(w), Some(s), Some(e), Some(n)) = (pf(i_w), pf(i_s), pf(i_e), pf(i_n)) else {
+                    push_skip("unparsable bounds");
+                    continue;
+                };
+                let bounds = Bounds { west: w, south: s, east: e, north: n };
+                if !valid_bounds(&bounds) {
+                    push_skip("degenerate bounds");
+                    continue;
                 }
-            };
-            let id_s = g(i_id).to_string();
-            let Ok(scan_id) = id_s.parse::<u64>() else { skip(&id_s, "unparsable scan_id"); continue };
-            let scale = g(i_scale).parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
-            let Some(scale) = scale else { skip(&id_s, "unparsable scale"); continue };
-            let pf = |i: usize| g(i).parse::<f64>().ok();
-            let (Some(w), Some(s), Some(e), Some(n)) = (pf(i_w), pf(i_s), pf(i_e), pf(i_n)) else {
-                skip(&id_s, "unparsable bounds");
-                continue;
-            };
-            let bounds = Bounds { west: w, south: s, east: e, north: n };
-            if !valid_bounds(&bounds) {
-                skip(&id_s, "degenerate bounds");
-                continue;
+                let url = g(i_url);
+                if url.is_empty() {
+                    push_skip("empty geotiff_url");
+                    continue;
+                }
+                let date_on_map = parse_year(g(i_date));
+                let imprint_year = parse_year(g(i_imp));
+                let variations = i_var.map(g).unwrap_or("");
+                stmt_sheet.execute(params![
+                    scan_id as i64,
+                    g(i_name),
+                    g(i_state),
+                    scale.round() as i64,
+                    w,
+                    s,
+                    e,
+                    n,
+                    date_on_map,
+                    imprint_year,
+                    g(i_datum),
+                    g(i_proj),
+                    g(i_pr),
+                    g(i_pub),
+                    g(i_grid),
+                    url,
+                    "bulk",
+                    variations,
+                ])?;
+                stmt_rtree.execute(params![scan_id as i64, w - PAD, e + PAD, s - PAD, n + PAD])?;
+                inserted += 1;
             }
-            if g(i_url).is_empty() {
-                skip(&id_s, "empty geotiff_url");
-                continue;
-            }
-            let sheet = Sheet {
-                scan_id,
-                map_name: g(i_name).to_string(),
-                state: g(i_state).to_string(),
-                scale: scale.round() as u32,
-                bounds,
-                date_on_map: parse_year(g(i_date)),
-                imprint_year: parse_year(g(i_imp)),
-                datum: g(i_datum).to_string(),
-                projection: g(i_proj).to_string(),
-                print_release: g(i_pr).to_string(),
-                publishers: g(i_pub).to_string(),
-                grid_size: g(i_grid).to_string(),
-                geotiff_url: g(i_url).to_string(),
-                variations: i_var.map(|i| g(i).to_string()).unwrap_or_default(),
-            };
-            insert_sheet(&tx, &sheet, "bulk")?;
-            inserted += 1;
         }
         tx.commit()?;
         self.set_schema_version()?;

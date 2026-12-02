@@ -441,8 +441,7 @@ fn warp_sheet(
     if ctx.cfg.clip.distortion && ctx.overrides.shift_for(id).is_none() {
         let vrt = scratch.join(format!("{id}_gcp.vrt"));
         scratch_files.push(vrt.clone());
-        let in_info = if input.as_path() == src { info.clone() } else { ctx.gdal.info_json(&input).map_err(other)? };
-        match distortion::correct(ctx.gdal, &input, &in_info, &sheet.bounds, datum, &vrt) {
+        match distortion::correct(ctx.gdal, &input, info, &sheet.bounds, datum, &vrt) {
             Ok((rec, path)) => {
                 if let Some(p) = path {
                     order = rec.order;
@@ -460,12 +459,7 @@ fn warp_sheet(
     let mut color_plane: Option<color::SpatialPlane> = None;
     if ctx.cfg.mosaic.color.enabled {
         let std = color::Standard::from_config(&ctx.cfg.mosaic.color);
-        let src_rgb_info = if src_rgb.as_path() == src && info.is_object() {
-            Ok(info.clone())
-        } else {
-            ctx.gdal.info_json(src_rgb.as_path())
-        };
-        let sampled = src_rgb_info.and_then(|si| color::sample_scan_with_info(ctx.gdal, src_rgb.as_path(), &si, 0.7, &scratch.join(format!("{id}_sample"))));
+        let sampled = color::sample_scan_with_info(ctx.gdal, src_rgb.as_path(), info, 0.7, &scratch.join(format!("{id}_sample")));
         let _ = std::fs::remove_dir_all(scratch.join(format!("{id}_sample")));
         let (anchors, mut note, plane, corr) = match sampled {
             Ok(scan) => match color::measure_with_collar(&scan.interior, scan.collar) {
@@ -562,8 +556,10 @@ fn warp_sheet(
     ctx.gdal.run("gdalwarp", &args).map_err(WarpError::Warp)?;
     let mut qa_stats = None;
     let mut grid_rec = None;
+    let mut known_bounds: Option<(u64, u64, [f64; 4])> = None;
     if use_raw {
         let mut handled_in_mem = false;
+        let mut wrote_zstd_directly = false;
         if let Ok((bw, bh, ext, mut bsq)) = histopo_core::raster::read_rgba_bsq_and_bounds(&warp_target) {
             handled_in_mem = true;
             if has_lut {
@@ -611,7 +607,10 @@ fn warp_sheet(
                     Err(e) => tracing::warn!(sheet = id, "grid removal in clip failed, deferring to mosaic: {e:#}"),
                 }
             }
-            if has_lut || grid_changed {
+            if histopo_core::raster::write_rgba_bsq_tiled_zstd_geotiff(&tmp, bw, bh, &bsq, ext).is_ok() {
+                wrote_zstd_directly = true;
+                known_bounds = Some((bw as u64, bh as u64, ext));
+            } else if has_lut || grid_changed {
                 histopo_core::raster::write_rgba_bsq_geotiff_compressed(&warp_target, bw, bh, &bsq, ext, false)
                     .map_err(|e| other(e.context("writing calibrated/cleaned raster")))?;
             }
@@ -630,27 +629,31 @@ fn warp_sheet(
             })
             .map_err(|e| other(e.context("applying 3D colour LUT")))?;
         }
-        let t_args: Vec<std::ffi::OsString> = vec![
-            os("-q"),
-            os("-co"),
-            os("COMPRESS=ZSTD"),
-            os("-co"),
-            os("PREDICTOR=2"),
-            os("-co"),
-            os("TILED=YES"),
-            os("-co"),
-            os("BIGTIFF=IF_SAFER"),
-            os("-co"),
-            os(&threads_opt),
-            warp_target.as_os_str().into(),
-            tmp.as_os_str().into(),
-        ];
-        ctx.gdal.run("gdal_translate", &t_args).map_err(WarpError::Warp)?;
+        if !wrote_zstd_directly {
+            let t_args: Vec<std::ffi::OsString> = vec![
+                os("-q"),
+                os("-co"),
+                os("COMPRESS=ZSTD"),
+                os("-co"),
+                os("PREDICTOR=2"),
+                os("-co"),
+                os("TILED=YES"),
+                os("-co"),
+                os("BIGTIFF=IF_SAFER"),
+                os("-co"),
+                os(&threads_opt),
+                warp_target.as_os_str().into(),
+                tmp.as_os_str().into(),
+            ];
+            ctx.gdal.run("gdal_translate", &t_args).map_err(WarpError::Warp)?;
+        }
         let _ = std::fs::remove_file(&warp_target);
     }
     std::fs::rename(&tmp, &final_path).map_err(|e| other(e.into()))?;
 
-    let (w, h, extent) = if let Ok((tw, th, ext)) = histopo_core::raster::read_geotiff_bounds(&final_path) {
+    let (w, h, extent) = if let Some(kb) = known_bounds {
+        kb
+    } else if let Ok((tw, th, ext)) = histopo_core::raster::read_geotiff_bounds(&final_path) {
         (tw as u64, th as u64, ext)
     } else {
         let oinfo = ctx.gdal.info_json(&final_path).map_err(|e| other(e.context("reading back output")))?;
