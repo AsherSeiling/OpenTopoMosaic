@@ -294,9 +294,9 @@
     "semantic_hash": ""
   },
   "CLAUDE.md": {
-    "mtime": 1796169245.2516212,
-    "seen": 1796219239.9529028,
-    "ast_hash": "5c425b886ec8e9219fb0820ff70401e4",
+    "mtime": 1796219318.6140583,
+    "seen": 1796219329.831498,
+    "ast_hash": "92944cdd2d6cf061b835608ad7a7e8c1",
     "semantic_hash": ""
   },
   "docs/BACKLOG.md": {
@@ -525,6 +525,12 @@
     "mtime": 1796075897.199307,
     "seen": 1796219239.952963,
     "ast_hash": "0493021d65435445ba6a91f2a2b3459d",
+    "semantic_hash": ""
+  },
+  "docs/claude_code_handoff.md": {
+    "mtime": 1796219317.605014,
+    "seen": 1796219329.831542,
+    "ast_hash": "ebd72a12927ef546cb149e62e5185fc5",
     "semantic_hash": ""
   }
 }

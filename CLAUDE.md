@@ -113,7 +113,7 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
   - PDF report: `<aoi>/histopo_<aoi>_report.pdf` (+ `reports/history/report_<UTC stamp>.pdf`)
   - Manual fixes: `<aoi>/overrides.toml` (blacklist, qa_accept, force_edition, shift, force_datum)
   - QGIS project: `<aoi>/histopo_<aoi>.qgs`
-- Specs per crate: `docs/specs/<crate>.md` (and `docs/specs/conus_multiyear.md`). Guides: `docs/how-to-use.md`, `docs/install-and-build.md`. Config: `configs/putnam.toml`.
+- Specs per crate: `docs/specs/<crate>.md` (and `docs/specs/conus_multiyear.md`). Recent changes & architecture handoff: `docs/claude_code_handoff.md`. Guides: `docs/how-to-use.md`, `docs/install-and-build.md`. Config: `configs/putnam.toml`.
 - Test fixtures (<1 MB, synthetic or trimmed real): `tests/fixtures/`.
 
 ## Conventions
