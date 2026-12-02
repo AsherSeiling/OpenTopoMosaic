@@ -13,6 +13,9 @@ use std::time::Instant;
 
 pub mod combine;
 pub use histopo_core::grid;
+pub mod cog;
+pub mod cogwrite;
+pub mod ovrwrite;
 pub mod pmtiles;
 pub mod seams;
 
@@ -73,7 +76,12 @@ fn remove_stale(cog: &Path) {
 fn layer_hash(cfg: &Config, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
     let items: Vec<(u64, &str, u8)> = sheets.iter().map(|s| (s.scan_id, s.hash.as_str(), s.zoom)).collect();
     let grid = cfg.mosaic.remove_grid.then_some(grid::GRID_VERSION);
-    hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, cfg.mosaic.seam_fix_px, grid))
+    let base = hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, cfg.mosaic.seam_fix_px, grid));
+    if cfg.mosaic.writer == "rust" {
+        hash_json(&(base, "rust", cogwrite::WRITER_VERSION))
+    } else {
+        base
+    }
 }
 
 fn common_zoom(sheets: &[ClippedSheet]) -> Result<u8> {
@@ -319,6 +327,17 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
         PathBuf::from(s)
     };
     let _ = std::fs::remove_file(&tmp);
+    let mut cog_tiles: Option<cogwrite::CogWriteStats> = None;
+    if cfg.mosaic.writer == "rust" {
+        match rust_cog(cfg, zoom, sheets, &inputs.rendered, &cog) {
+            Ok(st) => {
+                tracing::info!(epoch, band, tiles = st.tiles_total, reused = st.tiles_reused, full_tiles = st.full_tiles_total, full_reused = st.full_tiles_reused, sparse = st.tiles_sparse, bigtiff = st.bigtiff, "rust COG writer");
+                cog_tiles = Some(st);
+            }
+            Err(e) => tracing::warn!(epoch, band, "rust COG writer failed, falling back to gdal_translate: {e:#}"),
+        }
+    }
+    if cog_tiles.is_none() {
     let opts = [
         "-q".to_string(),
         "-of".into(),
@@ -348,8 +367,13 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
         return Err(e).with_context(|| format!("gdal_translate COG for {epoch}/{band}"));
     }
     std::fs::rename(&tmp, &cog)?;
+    let _ = std::fs::remove_file(cogwrite::tiles_sidecar_path(&cog));
+    }
     let cog_s = tcog.elapsed().as_secs_f64();
-    write_json(&layout.report(&format!("timing_{epoch}_{band}")), &serde_json::json!({"color_s": color_s, "grid_s": grid_s, "seams_s": seams_s, "cog_s": cog_s, "sheets": sheets.len()}))?;
+    write_json(
+        &layout.report(&format!("timing_{epoch}_{band}")),
+        &serde_json::json!({"color_s": color_s, "grid_s": grid_s, "seams_s": seams_s, "cog_s": cog_s, "sheets": sheets.len(), "cog_writer": if cog_tiles.is_some() {"rust"} else {"gdal"}, "cog_tiles_total": cog_tiles.as_ref().map(|c| c.tiles_total), "cog_tiles_reused": cog_tiles.as_ref().map(|c| c.tiles_reused)}),
+    )?;
     write_json(&cog_sidecar_path(&cog), &CogSidecar { hash: layer_hash(cfg, epoch, band, sheets) })?;
     // The kept layer VRT points at the light LUT VRTs; the rendered temp tifs go.
     if inputs.rendered != inputs.light {
@@ -359,6 +383,23 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
         }
     }
     Ok((vrt, cog))
+}
+
+/// Build the layer COG in-process from the ordered sheet + patch rasters.
+fn rust_cog(cfg: &Config, zoom: u8, sheets: &[ClippedSheet], rendered: &[PathBuf], cog: &Path) -> Result<cogwrite::CogWriteStats> {
+    use cogwrite::{CogSource, SourceKind};
+    let mut srcs = Vec::with_capacity(rendered.len());
+    for (i, p) in rendered.iter().enumerate() {
+        if let Some(s) = sheets.get(i).filter(|s| Path::new(&s.path) == p.as_path()) {
+            srcs.push(CogSource::new(p.clone(), format!("{}:{}", s.scan_id, s.hash), SourceKind::RgbaTiff, s.extent, s.width as usize, s.height as usize, zoom)?);
+        } else {
+            let (w, h, ext) = histopo_core::raster::read_geotiff_bounds(p)?;
+            let id = format!("patch:{}", histopo_core::hash::hash_file(p)?);
+            srcs.push(CogSource::new(p.clone(), id, SourceKind::RgbaTiff, ext, w as usize, h as usize, zoom)?);
+        }
+    }
+    let salt = format!("m{MOSAIC_VERSION}/c{}/g{}", color::COLOR_VERSION, grid::GRID_VERSION);
+    cogwrite::write_cog(&srcs, &cogwrite::WriteParams { zoom, quality: cfg.mosaic.jpeg_quality, salt: &salt, incremental: true }, cog)
 }
 
 /// Per-layer colour report path.
@@ -491,7 +532,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
                 })
                 .collect::<Result<_>>()?
         } else {
-            let max_concurrent = cfg.clip.jobs.clamp(1, to_build.len());
+            let max_concurrent = cfg.clip.effective_jobs().clamp(1, to_build.len());
             let pool = rayon::ThreadPoolBuilder::new().num_threads(max_concurrent).build().context("building mosaic pool")?;
             pool.install(|| {
                 to_build

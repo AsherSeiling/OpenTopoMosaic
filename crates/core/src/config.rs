@@ -192,10 +192,25 @@ impl Default for FetchConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipConfig {
-    /// Parallel gdalwarp processes.
+    /// Parallel gdalwarp processes. 0 (default) = auto: performance cores, RAM-capped
+    /// (see `sys::auto_clip`). Explicit values are used as written.
+    #[serde(default)]
     pub jobs: usize,
-    /// -wo NUM_THREADS per gdalwarp.
+    /// -wo NUM_THREADS per gdalwarp. 0 (default) = auto: logical CPUs / jobs.
+    #[serde(default)]
     pub threads_per_job: usize,
+    /// gdalwarp `-wm` in MiB. Unset: derived when `jobs` is auto, else GDAL's default.
+    #[serde(default)]
+    pub warp_memory_mb: Option<u64>,
+    /// `GDAL_CACHEMAX` (MiB) per gdalwarp. Unset: derived when `jobs` is auto, else the
+    /// runner default (512).
+    #[serde(default)]
+    pub cache_mb: Option<u64>,
+    /// Directory for clip's transient raw warp output (`<id>.raw.tmp.tif`, uncompressed).
+    /// Overridden by env `HISTOPO_SCRATCH`. Unset: the system temp dir when the work dir is
+    /// on another device and has room (`jobs x 2 GB + 4 GB`), else next to the clipped output.
+    #[serde(default)]
+    pub scratch_dir: Option<PathBuf>,
     pub resampling: String,
     /// Vertices per neatline edge.
     pub densify: usize,
@@ -205,16 +220,53 @@ pub struct ClipConfig {
     /// Correct scan distortion from the printed neatline (GCP polynomial in the warp).
     #[serde(default = "default_true")]
     pub distortion: bool,
+    /// Warp engine: "gdal" (default, one `gdalwarp` per sheet) or "rust" (experimental
+    /// in-process bilinear/average warp driven by one `gdaltransform` call; falls back to
+    /// gdalwarp per sheet when it cannot reproduce the gdalwarp call). See docs/specs/clip.md.
+    #[serde(default = "default_warper")]
+    pub warper: String,
+}
+fn default_warper() -> String {
+    "gdal".into()
+}
+impl ClipConfig {
+    /// Effective concurrent clip jobs (explicit value, else auto).
+    pub fn effective_jobs(&self) -> usize {
+        if self.jobs > 0 { self.jobs } else { crate::sys::auto_clip(crate::sys::hardware()).jobs }
+    }
+    /// Effective gdalwarp threads per job (explicit value, else auto for the effective jobs).
+    pub fn effective_threads(&self) -> usize {
+        if self.threads_per_job > 0 {
+            self.threads_per_job
+        } else {
+            match crate::sys::hardware().cpus.checked_div(self.jobs) {
+                Some(t) => t.max(1),
+                None => crate::sys::auto_clip(crate::sys::hardware()).threads_per_job,
+            }
+        }
+    }
+    /// `-wm` in MiB to pass to gdalwarp, if any.
+    pub fn effective_warp_mem_mb(&self) -> Option<u64> {
+        self.warp_memory_mb.or_else(|| (self.jobs == 0).then(|| crate::sys::auto_clip(crate::sys::hardware()).warp_mem_mb))
+    }
+    /// `GDAL_CACHEMAX` in MiB to pass to gdalwarp, if overriding the runner default.
+    pub fn effective_cache_mb(&self) -> Option<u64> {
+        self.cache_mb.or_else(|| (self.jobs == 0).then(|| crate::sys::auto_clip(crate::sys::hardware()).cache_mb))
+    }
 }
 impl Default for ClipConfig {
     fn default() -> Self {
         Self {
-            jobs: 4,
-            threads_per_job: 2,
+            jobs: 0,
+            threads_per_job: 0,
+            warp_memory_mb: None,
+            cache_mb: None,
+            scratch_dir: None,
             resampling: "auto".into(),
             densify: 100,
             upsample_tolerance: 0.10,
             distortion: true,
+            warper: default_warper(),
         }
     }
 }
@@ -243,6 +295,13 @@ pub struct MosaicConfig {
     /// so `combine` delegates zooms to the block COGs' internal overviews + overviewed seam patches.
     #[serde(default)]
     pub combine_external_overviews: bool,
+    /// COG writer: "gdal" (gdal_translate -of COG over the layer VRT) or "rust" (in-process
+    /// pure-Rust GoogleMapsCompatible writer with incremental tile reuse).
+    #[serde(default = "default_writer")]
+    pub writer: String,
+}
+fn default_writer() -> String {
+    "gdal".into()
 }
 fn default_seam_fix_px() -> i64 {
     2
@@ -260,6 +319,7 @@ impl Default for MosaicConfig {
             remove_grid: true,
             remove_red_grid: false,
             combine_external_overviews: false,
+            writer: default_writer(),
         }
     }
 }
@@ -343,6 +403,9 @@ impl Config {
                 }
             }
         }
+        if !matches!(self.clip.warper.as_str(), "gdal" | "rust") {
+            bail!("config: clip.warper must be \"gdal\" or \"rust\" (got {:?})", self.clip.warper);
+        }
         for e in &self.epochs {
             if e.rule == EpochRule::Decade && e.decade.is_none() {
                 bail!("config: epoch {} has rule=decade but no `decade` year", e.name);
@@ -367,6 +430,9 @@ impl Config {
                     }
                 }
             }
+        }
+        if !matches!(self.mosaic.writer.as_str(), "gdal" | "rust") {
+            bail!("config: mosaic.writer must be \"gdal\" or \"rust\"");
         }
         if !(1..=100).contains(&self.mosaic.jpeg_quality) {
             bail!("config: jpeg_quality must be 1..=100");
@@ -406,6 +472,16 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_explicit_values_are_untouched_and_unset_is_auto() {
+        let explicit: ClipConfig = toml::from_str("jobs = 4\nthreads_per_job = 2\nresampling = \"auto\"\ndensify = 100\nupsample_tolerance = 0.1").unwrap();
+        assert_eq!((explicit.effective_jobs(), explicit.effective_threads()), (4, 2));
+        assert_eq!((explicit.effective_warp_mem_mb(), explicit.effective_cache_mb()), (None, None));
+        let auto: ClipConfig = toml::from_str("resampling = \"auto\"\ndensify = 100\nupsample_tolerance = 0.1").unwrap();
+        assert!(auto.effective_jobs() >= 2 && auto.effective_threads() >= 1);
+        assert!(auto.effective_warp_mem_mb().is_some() && auto.effective_cache_mb().is_some());
+    }
 
     pub const SAMPLE: &str = r#"
 work_dir = "~/histopo-work"

@@ -17,7 +17,7 @@ decade covers any region, so only `latest` is built. The engine still supports m
 | fetch | tokio+reqwest parallel resumable downloads, size-checked against Content-Length |
 | clip | one gdalwarp per sheet: neatline cutline (map datum, densified) -> EPSG:3857 ZSTD+alpha at band zoom res, followed by in-memory `33^3` 3D LUT colour calibration, 2D flat-field, optional `grid` removal, and `QaPixelStats` precomputation |
 | qa | collar residue, footprint offset, CRS mismatch, seams, coverage -> qa.json, quarantine |
-| mosaic | seam repair (native RGBA GeoTIFF patches, local surface feathering) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) |
+| mosaic | seam repair (native RGBA GeoTIFF patches, local surface feathering) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) via gdal_translate or, with `mosaic.writer = "rust"`, the pure-Rust `cogwrite` writer (parallel tiles, incremental tile reuse via `<cog>.tiles.json`) |
 | publish | footprints.gpkg + QGIS .qgs (groups per epoch, scale-based band visibility, OSM) |
 | report | PDF statistics report (printpdf): run/stage stats, edition years used vs available, quad map by decade, sheet table |
 | cli | `histopo` binary; stage orchestration, auto-replan on clip/duplicate exclusions, RUN_SUMMARY.md, report PDF after every run, exit codes |
@@ -135,6 +135,7 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
 - Commit after each crate passes `cargo test -p` + clippy `-D warnings`.
 
 ## Machine notes
+`clip.jobs`/`threads_per_job` default to auto (0: perf cores x CPUs/jobs, RAM-capped); `clip.scratch_dir` / env `HISTOPO_SCRATCH` sets where clip's transient raw warp tmp goes (auto: local temp if work dir is on another disk).
 `~/histopo-work` is a symlink to an external APFS drive (moved 2026-11-28; ~1.8 TB free): mount
 it before running. With that space, `blocks.py` keeps clipped sheets by default (`--prune` to drop them).
 `Gdal::detect` prefers a release-build GDAL (Homebrew `/opt/homebrew/bin`, 3.12) over the

@@ -2,6 +2,8 @@
 //! datum, densified) -> EPSG:3857 at the band's web zoom resolution, lossless ZSTD GeoTIFF
 //! with alpha. See docs/specs/clip.md.
 
+pub mod rustwarp;
+
 use anyhow::{anyhow, bail, Context, Result};
 use histopo_core::{color, distortion, geom};
 use histopo_core::hash::hash_json;
@@ -37,6 +39,9 @@ pub struct SheetClipRecord {
     pub seconds: f64,
     pub raw_mb: f64,
     pub out_mb: f64,
+    /// Engine that produced a "done" sheet: "gdal", "rust", or "gdal (rust fallback)".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warper: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,7 +134,13 @@ pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>,
     });
     let dist = (c.distortion && shift.is_none()).then_some(distortion::DISTORTION_VERSION);
     let grid = cfg.mosaic.remove_grid.then_some((histopo_core::grid::GRID_VERSION, cfg.mosaic.remove_red_grid));
-    hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist, grid))
+    let base = hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist, grid));
+    if c.warper == "rust" {
+        // Default ("gdal") hashes stay exactly as before; switching engine re-clips.
+        hash_json(&(base, "rust", rustwarp::RUST_WARP_VERSION))
+    } else {
+        base
+    }
 }
 
 fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
@@ -216,6 +227,7 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
         seconds: 0.0,
         raw_mb: 0.0,
         out_mb: 0.0,
+        warper: None,
     };
     let has_src = src.exists();
     let mut quarantine = None;
@@ -301,8 +313,9 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
             let _ = std::fs::remove_file(f);
         }
         match result {
-            Ok(out_bytes) => {
+            Ok((out_bytes, engine)) => {
                 rec.status = "done".into();
+                rec.warper = Some(engine.into());
                 rec.out_mb = mb(out_bytes);
                 finish_src(ctx, &src);
             }
@@ -385,7 +398,7 @@ fn warp_sheet(
     raw_bytes: u64,
     start: Instant,
     native: f64,
-) -> std::result::Result<u64, WarpError> {
+) -> std::result::Result<(u64, &'static str), WarpError> {
     let id = sheet.scan_id;
     let other = WarpError::Other;
     let cut = geom::cutline_geojson(&sheet.bounds, datum, ctx.cfg.clip.densify).ok_or_else(|| other(anyhow!("no geographic CRS for datum")))?;
@@ -514,53 +527,98 @@ fn warp_sheet(
     let r = format!("{:.12}", zoom_m);
     let has_lut = color_corr.is_some() || color_plane.is_some();
     let use_raw = has_lut || ctx.cfg.mosaic.remove_grid;
-    let warp_target = if use_raw { dir.join(format!("{id}.raw.tmp.tif")) } else { tmp.clone() };
-    if use_raw {
+    let resampling = resampling_for(&ctx.cfg.clip.resampling, native, zoom_m);
+
+    // Optional in-process warp. Any unsupported case or error falls back to gdalwarp below.
+    let mut engine: &'static str = "gdal";
+    let mut rust_buf: Option<(usize, usize, [f64; 4], Vec<u8>)> = None;
+    if ctx.cfg.clip.warper == "rust" {
+        engine = "gdal (rust fallback)";
+        match rust_warp(ctx, sheet, info, datum, &resampling, zoom_m, &input, src, order) {
+            Ok(wd) => {
+                tracing::info!(
+                    sheet = id,
+                    step = wd.stats.grid_step,
+                    err_px = format!("{:.4}", wd.stats.max_err_px),
+                    decode_s = format!("{:.2}", wd.stats.decode_secs),
+                    transform_s = format!("{:.2}", wd.stats.transform_secs),
+                    resample_s = format!("{:.2}", wd.stats.resample_secs),
+                    "rust warp"
+                );
+                engine = "rust";
+                rust_buf = Some((wd.w, wd.h, wd.extent, wd.bsq));
+            }
+            Err(e) => tracing::warn!(sheet = id, "rust warp unavailable, using gdalwarp: {e:#}"),
+        }
+    }
+    let raw_like = use_raw || rust_buf.is_some();
+    let warp_target = if raw_like {
+        match histopo_core::sys::raw_scratch_dir(ctx.cfg.clip.scratch_dir.as_deref(), &ctx.cfg.work_dir(), ctx.cfg.clip.effective_jobs()) {
+            Some(d) => d.join(histopo_core::sys::unique_scratch_name(id)),
+            None => dir.join(format!("{id}.raw.tmp.tif")),
+        }
+    } else {
+        tmp.clone()
+    };
+    if raw_like {
         scratch_files.push(warp_target.clone());
     }
-    let threads_opt = format!("NUM_THREADS={}", ctx.cfg.clip.threads_per_job.max(1));
-    let mut args: Vec<std::ffi::OsString> = vec![
-        os("-overwrite"),
-        os("-q"),
-        os("-of"),
-        os("GTiff"),
-        os("-cutline"),
-        cut_path.as_os_str().into(),
-        os("-crop_to_cutline"),
-        os("-t_srs"),
-        os("EPSG:3857"),
-        os("-tr"),
-        os(&r),
-        os(&r),
-        os("-tap"),
-        os("-r"),
-        os(&resampling_for(&ctx.cfg.clip.resampling, native, zoom_m)),
-        os("-dstalpha"),
-        os("-multi"),
-        os("-wo"),
-        os(&threads_opt),
-        os("-co"),
-        os(if use_raw { "COMPRESS=NONE" } else { "COMPRESS=ZSTD" }),
-        os("-co"),
-        os("TILED=YES"),
-        os("-co"),
-        os("BIGTIFF=IF_SAFER"),
-    ];
-    if !use_raw {
-        args.extend([os("-co"), os("PREDICTOR=2")]);
+    let threads_opt = format!("NUM_THREADS={}", ctx.cfg.clip.effective_threads().max(1));
+    if rust_buf.is_none() {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            os("-overwrite"),
+            os("-q"),
+            os("-of"),
+            os("GTiff"),
+            os("-cutline"),
+            cut_path.as_os_str().into(),
+            os("-crop_to_cutline"),
+            os("-t_srs"),
+            os("EPSG:3857"),
+            os("-tr"),
+            os(&r),
+            os(&r),
+            os("-tap"),
+            os("-r"),
+            os(&resampling),
+            os("-dstalpha"),
+            os("-multi"),
+            os("-wo"),
+            os(&threads_opt),
+            os("-co"),
+            os(if use_raw { "COMPRESS=NONE" } else { "COMPRESS=ZSTD" }),
+            os("-co"),
+            os("TILED=YES"),
+            os("-co"),
+            os("BIGTIFF=IF_SAFER"),
+        ];
+        if !use_raw {
+            args.extend([os("-co"), os("PREDICTOR=2")]);
+        }
+        if let Some(wm) = ctx.cfg.clip.effective_warp_mem_mb() {
+            args.extend([os("-wm"), os(&wm.to_string())]);
+        }
+        if let Some(cm) = ctx.cfg.clip.effective_cache_mb() {
+            args.extend([os("--config"), os("GDAL_CACHEMAX"), os(&cm.to_string())]);
+        }
+        args.extend([input.as_os_str().into(), warp_target.as_os_str().into()]);
+        if order > 0 {
+            args.splice(0..0, [os("-order"), os(&order.to_string())]);
+        }
+        ctx.gdal.run("gdalwarp", &args).map_err(WarpError::Warp)?;
     }
-    args.extend([input.as_os_str().into(), warp_target.as_os_str().into()]);
-    if order > 0 {
-        args.splice(0..0, [os("-order"), os(&order.to_string())]);
-    }
-    ctx.gdal.run("gdalwarp", &args).map_err(WarpError::Warp)?;
     let mut qa_stats = None;
     let mut grid_rec = None;
     let mut known_bounds: Option<(u64, u64, [f64; 4])> = None;
-    if use_raw {
+    if raw_like {
         let mut handled_in_mem = false;
         let mut wrote_zstd_directly = false;
-        if let Ok((bw, bh, ext, mut bsq)) = histopo_core::raster::read_rgba_bsq_and_bounds(&warp_target) {
+        let from_rust = rust_buf.is_some();
+        let readback = match rust_buf.take() {
+            Some(b) => Ok(b),
+            None => histopo_core::raster::read_rgba_bsq_and_bounds(&warp_target),
+        };
+        if let Ok((bw, bh, ext, mut bsq)) = readback {
             handled_in_mem = true;
             if has_lut {
                 let lut = color_corr.as_ref().map(|c| c.build_lut());
@@ -610,7 +668,7 @@ fn warp_sheet(
             if histopo_core::raster::write_rgba_bsq_tiled_zstd_geotiff(&tmp, bw, bh, &bsq, ext).is_ok() {
                 wrote_zstd_directly = true;
                 known_bounds = Some((bw as u64, bh as u64, ext));
-            } else if has_lut || grid_changed {
+            } else if has_lut || grid_changed || from_rust {
                 histopo_core::raster::write_rgba_bsq_geotiff_compressed(&warp_target, bw, bh, &bsq, ext, false)
                     .map_err(|e| other(e.context("writing calibrated/cleaned raster")))?;
             }
@@ -688,7 +746,59 @@ fn warp_sheet(
         grid: grid_rec,
     };
     write_json(&ctx.layout.clipped_meta(band, id), &sidecar).map_err(other)?;
-    Ok(out_bytes)
+    Ok((out_bytes, engine))
+}
+
+/// Try the in-process warp for one sheet. `Err` = unsupported or failed; the caller runs gdalwarp.
+#[allow(clippy::too_many_arguments)]
+fn rust_warp(
+    ctx: &Ctx,
+    sheet: &Sheet,
+    info: &serde_json::Value,
+    datum: &Datum,
+    resampling: &str,
+    res: f64,
+    transform_src: &Path,
+    pixel_src: &Path,
+    order: u8,
+) -> Result<rustwarp::Warped> {
+    let kernel = rustwarp::Kernel::parse(resampling).ok_or_else(|| anyhow!("resampling '{resampling}' is not implemented in the rust warp"))?;
+    if is_paletted(info) {
+        bail!("paletted source");
+    }
+    let bands = info.get("bands").and_then(|b| b.as_array()).ok_or_else(|| anyhow!("no band info"))?;
+    if bands.len() != 3 {
+        bail!("{} bands (rust warp needs 3)", bands.len());
+    }
+    for b in bands {
+        if b.get("type").and_then(|t| t.as_str()) != Some("Byte") {
+            bail!("non-Byte band");
+        }
+        if b.get("noDataValue").is_some() {
+            bail!("source has a NoData value");
+        }
+        if let Some(flags) = b.pointer("/mask/flags").and_then(|f| f.as_array()) {
+            if flags.iter().any(|f| f.as_str() != Some("ALL_VALID")) {
+                bail!("source has a mask band");
+            }
+        }
+    }
+    let size: Vec<usize> = info.get("size").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
+    if size.len() != 2 {
+        bail!("no raster size");
+    }
+    rustwarp::warp(&rustwarp::Params {
+        gdal: ctx.gdal,
+        transform_src,
+        pixel_src,
+        order,
+        bounds: &sheet.bounds,
+        datum,
+        densify: ctx.cfg.clip.densify,
+        res,
+        kernel,
+        src_size: (size[0], size[1]),
+    })
 }
 
 /// Resolve `clip.resampling`. "auto": bilinear when the target pixel is close to native
@@ -757,7 +867,7 @@ pub fn run_clip_streaming(
     arrivals: Option<Arrivals>,
 ) -> Result<ClipReport> {
     let start = Instant::now();
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(cfg.clip.jobs.max(1)).build().context("building rayon pool")?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(cfg.clip.effective_jobs().max(1)).build().context("building rayon pool")?;
 
     let mut quarantine = Quarantine::load(layout);
     quarantine.clear_stage("clip");

@@ -270,8 +270,9 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
 }
 
 /// Compose `[xoff..xoff+xs, yoff..yoff+ys]` directly from plain GeoTIFF inputs via `tiff` window
-/// decoding when every input overlapping the window is a north-up `-tap`-aligned RGBA TIFF.
-fn read_window_direct(sources: &[(PathBuf, [f64; 4])], gt: [f64; 6], xoff: i64, yoff: i64, xs: i64, ys: i64) -> Option<Vec<u8>> {
+/// decoding when every input overlapping the window is a north-up `-tap`-aligned RGBA TIFF, or (with
+/// `cog`) a mosaic GoogleMapsCompatible JPEG COG decoded by `crate::cog::read_rgba_window`.
+fn read_window_direct(sources: &[(PathBuf, [f64; 4])], cog: bool, gt: [f64; 6], xoff: i64, yoff: i64, xs: i64, ys: i64) -> Option<Vec<u8>> {
     if sources.is_empty() || gt[1] <= 0.0 || gt[5] >= 0.0 || xs <= 0 || ys <= 0 {
         return None;
     }
@@ -307,7 +308,11 @@ fn read_window_direct(sources: &[(PathBuf, [f64; 4])], gt: [f64; 6], xoff: i64, 
         if dx0 + cw > rw || dy0 + ch > rh {
             return None;
         }
-        let sub = histopo_core::raster::read_rgba_window_bsq(src, sx0 as usize, sy0 as usize, cw, ch).ok()?;
+        let sub = if cog {
+            crate::cog::read_rgba_window(src, sx0 as i64, sy0 as i64, cw, ch).ok()?
+        } else {
+            histopo_core::raster::read_rgba_window_bsq(src, sx0 as usize, sy0 as usize, cw, ch).ok()?
+        };
         let sn = cw * ch;
         for yy in 0..ch {
             for xx in 0..cw {
@@ -355,6 +360,41 @@ pub fn process_with_sources(
     dir: &Path,
     internal_mask: bool,
 ) -> Result<Seam> {
+    process_inner(gdal, vrt, sources, false, size, gt, seam, fix_px, dir, internal_mask)
+}
+
+/// Like `process_with_sources`, but `sources` are mosaic block COGs (GoogleMapsCompatible JPEG +
+/// internal mask, `(path, [minx, miny, maxx, maxy])`) in the order they were given to `gdalbuildvrt`
+/// (later = on top). Windows are decoded in-process; the seam patch is written in-process too, so
+/// a cross-block seam spawns no GDAL process. Falls back to `gdal_translate` for the window read
+/// when a source does not line up with the layer grid.
+#[allow(clippy::too_many_arguments)]
+pub fn process_with_cog_sources(
+    gdal: &Gdal,
+    vrt: &Path,
+    cogs: &[(PathBuf, [f64; 4])],
+    size: (i64, i64),
+    gt: [f64; 6],
+    seam: SeamGeom,
+    fix_px: i64,
+    dir: &Path,
+) -> Result<Seam> {
+    process_inner(gdal, vrt, cogs, true, size, gt, seam, fix_px, dir, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_inner(
+    gdal: &Gdal,
+    vrt: &Path,
+    sources: &[(PathBuf, [f64; 4])],
+    cog_sources: bool,
+    size: (i64, i64),
+    gt: [f64; 6],
+    seam: SeamGeom,
+    fix_px: i64,
+    dir: &Path,
+    internal_mask: bool,
+) -> Result<Seam> {
     let (a, b, orient, p0, p1) = seam;
     let to_px = |p: [f64; 2]| ((p[0] - gt[0]) / gt[1], (p[1] - gt[3]) / gt[5]);
     let (q0, q1) = (to_px(p0), to_px(p1));
@@ -371,7 +411,7 @@ pub fn process_with_sources(
     std::fs::create_dir_all(dir)?;
     let stem = dir.join(format!("seam_{a}_{b}"));
     let bin = stem.with_extension("bin");
-    let raw = if let Some(buf) = read_window_direct(sources, gt, xoff, yoff, xs, ys) {
+    let raw = if let Some(buf) = read_window_direct(sources, cog_sources, gt, xoff, yoff, xs, ys) {
         buf
     } else {
         let srcwin: Vec<String> = [xoff, yoff, xs, ys].iter().map(|v| v.to_string()).collect();
@@ -420,20 +460,10 @@ pub fn process_with_sources(
     let lry = uly + rh as f64 * gt[5];
     let tif = if internal_mask { stem.with_extension("m.tif") } else { stem.with_extension("tif") };
     if internal_mask {
-        std::fs::write(&bin, bytes)?;
-        let hdr_txt = format!(
-            "ENVI\nsamples = {rw}\nlines = {rh}\nbands = 4\nheader offset = 0\nfile type = ENVI Standard\ndata type = 1\ninterleave = bsq\nbyte order = 0\n"
-        );
-        std::fs::write(stem.with_extension("hdr"), hdr_txt)?;
-        let base_args = ["-q", "-of", "GTiff", "-co", "COMPRESS=ZSTD", "-b", "1", "-b", "2", "-b", "3", "-mask", "4", "-a_srs", "EPSG:3857"];
-        let ullr: [std::ffi::OsString; 5] = ["-a_ullr".into(), format!("{ulx:.9}").into(), format!("{uly:.9}").into(), format!("{lrx:.9}").into(), format!("{lry:.9}").into()];
-        let args: Vec<std::ffi::OsString> = base_args
-            .into_iter()
-            .map(Into::into)
-            .chain(ullr)
-            .chain([bin.as_os_str().to_owned(), tif.as_os_str().to_owned()])
-            .collect();
-        gdal.run("gdal_translate", &args).with_context(|| format!("writing seam patch {a}/{b}"))?;
+        // 3-band RGB + internal 1-bit mask + internal overviews, written in-process (GDAL's
+        // translate + `gdaladdo -r average 2 4 8 16 32` equivalent).
+        histopo_core::raster::write_rgb_mask_overviews_geotiff(&tif, rw, rh, &bytes, [ulx, lry, lrx, uly], &[2, 4, 8, 16, 32])
+            .with_context(|| format!("writing seam patch {a}/{b}"))?;
         cleanup(&stem);
     } else {
         histopo_core::raster::write_rgba_bsq_geotiff(&tif, rw, rh, &bytes, [ulx, lry, lrx, uly])

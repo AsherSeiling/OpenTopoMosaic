@@ -239,6 +239,56 @@ pub fn read_band_u8(path: &Path, band_1based: usize) -> Result<(usize, usize, Ve
     Ok((w, h, out))
 }
 
+/// Read an entire 8-bit 3-band RGB (or JPEG-YCbCr) TIFF as interleaved `R,G,B` bytes
+/// (`3 * w * h`). Chunk rows (tile rows / strips) are decoded in parallel with one `tiff`
+/// decoder per task. Errors on anything else (gray, RGBA, planar, 16-bit) so callers can fall
+/// back to GDAL.
+pub fn read_rgb_u8_interleaved(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
+    use rayon::prelude::*;
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+    let (w, h) = dec.dimensions()?;
+    let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
+    anyhow::ensure!(spp == 3, "{} is not a 3-band 8-bit TIFF", path.display());
+    check_chunky(&mut dec)?;
+    let (w, h) = (w as usize, h as usize);
+    anyhow::ensure!(w > 0 && h > 0, "empty TIFF {}", path.display());
+    let (cw, ch) = dec.chunk_dimensions();
+    let (cw, ch) = (cw as usize, ch as usize);
+    anyhow::ensure!(cw > 0 && ch > 0, "zero TIFF chunk size");
+    drop(dec);
+    let tiles_x = w.div_ceil(cw);
+    let mut out = vec![0u8; 3 * w * h];
+    out.par_chunks_mut(3 * w * ch).enumerate().try_for_each(|(ty, band)| -> Result<()> {
+        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+        let rows = band.len() / (3 * w);
+        for tx in 0..tiles_x {
+            let idx = (ty * tiles_x + tx) as u32;
+            let (dw, dh) = dec.chunk_data_dimensions(idx);
+            let (dw, dh) = (dw as usize, (dh as usize).min(rows));
+            let DecodingResult::U8(chunk) = dec.read_chunk(idx)? else {
+                bail!("non-u8 chunk in {}", path.display());
+            };
+            anyhow::ensure!(chunk.len() >= dw * dh * 3, "short TIFF chunk");
+            let x0 = tx * cw;
+            for ly in 0..dh {
+                let src = &chunk[ly * dw * 3..(ly + 1) * dw * 3];
+                let dst = &mut band[(ly * w + x0) * 3..(ly * w + x0 + dw) * 3];
+                if is_ycbcr {
+                    for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0) {
+                        *d = ycbcr_to_rgb(s[0], s[1], s[2]);
+                    }
+                } else {
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok((w, h, out))
+}
+
 /// Read dimensions and north-up GeoTIFF extent `[west, south, east, north]` directly from
 /// TIFF header tags (`ModelPixelScaleTag` + `ModelTiepointTag`), avoiding a `gdalinfo` spawn.
 pub fn read_geotiff_bounds(path: &Path) -> Result<(u32, u32, [f64; 4])> {
@@ -627,6 +677,9 @@ pub fn write_rgba_bsq_geotiff_compressed(path: &Path, w: usize, h: usize, bsq: &
     Ok(())
 }
 
+/// ZSTD level for intermediate clipped tiles (lossless; see `bench_zstd_levels`).
+pub const CLIP_TILE_ZSTD_LEVEL: i32 = 1;
+
 /// Write an EPSG:3857 256x256 tiled ZSTD (`COMPRESS=ZSTD`, `PREDICTOR=2`) RGBA GeoTIFF directly
 /// from an in-memory band-sequential `[R | G | B | A]` buffer using parallel tile compression,
 /// bypassing intermediate uncompressed disk writes and `gdal_translate`.
@@ -683,7 +736,7 @@ pub fn write_rgba_bsq_tiled_zstd_geotiff(path: &Path, w: usize, h: usize, bsq: &
                     full_row[i] = full_row[i].wrapping_sub(full_row[i - 4]);
                 }
             }
-            zstd::bulk::compress(&tile, 3).map_err(anyhow::Error::from)
+            zstd::bulk::compress(&tile, CLIP_TILE_ZSTD_LEVEL).map_err(anyhow::Error::from)
         })
         .collect::<Result<_>>()?;
 
@@ -784,6 +837,258 @@ pub fn write_rgba_bsq_tiled_zstd_geotiff(path: &Path, w: usize, h: usize, bsq: &
         out.write_all(t)?;
     }
     out.flush()?;
+    Ok(())
+}
+
+/// One resolution level of a masked RGB raster: three 8-bit colour planes + 0/255 validity.
+struct MaskedLevel {
+    w: usize,
+    h: usize,
+    rgb: [Vec<u8>; 3],
+    alpha: Vec<u8>,
+}
+
+/// Per-axis footprint of destination index `d` over a source axis of `sn` samples when `dn`
+/// destination samples cover it: `(first source index, weights of the contiguous run)`.
+/// Fractional overlap weights, exactly like GDAL's average resampler.
+fn axis_footprint(d: usize, sn: usize, dn: usize) -> (usize, Vec<f64>) {
+    let ratio = sn as f64 / dn as f64;
+    let (lo, hi) = (d as f64 * ratio, (d + 1) as f64 * ratio);
+    let i0 = (lo + 1e-10).floor() as usize;
+    let i1 = ((hi - 1e-10).ceil() as usize).min(sn);
+    let weights = (i0..i1).map(|i| ((i + 1) as f64).min(hi) - (i as f64).max(lo)).collect();
+    (i0, weights)
+}
+
+/// `gdaladdo -r average` on a dataset with a per-dataset mask, one level: valid source pixels
+/// only, weighted by footprint overlap, rounded half up; the output is valid wherever any valid
+/// source pixel contributes (this is also what GDAL stores in the mask overview).
+fn downsample_masked(src: &MaskedLevel, dw: usize, dh: usize) -> MaskedLevel {
+    let cols: Vec<(usize, Vec<f64>)> = (0..dw).map(|x| axis_footprint(x, src.w, dw)).collect();
+    let rows: Vec<(usize, Vec<f64>)> = (0..dh).map(|y| axis_footprint(y, src.h, dh)).collect();
+    let mut out = MaskedLevel { w: dw, h: dh, rgb: [vec![0; dw * dh], vec![0; dw * dh], vec![0; dw * dh]], alpha: vec![0; dw * dh] };
+    for (y, (sy0, wy)) in rows.iter().enumerate() {
+        for (x, (sx0, wx)) in cols.iter().enumerate() {
+            let (mut sw, mut acc) = (0.0f64, [0.0f64; 3]);
+            for (j, &wyj) in wy.iter().enumerate() {
+                let row = (sy0 + j) * src.w;
+                for (i, &wxi) in wx.iter().enumerate() {
+                    let si = row + sx0 + i;
+                    if src.alpha[si] != 0 {
+                        let wgt = wxi * wyj;
+                        sw += wgt;
+                        for (a, plane) in acc.iter_mut().zip(&src.rgb) {
+                            *a += wgt * plane[si] as f64;
+                        }
+                    }
+                }
+            }
+            if sw > 0.0 {
+                let o = y * dw + x;
+                out.alpha[o] = 255;
+                for k in 0..3 {
+                    out.rgb[k][o] = (acc[k] / sw + 0.5).floor().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Write a masked 3-band RGB GeoTIFF the way `gdal_translate -b 1 -b 2 -b 3 -mask 4` followed by
+/// `gdaladdo -r average <factors>` would, but in-process: EPSG:3857, pixel-interleaved ZSTD
+/// (Predictor 2) tiles, a 1-bit Deflate internal transparency mask, and internal overviews
+/// (`factors`, each from the previous level, sizes `ceil(w/f)`), each with its own mask overview.
+/// IFD order as GDAL writes it: full image, full mask, image overviews, mask overviews.
+/// `bsq` = `[R | G | B | A]` planes (A > 0 = valid); `extent` = `[minx, miny, maxx, maxy]`.
+pub fn write_rgb_mask_overviews_geotiff(path: &Path, w: usize, h: usize, bsq: &[u8], extent: [f64; 4], factors: &[usize]) -> Result<()> {
+    use rayon::prelude::*;
+    use std::io::{Read, Write};
+
+    anyhow::ensure!(w > 0 && h > 0, "empty GeoTIFF dimensions {w}x{h}");
+    let n = w * h;
+    anyhow::ensure!(bsq.len() >= 4 * n, "short BSQ RGBA buffer for {w}x{h}");
+    let rx = (extent[2] - extent[0]) / w as f64;
+    let ry = (extent[3] - extent[1]) / h as f64;
+    anyhow::ensure!(rx > 0.0 && ry > 0.0, "invalid extent {extent:?}");
+
+    let base = MaskedLevel {
+        w,
+        h,
+        rgb: [bsq[..n].to_vec(), bsq[n..2 * n].to_vec(), bsq[2 * n..3 * n].to_vec()],
+        alpha: bsq[3 * n..4 * n].iter().map(|&a| if a > 0 { 255 } else { 0 }).collect(),
+    };
+    let mut levels = vec![base];
+    for &f in factors {
+        let (dw, dh) = (w.div_ceil(f).max(1), h.div_ceil(f).max(1));
+        let next = downsample_masked(levels.last().unwrap(), dw, dh);
+        levels.push(next);
+    }
+
+    /// (tag, TIFF type, count, little-endian value bytes)
+    type Ent = (u16, u16, u32, Vec<u8>);
+    fn short(tag: u16, v: u16) -> Ent {
+        (tag, 3, 1, v.to_le_bytes().to_vec())
+    }
+    fn long(tag: u16, v: u32) -> Ent {
+        (tag, 4, 1, v.to_le_bytes().to_vec())
+    }
+    fn longs(tag: u16, vals: &[u32]) -> Ent {
+        (tag, 4, vals.len() as u32, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+    fn doubles(tag: u16, vals: &[f64]) -> Ent {
+        (tag, 12, vals.len() as u32, vals.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
+    // Compressed tiles of one level: (image tiles, mask tiles, tile size).
+    #[allow(clippy::type_complexity)]
+    let encode = |lv: &MaskedLevel, tile: usize| -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+        let (tx, ty) = (lv.w.div_ceil(tile), lv.h.div_ceil(tile));
+        let rb = tile * 3;
+        let rbits = tile / 8;
+        let enc: Vec<(Vec<u8>, Vec<u8>)> = (0..tx * ty)
+            .into_par_iter()
+            .map(|t| -> Result<(Vec<u8>, Vec<u8>)> {
+                let (x0, y0) = ((t % tx) * tile, (t / tx) * tile);
+                let (dw, dh) = ((lv.w - x0).min(tile), (lv.h - y0).min(tile));
+                let mut img = vec![0u8; tile * rb];
+                let mut bits = vec![0u8; tile * rbits];
+                for ly in 0..dh {
+                    let si = (y0 + ly) * lv.w + x0;
+                    let dst = &mut img[ly * rb..ly * rb + dw * 3];
+                    for (lx, px) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        px[0] = lv.rgb[0][si + lx];
+                        px[1] = lv.rgb[1][si + lx];
+                        px[2] = lv.rgb[2][si + lx];
+                        if lv.alpha[si + lx] != 0 {
+                            bits[ly * rbits + lx / 8] |= 0x80 >> (lx % 8);
+                        }
+                    }
+                    let row = &mut img[ly * rb..(ly + 1) * rb];
+                    for i in (3..rb).rev() {
+                        row[i] = row[i].wrapping_sub(row[i - 3]);
+                    }
+                }
+                let mut z = flate2::read::ZlibEncoder::new(&bits[..], flate2::Compression::new(6));
+                let mut mask = Vec::new();
+                z.read_to_end(&mut mask)?;
+                Ok((zstd::bulk::compress(&img, 3)?, mask))
+            })
+            .collect::<Result<_>>()?;
+        Ok(enc.into_iter().unzip())
+    };
+
+    // Build every IFD: (entries, tile payloads).
+    let mut ifds: Vec<(Vec<Ent>, Vec<Vec<u8>>)> = Vec::new();
+    let mut mask_ifds: Vec<(Vec<Ent>, Vec<Vec<u8>>)> = Vec::new();
+    for (i, lv) in levels.iter().enumerate() {
+        let tile = if i == 0 { 256 } else { 128 };
+        let (img_tiles, mask_tiles) = encode(lv, tile)?;
+        let mut e: Vec<Ent> = Vec::new();
+        if i > 0 {
+            e.push(long(254, 1));
+        }
+        e.push(long(256, lv.w as u32));
+        e.push(long(257, lv.h as u32));
+        e.push((258, 3, 3, [8u16, 8, 8].iter().flat_map(|v| v.to_le_bytes()).collect()));
+        e.push(short(259, 50000));
+        e.push(short(262, 2));
+        e.push(short(277, 3));
+        e.push(short(284, 1));
+        e.push(short(317, 2));
+        e.push(long(322, tile as u32));
+        e.push(long(323, tile as u32));
+        e.push(longs(324, &vec![0; img_tiles.len()]));
+        e.push(longs(325, &vec![0; img_tiles.len()]));
+        e.push(short(339, 1));
+        if i == 0 {
+            e.push(doubles(33550, &[rx, ry, 0.0]));
+            e.push(doubles(33922, &[0.0, 0.0, 0.0, extent[0], extent[3], 0.0]));
+            e.push((34735, 3, 16, [1u16, 1, 0, 3, 1024, 0, 1, 1, 1025, 0, 1, 1, 3072, 0, 1, 3857].iter().flat_map(|v| v.to_le_bytes()).collect()));
+        }
+        let mut m: Vec<Ent> = vec![long(254, if i == 0 { 4 } else { 5 }), long(256, lv.w as u32), long(257, lv.h as u32), short(258, 1), short(259, 8), short(262, 4), short(277, 1), short(284, 1)];
+        m.push(long(322, tile as u32));
+        m.push(long(323, tile as u32));
+        m.push(longs(324, &vec![0; mask_tiles.len()]));
+        m.push(longs(325, &vec![0; mask_tiles.len()]));
+        ifds.push((e, img_tiles));
+        mask_ifds.push((m, mask_tiles));
+    }
+    // GDAL order: full image, full mask, image overviews, mask overviews.
+    let mut order: Vec<(Vec<Ent>, Vec<Vec<u8>>)> = Vec::new();
+    let mut ifds = ifds.into_iter();
+    let mut mask_ifds = mask_ifds.into_iter();
+    order.push(ifds.next().unwrap());
+    order.push(mask_ifds.next().unwrap());
+    order.extend(ifds);
+    order.extend(mask_ifds);
+
+    let mut buf: Vec<u8> = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
+    let last = order.len() - 1;
+    for (k, (mut ents, tiles)) in order.into_iter().enumerate() {
+        ents.sort_by_key(|e| e.0);
+        let ifd_start = buf.len();
+        anyhow::ensure!(ifd_start.is_multiple_of(2), "odd IFD offset");
+        let table = 2 + 12 * ents.len() + 4;
+        // external values (> 4 bytes), 8-aligned, after the table; tile payloads after those
+        let mut cursor = ifd_start + table;
+        let mut ext_pos: Vec<Option<usize>> = Vec::new();
+        for e in &ents {
+            if e.3.len() > 4 {
+                cursor = cursor.div_ceil(8) * 8;
+                ext_pos.push(Some(cursor));
+                cursor += e.3.len();
+            } else {
+                ext_pos.push(None);
+            }
+        }
+        let mut tile_pos = cursor;
+        let mut offs: Vec<u32> = Vec::with_capacity(tiles.len());
+        let mut cnts: Vec<u32> = Vec::with_capacity(tiles.len());
+        for t in &tiles {
+            offs.push(u32::try_from(tile_pos).context("patch exceeds ClassicTIFF 4GB")?);
+            cnts.push(t.len() as u32);
+            tile_pos += t.len();
+        }
+        for e in ents.iter_mut() {
+            match e.0 {
+                324 => e.3 = offs.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                325 => e.3 = cnts.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                _ => {}
+            }
+        }
+        buf.extend_from_slice(&(ents.len() as u16).to_le_bytes());
+        for (e, pos) in ents.iter().zip(&ext_pos) {
+            buf.extend_from_slice(&e.0.to_le_bytes());
+            buf.extend_from_slice(&e.1.to_le_bytes());
+            buf.extend_from_slice(&e.2.to_le_bytes());
+            match pos {
+                Some(p) => buf.extend_from_slice(&(*p as u32).to_le_bytes()),
+                None => {
+                    let mut v = e.3.clone();
+                    v.resize(4, 0);
+                    buf.extend_from_slice(&v);
+                }
+            }
+        }
+        let next = if k == last { 0u32 } else { u32::try_from(tile_pos.div_ceil(2) * 2)? };
+        buf.extend_from_slice(&next.to_le_bytes());
+        for (e, pos) in ents.iter().zip(&ext_pos) {
+            if let Some(p) = pos {
+                buf.resize(*p, 0);
+                buf.extend_from_slice(&e.3);
+            }
+        }
+        for t in &tiles {
+            buf.extend_from_slice(t);
+        }
+        if !buf.len().is_multiple_of(2) {
+            buf.push(0);
+        }
+    }
+    let mut f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(&buf)?;
+    f.flush()?;
     Ok(())
 }
 
@@ -1022,6 +1327,65 @@ mod tests {
             let bands = info["bands"].as_array().unwrap();
             assert_eq!(bands.len(), 4);
             assert_eq!(bands[3]["colorInterpretation"].as_str(), Some("Alpha"));
+        }
+    }
+
+    /// Micro-benchmark: `cargo test -p histopo-core --release bench_zstd_levels -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_zstd_levels() {
+        const TILE: usize = 256;
+        let row_bytes = TILE * 4;
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut tiles: Vec<Vec<u8>> = Vec::new();
+        for t in 0..256usize {
+            let mut tile = vec![0u8; TILE * row_bytes];
+            let wood = t % 3 == 0;
+            for y in 0..TILE {
+                for x in 0..TILE {
+                    let mut px = [255u8, 255, 255, 255];
+                    // woodland patches (blob-ish via low-frequency test)
+                    if wood && ((x / 40 + y / 56) % 3 != 1) {
+                        px = [236, 245, 233, 255];
+                    }
+                    // thin dark contour/road lines
+                    if (y * 7 + x * 3 + t * 5) % 61 < 2 || (x + 13 * t) % 97 == 0 {
+                        px = [35, 31, 32, 255];
+                    }
+                    for v in px.iter_mut().take(3) {
+                        let n = (rnd() % 7) as i32 - 3;
+                        *v = (*v as i32 + n).clamp(0, 255) as u8;
+                    }
+                    tile[y * row_bytes + x * 4..y * row_bytes + x * 4 + 4].copy_from_slice(&px);
+                }
+                let row = &mut tile[y * row_bytes..(y + 1) * row_bytes];
+                for i in (4..row_bytes).rev() {
+                    row[i] = row[i].wrapping_sub(row[i - 4]);
+                }
+            }
+            tiles.push(tile);
+        }
+        let raw: usize = tiles.iter().map(Vec::len).sum();
+        println!("level  MB/s   ratio  size_vs_L3");
+        let mut base = 0usize;
+        for level in [3, 1, 2, 3] {
+            let t0 = std::time::Instant::now();
+            let mut total = 0usize;
+            for _ in 0..3 {
+                total = tiles.iter().map(|t| zstd::bulk::compress(t, level).unwrap().len()).sum();
+            }
+            let secs = t0.elapsed().as_secs_f64() / 3.0;
+            if level == 3 && base == 0 {
+                base = total;
+                continue; // warm-up pass
+            }
+            println!("{level:>5} {:>6.0} {:>6.2} {:>8.3}", raw as f64 / 1e6 / secs, raw as f64 / total as f64, total as f64 / base as f64);
         }
     }
 

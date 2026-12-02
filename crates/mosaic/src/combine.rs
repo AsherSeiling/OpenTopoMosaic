@@ -96,30 +96,41 @@ pub fn combine_layer_with(
     let dir = vrt_dir.join(format!("cross_seams_{epoch}_{band}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
+    // Block COGs as in-process window sources (same order as the VRT list). Any block that is
+    // not a mosaic COG on the layer's grid disables the direct path (gdal_translate fallback).
+    // HISTOPO_COMBINE_NO_DIRECT=1 forces the gdal_translate window read (debug / parity checks).
+    let no_direct = std::env::var_os("HISTOPO_COMBINE_NO_DIRECT").is_some_and(|v| v != "0");
+    let cog_sources: Vec<(PathBuf, [f64; 4])> = cogs
+        .iter()
+        .filter(|_| !no_direct)
+        .map(|p| {
+            let (w, h, ext) = crate::cog::cog_extent(p).ok()?;
+            let (rx, ry) = ((ext[2] - ext[0]) / w as f64, (ext[3] - ext[1]) / h as f64);
+            let same = |a: f64, b: f64| ((a - b) / b).abs() < 1e-9;
+            (same(rx, gt[1]) && same(ry, -gt[5])).then(|| (p.clone(), ext))
+        })
+        .collect::<Option<_>>()
+        .unwrap_or_default();
     let results: Vec<seams::Seam> = cross
         .par_iter()
-        .filter_map(|s| match seams::process_with(gdal, &vrt, size, gt, *s, fix_px, &dir, true) {
-            Ok(r) => Some(r),
-            Err(e) => {
-                tracing::warn!(a = s.0, b = s.1, "cross-block seam not processed: {e:#}");
-                None
+        .filter_map(|s| {
+            let r = if cog_sources.is_empty() {
+                seams::process_with(gdal, &vrt, size, gt, *s, fix_px, &dir, true)
+            } else {
+                seams::process_with_cog_sources(gdal, &vrt, &cog_sources, size, gt, *s, fix_px, &dir)
+            };
+            match r {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    tracing::warn!(a = s.0, b = s.1, "cross-block seam not processed: {e:#}");
+                    None
+                }
             }
         })
         .collect();
-    // Patches are written directly as 3-band + internal mask by process_with(..., true);
-    // add internal overviews when building a virtual-overview VRT.
-    let patches: Vec<PathBuf> = results
-        .par_iter()
-        .filter_map(|r| r.patch.as_ref())
-        .map(|p| -> Result<PathBuf> {
-            let dst = PathBuf::from(p);
-            if !external_overviews {
-                let ovr_args: Vec<std::ffi::OsString> = ["-q", "-r", "average"].iter().map(Into::into).chain([dst.as_os_str().to_owned()]).chain(["2", "4", "8", "16", "32"].iter().map(Into::into)).collect();
-                let _ = gdal.run("gdaladdo", &ovr_args);
-            }
-            Ok(dst)
-        })
-        .collect::<Result<_>>()?;
+    // Patches are written in-process as 3-band + internal mask + internal overviews
+    // (2 4 8 16 32), so no gdaladdo pass is needed.
+    let patches: Vec<PathBuf> = results.iter().filter_map(|r| r.patch.as_ref()).map(PathBuf::from).collect();
     if !patches.is_empty() {
         let mut all = cogs.clone();
         all.extend(patches.iter().cloned());
@@ -138,7 +149,7 @@ pub fn combine_layer_with(
 }
 
 /// Bump when the overview recipe changes so `combine` rebuilds the external overviews.
-pub const OVR_VERSION: u32 = 2;
+pub const OVR_VERSION: u32 = 3;
 
 /// Overview levels (factors of 2) until the longer side is at most 256 px.
 pub fn overview_levels(w: i64, h: i64) -> Vec<i64> {
@@ -183,8 +194,13 @@ fn ensure_vrt_overview_list(gdal: &Gdal, vrt: &Path) -> Result<()> {
     let hash_path = PathBuf::from(format!("{}.ovr.hash", vrt.display()));
     let _ = std::fs::remove_file(&ovr);
     let _ = std::fs::remove_file(&hash_path);
-    let info = gdal.info_json(vrt)?;
-    let (w, h) = (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0));
+    let (w, h) = match crate::vrt_size_and_gt(vrt) {
+        Ok((size, _)) => size,
+        Err(_) => {
+            let info = gdal.info_json(vrt)?;
+            (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0))
+        }
+    };
     let levels = overview_levels(w, h);
     if levels.is_empty() {
         return Ok(());
@@ -198,8 +214,8 @@ fn ensure_vrt_overview_list(gdal: &Gdal, vrt: &Path) -> Result<()> {
 /// External overviews (`<vrt>.ovr`) built from the final combined VRT, i.e. after the
 /// cross-block seam patches are layered on top, so zoomed-out views show the repaired seams
 /// instead of each block COG's own (pre-repair) internal overviews. Average resampling, JPEG at
-/// the COG quality. Skipped when the VRT text and every input's size/mtime are unchanged.
-fn build_overviews(gdal: &Gdal, vrt: &Path, inputs: &[PathBuf], jpeg_quality: u8) -> Result<()> {
+/// the COG quality (written in-process by `ovrwrite`; `gdaladdo` on error or `HISTOPO_OVR_GDAL=1`). Skipped when the VRT text and every input's size/mtime are unchanged.
+pub fn build_overviews(gdal: &Gdal, vrt: &Path, inputs: &[PathBuf], jpeg_quality: u8) -> Result<()> {
     let stamp_of = |p: &Path| -> (String, u64, u64) {
         let m = std::fs::metadata(p).ok();
         let len = m.as_ref().map_or(0, |m| m.len());
@@ -211,7 +227,8 @@ fn build_overviews(gdal: &Gdal, vrt: &Path, inputs: &[PathBuf], jpeg_quality: u8
     };
     let text = std::fs::read_to_string(vrt)?;
     let stamps: Vec<_> = inputs.iter().map(|p| stamp_of(p)).collect();
-    let hash = histopo_core::hash::hash_json(&(OVR_VERSION, jpeg_quality, &text, &stamps));
+    let force_gdal = std::env::var_os("HISTOPO_OVR_GDAL").is_some_and(|v| v != "0");
+    let hash = histopo_core::hash::hash_json(&(OVR_VERSION, jpeg_quality, force_gdal, &text, &stamps));
     let ovr = PathBuf::from(format!("{}.ovr", vrt.display()));
     let hash_path = PathBuf::from(format!("{}.ovr.hash", vrt.display()));
     if ovr.exists() && std::fs::read_to_string(&hash_path).is_ok_and(|h| h.trim() == hash) {
@@ -220,15 +237,39 @@ fn build_overviews(gdal: &Gdal, vrt: &Path, inputs: &[PathBuf], jpeg_quality: u8
     }
     let _ = std::fs::remove_file(&ovr);
     let _ = std::fs::remove_file(&hash_path);
-    let info = gdal.info_json(vrt)?;
-    let (w, h) = (
-        info["size"][0].as_i64().unwrap_or(0),
-        info["size"][1].as_i64().unwrap_or(0),
-    );
+    let (w, h) = match crate::vrt_size_and_gt(vrt) {
+        Ok((size, _)) => size,
+        Err(_) => {
+            let info = gdal.info_json(vrt)?;
+            (info["size"][0].as_i64().unwrap_or(0), info["size"][1].as_i64().unwrap_or(0))
+        }
+    };
     let levels = overview_levels(w, h);
     if levels.is_empty() {
         return Ok(());
     }
+    if !force_gdal {
+        let t0 = std::time::Instant::now();
+        match crate::ovrwrite::write_ovr(vrt, inputs, jpeg_quality, levels.len(), &ovr) {
+            Ok(st) => {
+                tracing::info!(vrt = %vrt.display(), levels = st.levels, tiles = st.tiles, sparse = st.tiles_sparse, bytes = st.bytes, bigtiff = st.bigtiff, secs = t0.elapsed().as_secs_f64(), "overviews written (rust)");
+                std::fs::write(&hash_path, hash)?;
+                return Ok(());
+            }
+            Err(e) => {
+                tracing::warn!("Rust overview writer failed ({e:#}); falling back to gdaladdo");
+                let _ = std::fs::remove_file(&ovr);
+            }
+        }
+    }
+    gdaladdo_overviews(gdal, vrt, jpeg_quality, &levels)?;
+    std::fs::write(&hash_path, hash)?;
+    Ok(())
+}
+
+/// The reference external-overview build: one `gdaladdo -ro -r average` over the whole VRT.
+pub fn gdaladdo_overviews(gdal: &Gdal, vrt: &Path, jpeg_quality: u8, levels: &[i64]) -> Result<()> {
+    let ovr = PathBuf::from(format!("{}.ovr", vrt.display()));
     let q = jpeg_quality.to_string();
     let mut args: Vec<std::ffi::OsString> = [
         "-q",
@@ -263,7 +304,6 @@ fn build_overviews(gdal: &Gdal, vrt: &Path, inputs: &[PathBuf], jpeg_quality: u8
         let _ = std::fs::remove_file(&ovr);
         return Err(e).with_context(|| format!("gdaladdo {}", vrt.display()));
     }
-    std::fs::write(&hash_path, hash)?;
     Ok(())
 }
 

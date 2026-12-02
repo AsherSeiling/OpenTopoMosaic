@@ -128,10 +128,19 @@ impl Gdal {
         }
         let t0 = Instant::now();
         let mut child = cmd.spawn().with_context(|| format!("spawning {tool} (is GDAL on PATH?)"))?;
-        if let Some(input) = stdin {
-            child.stdin.take().unwrap().write_all(input.as_bytes())?;
-        }
+        // Feed stdin from a thread: a large batch (e.g. 100k points) would otherwise deadlock
+        // once the tool's stdout pipe fills while we are still writing.
+        let feeder = stdin.map(|input| {
+            let mut si = child.stdin.take().unwrap();
+            let data = input.to_owned();
+            std::thread::spawn(move || {
+                let _ = si.write_all(data.as_bytes());
+            })
+        });
         let out = child.wait_with_output()?;
+        if let Some(t) = feeder {
+            let _ = t.join();
+        }
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr);
         let secs = t0.elapsed().as_secs_f64();

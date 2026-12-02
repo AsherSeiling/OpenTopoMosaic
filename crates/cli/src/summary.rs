@@ -131,7 +131,7 @@ pub fn render(cfg: &Config, layout: &Layout, run: &Value, wall: f64) -> String {
             "- clip: {} sheets, **{:.1} s/quad** (gdalwarp, {} parallel), raw {:.1} MB/quad -> clipped {:.1} MB/quad, stage {:.1} s",
             clipped.len(),
             secs / n,
-            cfg.clip.jobs,
+            cfg.clip.effective_jobs(),
             raw / n,
             out / n,
             f(&clip["seconds"])

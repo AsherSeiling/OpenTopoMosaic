@@ -1432,7 +1432,7 @@ fn stage_fetch_clip(ctx: &mut Ctx, resume: bool) -> Result<((usize, String, f64)
     std::fs::create_dir_all(layout.downloads_dir())?;
 
     let (tx, rx) = std::sync::mpsc::channel();
-    let backlog = histopo_fetch::Backlog::new(cfg.fetch.max_pending.max(cfg.clip.jobs));
+    let backlog = histopo_fetch::Backlog::new(cfg.fetch.max_pending.max(cfg.clip.effective_jobs()));
     let fetch_cfg = cfg.fetch.clone();
     let fb = backlog.clone();
     let fetcher = std::thread::spawn(move || {

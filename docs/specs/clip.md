@@ -87,6 +87,19 @@ pub fn run_clip(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrid
    - Remove scratch files for the sheet.
 4. Counters + per-sheet seconds/raw_mb/out_mb in the report.
 
+## Parallelism and scratch (config `[clip]`)
+- `jobs` / `threads_per_job`: 0 or unset = auto (`core::sys::auto_clip`): jobs = performance cores
+  (`hw.perflevel0.physicalcpu`, else logical CPUs), min 2, capped at RAM/4 GiB; threads_per_job =
+  logical CPUs / jobs (min 1). Auto also sets `-wm` and `--config GDAL_CACHEMAX` to a quarter of
+  a job's share of 50% RAM each (wm 64..1024 MiB, cache 512..2048 MiB). M3 / 16 GB: 4 jobs x 2
+  threads, wm 512, cache 512. Explicit `jobs` keeps GDAL defaults unless `warp_memory_mb` /
+  `cache_mb` are set; explicit values are never altered.
+- `scratch_dir` (env `HISTOPO_SCRATCH` wins): where the uncompressed `<pid>-<seq>-<id>.raw.tmp.tif`
+  goes. Unset: system temp dir if the work dir is on another device and temp free space exceeds
+  `jobs x 2 GB + 4 GB`, else beside the clipped output. Always removed after the sheet; stale
+  files >24 h are purged on first use. Chosen location is logged once per run.
+- Intermediate clipped tiles use ZSTD level `raster::CLIP_TILE_ZSTD_LEVEL` (1; lossless).
+
 ## Reuse hash
 `input_hash` = core::hash::hash_json of (CLIP_VERSION const = 1, scan_id, band, bounds, catalog
 datum string, densify, resampling, shift).
@@ -136,3 +149,51 @@ and in the clip input hash (versions + standard).
 - Raw YCbCr JPEG TIFF chunks (`ColorType::YCbCr(8)`) are decoded and converted in Rust inside `raster::{read_band_boxes_u8, sample_rgb_full_grid_u8, sample_rgb_window_u8}`, avoiding `gdal_translate -of ENVI` full-sheet decompressions for distortion and colour sampling.
 - Intermediate `_rgb.vrt` / `_shift.vrt` steps reuse source `info` metadata instead of spawning extra `gdalinfo` subprocesses.
 - For standard warps (`use_raw`), `clip` decodes `.raw.tmp.tif` once (`raster::read_rgba_bsq_and_bounds`), applies the 2D flat-field + `33x33x33` LUT, runs `grid::process_bsq_in_place` (`mosaic.remove_grid`, `GRID_VERSION = 3`), computes `QaPixelStats` (`core::model::analyze_rgba_bsq`), and writes the final 256×256 tiled ZSTD (`PREDICTOR=2`) EPSG:3857 RGBA GeoTIFF directly in parallel from RAM (`raster::write_rgba_bsq_tiled_zstd_geotiff`), bypassing both the intermediate uncompressed TIFF write and final `gdal_translate -co COMPRESS=ZSTD`.
+
+## Optional Rust warp (`clip.warper = "rust"`, default `"gdal"`)
+Experimental, off by default: replaces the one `gdalwarp` per sheet with an in-process warp
+(`crates/clip/src/rustwarp.rs`), feeding the RGBA BSQ buffer straight into the existing post-warp
+steps (flat-field, 3D LUT, QA stats, grid removal, tiled ZSTD) without writing/reading
+`.raw.tmp.tif`. Switching the engine changes the reuse hash (`input_hash` wraps the usual hash with
+`"rust"` + `RUST_WARP_VERSION`; the default `gdal` hash is unchanged). Each `SheetClipRecord`
+gets `warper`: `"gdal"`, `"rust"` or `"gdal (rust fallback)"`.
+
+How it reproduces the gdalwarp call:
+- **Output window**: cutline ring (`densified_ring`, coordinates rounded to the 9 decimals written
+  to the GeoJSON) -> EPSG:3857 with `geom::transform_points` (PROJ, NADCON5), envelope snapped
+  as `-tap` does (`floor(min/R + 1e-10)`, `ceil(max/R - 1e-10)`, size `(int)((max-min+R/2)/R)`).
+  Size and geotransform were identical to gdalwarp on every tested case.
+- **Coordinates**: ONE `gdaltransform -i -t_srs EPSG:3857 [-order n] <dataset>` per sheet (dataset =
+  source, `_shift.vrt` or `_gcp.vrt`; the same one gdalwarp would read). Input: a node grid every
+  16 target px (+ edges), 3 check points in each of <= 400 cells, and the cutline vertices. Output
+  = source pixel/line. Pixels are mapped by bilinear interpolation between nodes; if any check point
+  is off by more than `MAX_ERR_PX` (0.05 px, tighter than gdalwarp's own `-et 0.125`) the grid is
+  refined to 8 then 4 px (one more call), else the sheet falls back. All datum shifts and GCP
+  polynomials stay in PROJ/GDAL.
+- **Kernels** (pixel-centre conventions as GDAL): bilinear = `GWKBilinearResample4Sample`
+  (4 taps, weights renormalised over valid taps; GDAL keeps this formula across the whole `auto`
+  range, target/native <= 1.2, verified); stronger downsampling with an explicit `bilinear` falls back;
+  `average` = area-weighted over the bounding box of the target pixel's UL/LR corners in source
+  space. Output = `(v + 0.5)` clamped to u8. Source pixels are decoded in Rust
+  (`raster::read_rgb_u8_interleaved`, tile rows in parallel, YCbCr -> RGB).
+- **Cutline**: gdalwarp rasterises the cutline in SOURCE pixel space (centre rule, left-open /
+  right-closed, scanline `lo <= y < hi`), uses it as a per-source-pixel density, writes a target
+  pixel only when the source pixel containing its sample point is inside, and leaves outside
+  pixels out of all kernel weights (no collar bleed). `rustwarp::SrcMask` does the same with the
+  cutline vertices mapped to source pixels by the same `gdaltransform` call. Target pixels outside
+  get RGB 0 / alpha 0.
+- **Fallback to gdalwarp (warning logged)**: resampling other than `bilinear`/`average`; paletted
+  or non-3-band / non-Byte / NoData / masked sources; pixel decode error (planar, 16-bit, ...);
+  `gdaltransform` failure; interpolation error > 0.05 px at 4 px spacing; cutline reaching outside
+  the scan (gdalwarp would intersect the crop window with the source footprint); decoded size
+  different from the georeferenced dataset.
+
+Parity (synthetic 3000-4000 px JPEG-YCbCr NAD27/NAD83 UTM scans, tests in
+`crates/clip/tests/rustwarp.rs`, run with `--nocapture`; `HISTOPO_TEST_ET0=1` adds the exact
+`gdalwarp -et 0` reference): against `gdalwarp -et 0` the Rust output has the same grid,
+<= 1 alpha pixel different, interior RGB mean |d| = 0.0000 (max 1). Default gdalwarp itself is off
+the exact transform by 0.4-0.8 mean |d| (its approximate transformer: one-signed chord error
+<= 0.125 px along each row), so default-vs-rust shows that floor; ZERO alpha mismatches occur away
+from the cutline edge. Remaining source-level difference: libjpeg vs `tiff`/zune YCbCr chroma
+upsampling (mean 0.12 per sample on the raw decode, max 5). Not adopted as default until compared on
+real HTMC scans.

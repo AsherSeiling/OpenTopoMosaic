@@ -54,11 +54,6 @@ fn rel_asset_path(out_dir: &Path, asset: &Path) -> Option<String> {
 /// and spatially-indexed `editions.fgb` in EPSG:4326) for every published layer in `plan`.
 pub fn export_web(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, out_dir: &Path) -> Result<WebExportReport> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating web dir {}", out_dir.display()))?;
-    let scratch = layout.scratch_dir();
-    std::fs::create_dir_all(&scratch)?;
-    let gpkg = scratch.join("web_editions.gpkg");
-    let _ = std::fs::remove_file(&gpkg);
-
     let mut target_layers: Vec<_> = plan.layers.iter().filter(|l| l.publish).collect();
     if target_layers.is_empty() {
         target_layers = plan.layers.iter().collect();
@@ -147,40 +142,16 @@ pub fn export_web(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, out_d
         let _ = std::fs::remove_file(p);
     }
 
-    let mut first = true;
-    for (epsg, feats) in groups.into_iter().filter(|(_, v)| !v.is_empty()) {
-        let src = scratch.join(format!("web_editions_{epsg}.geojson"));
-        let fc = json!({
-            "type": "FeatureCollection",
-            "crs": { "type": "name", "properties": { "name": format!("EPSG:{epsg}") } },
-            "features": feats
-        });
-        std::fs::write(&src, serde_json::to_vec(&fc)?)?;
-        let mut args: Vec<String> = vec!["-f".into(), "GPKG".into()];
-        if !first {
-            args.extend(["-update".into(), "-append".into()]);
-        }
-        args.extend(["-s_srs", &format!("EPSG:{epsg}"), "-t_srs", "EPSG:4326", "-nln", "editions", "-nlt", "POLYGON"].map(String::from));
-        args.push(gpkg.display().to_string());
-        args.push(src.display().to_string());
-        gdal.run("ogr2ogr", &args).with_context(|| format!("web editions EPSG:{epsg} -> GPKG"))?;
-        let _ = std::fs::remove_file(&src);
-        first = false;
-    }
-
+    // gdaltransform per datum group, editions.geojson straight from Rust (RFC 7946: EPSG:4326, no
+    // crs member), then ONE ogr2ogr for the FlatGeobuf.
+    let (features, _) = crate::reproject_groups(gdal, groups, 4326)?;
+    let fc = json!({ "type": "FeatureCollection", "name": "editions", "features": features });
+    std::fs::write(&geojson_path, serde_json::to_vec(&fc)?).context("writing editions.geojson")?;
     gdal.run(
         "ogr2ogr",
-        &["-f", "GeoJSON", &geojson_path.display().to_string(), &gpkg.display().to_string(), "editions"],
-    )
-    .context("writing editions.geojson")?;
-
-    gdal.run(
-        "ogr2ogr",
-        &["-f", "FlatGeobuf", &fgb_path.display().to_string(), &gpkg.display().to_string(), "editions"],
+        &["-f", "FlatGeobuf", "-a_srs", "EPSG:4326", "-nln", "editions", &fgb_path.display().to_string(), &geojson_path.display().to_string()],
     )
     .context("writing editions.fgb")?;
-
-    let _ = std::fs::remove_file(&gpkg);
 
     let manifest = json!({
         "aoi": cfg.aoi.name,

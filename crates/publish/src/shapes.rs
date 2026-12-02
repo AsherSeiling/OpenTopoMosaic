@@ -36,29 +36,19 @@ fn write_zip(gdal: &Gdal, layout: &Layout, name: &str, geom_type: &str, groups: 
     std::fs::create_dir_all(&dir)?;
     let scratch = layout.scratch_dir();
     std::fs::create_dir_all(&scratch)?;
-    let gpkg = scratch.join(format!("{name}.gpkg"));
-    let _ = std::fs::remove_file(&gpkg);
-    let mut first = true;
-    for (epsg, feats) in groups.into_iter().filter(|(_, v)| !v.is_empty()) {
-        let src = scratch.join(format!("{name}_{epsg}.geojson"));
-        let fc = json!({"type": "FeatureCollection", "crs": {"type": "name", "properties": {"name": format!("EPSG:{epsg}")}}, "features": feats});
-        std::fs::write(&src, serde_json::to_vec(&fc)?)?;
-        let mut args: Vec<String> = vec!["-f".into(), "GPKG".into()];
-        if !first {
-            args.extend(["-update".into(), "-append".into()]);
-        }
-        args.extend(["-s_srs", &format!("EPSG:{epsg}"), "-t_srs", "EPSG:4269", "-nln", name, "-nlt", geom_type].map(String::from));
-        args.push(gpkg.display().to_string());
-        args.push(src.display().to_string());
-        gdal.run("ogr2ogr", &args).with_context(|| format!("{name}: EPSG:{epsg} -> GPKG"))?;
-        let _ = std::fs::remove_file(&src);
-        first = false;
-    }
+    // gdaltransform per datum group -> one GeoJSON in EPSG:4269 -> ONE ogr2ogr straight to the zip.
+    let (features, _) = crate::reproject_groups(gdal, groups, 4269)?;
+    let src = scratch.join(format!("{name}.geojson"));
+    std::fs::write(&src, serde_json::to_vec(&json!({"type": "FeatureCollection", "features": features}))?)?;
     let zip = dir.join(format!("{name}.shp.zip"));
     let _ = std::fs::remove_file(&zip);
-    let args: Vec<String> = ["-f", "ESRI Shapefile", "-lco", "ENCODING=UTF-8", "-nln", name].map(String::from).into_iter().chain([zip.display().to_string(), gpkg.display().to_string()]).collect();
-    gdal.run("ogr2ogr", &args).with_context(|| format!("{name}: GPKG -> shapefile zip"))?;
-    let _ = std::fs::remove_file(&gpkg);
+    let args: Vec<String> = ["-f", "ESRI Shapefile", "-a_srs", "EPSG:4269", "-nlt", geom_type, "-lco", "ENCODING=UTF-8", "-nln", name]
+        .map(String::from)
+        .into_iter()
+        .chain([zip.display().to_string(), src.display().to_string()])
+        .collect();
+    gdal.run("ogr2ogr", &args).with_context(|| format!("{name}: GeoJSON -> shapefile zip"))?;
+    let _ = std::fs::remove_file(&src);
     Ok(Some(zip))
 }
 

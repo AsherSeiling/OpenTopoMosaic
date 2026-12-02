@@ -14,6 +14,7 @@ pub mod overrides;
 pub mod paths;
 pub mod raster;
 pub mod report;
+pub mod sys;
 
 pub use config::{BandConfig, Config, DecadePolicy, EpochConfig, EpochRule};
 pub use gdal::Gdal;

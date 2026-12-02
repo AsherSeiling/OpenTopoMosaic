@@ -245,7 +245,7 @@ fn load_sidecar(layout: &Layout, plan: &Plan, id: u64) -> Option<ClippedSheet> {
 }
 
 fn pool(cfg: &Config) -> Result<rayon::ThreadPool> {
-    Ok(rayon::ThreadPoolBuilder::new().num_threads(cfg.clip.jobs.max(1)).build()?)
+    Ok(rayon::ThreadPoolBuilder::new().num_threads(cfg.clip.effective_jobs().max(1)).build()?)
 }
 
 struct SeamJob<'a> {

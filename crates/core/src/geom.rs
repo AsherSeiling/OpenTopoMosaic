@@ -1,6 +1,29 @@
 //! Small geometry helpers (no datum transforms here — GDAL/PROJ does those).
 
 use crate::model::{Bounds, Datum};
+use crate::Gdal;
+use anyhow::Result;
+
+/// Reproject `pts` (traditional x/y = lon/lat or easting/northing order) from `src` to `dst`
+/// (e.g. `"EPSG:4267"`) with ONE `gdaltransform -output_xy` process (15 significant digits:
+/// ~1e-13 deg / ~1e-8 m at Web-Mercator scale). Returns the input unchanged when `src == dst`
+/// or `pts` is empty, without spawning anything.
+pub fn transform_points(gdal: &Gdal, src: &str, dst: &str, pts: &[[f64; 2]]) -> Result<Vec<[f64; 2]>> {
+    if src == dst || pts.is_empty() {
+        return Ok(pts.to_vec());
+    }
+    let input: String = pts.iter().map(|p| format!("{} {}\n", p[0], p[1])).collect();
+    let out = gdal.run_stdin("gdaltransform", &["-s_srs", src, "-t_srs", dst, "-output_xy"], Some(&input))?;
+    let v: Vec<[f64; 2]> = out
+        .lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace().filter_map(|t| t.parse::<f64>().ok());
+            Some([it.next()?, it.next()?])
+        })
+        .collect();
+    anyhow::ensure!(v.len() == pts.len(), "gdaltransform {src}->{dst} returned {} of {} points", v.len(), pts.len());
+    Ok(v)
+}
 
 /// Resolution (m/px) of Web-Mercator zoom level `z` with 256 px tiles.
 pub fn zoom_res(z: u8) -> f64 {

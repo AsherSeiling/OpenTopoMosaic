@@ -14,7 +14,9 @@ sha2.workspace = true
 hex.workspace = true
 tiff.workspace = true
 zstd.workspace = true
+flate2.workspace = true
 rayon.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

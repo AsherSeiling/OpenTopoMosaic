@@ -93,3 +93,14 @@ seams}.shp.zip` in EPSG:4269 (GeoJSON -> ogr2ogr ESRI Shapefile .shp.zip).
 - `editions.geojson` & `editions.fgb` (EPSG:4326, spatially indexed FlatGeobuf + GeoJSON per `(epoch, sheet)` polygon with `scan_id`, `name`, `state`, `year`, `imprint`, `epoch`, `band`, `west/south/east/north`, `pmtiles`, `raster`, `url`).
 - `manifest.json`: AOI bbox, index paths, and per-layer metadata + relative PMTiles/COG paths.
 - `index.html` (`web_viewer.html`): standalone MapLibre GL + PMTiles viewer with viewport-synced "In-View Editions" selection box (checkboxes + z-order ↑/↓ controls + hover highlight), year slider (`all`, `<=`, `==`, and `nearest` + age bias), and click-popup inspector.
+
+## Batched reprojection (fewer GDAL spawns)
+Vector writers no longer append one `ogr2ogr -s_srs/-t_srs` per datum group into a scratch GPKG.
+`reproject_groups` (lib.rs) reprojects every vertex with one `geom::transform_points`
+(`gdaltransform -output_xy`, 15 significant digits, traditional lon/lat axis order, skipped when
+src == dst) per source CRS, then ONE `ogr2ogr` writes the final format with `-a_srs`:
+`write_zip` (shapefile zip, was N+1 spawns), `write_footprints` (GPKG with the same OGRSQL CASTs,
+was N; also returns the 3857 extent so `run_publish` no longer runs `ogrinfo`), `export_web`
+(`editions.geojson` written from Rust, RFC 7946 EPSG:4326 with no `crs`, then one ogr2ogr to FGB; was N+2).
+`tests/reproject.rs` compares against `tests/fixtures/reproject_old.json` (captured from the old
+implementation) and asserts the spawn counts. `merge_vectors`/`publish_combined` are unchanged.

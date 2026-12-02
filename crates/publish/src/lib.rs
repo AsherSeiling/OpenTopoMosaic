@@ -37,6 +37,12 @@ const FOOTPRINT_LAYER: &str = "footprints";
 
 /// Write `layout.footprints_gpkg()` (layer "footprints", EPSG:3857), one polygon per plan sheet.
 pub fn write_footprints(gdal: &Gdal, layout: &Layout, plan: &Plan) -> Result<usize> {
+    write_footprints_with_extent(gdal, layout, plan).map(|(n, _)| n)
+}
+
+/// As [`write_footprints`], also returning the EPSG:3857 extent `[xmin, ymin, xmax, ymax]` of all
+/// footprint vertices (computed from the reprojected coordinates, no `ogrinfo` needed).
+pub fn write_footprints_with_extent(gdal: &Gdal, layout: &Layout, plan: &Plan) -> Result<(usize, Option<[f64; 4]>)> {
     let quarantine = Quarantine::load(layout);
     let scratch = layout.scratch_dir();
     std::fs::create_dir_all(&scratch)?;
@@ -85,41 +91,75 @@ pub fn write_footprints(gdal: &Gdal, layout: &Layout, plan: &Plan) -> Result<usi
         }));
     }
 
-    let mut total = 0usize;
-    let mut first = true;
-    for (epsg, features) in groups {
-        total += features.len();
-        let fc = serde_json::json!({
-            "type": "FeatureCollection",
-            "crs": { "type": "name", "properties": { "name": format!("EPSG:{epsg}") } },
-            "features": features,
-        });
-        let src = scratch.join(format!("footprints_{epsg}.geojson"));
-        std::fs::write(&src, serde_json::to_vec(&fc)?)?;
-        let stem = src.file_stem().unwrap().to_string_lossy().to_string();
-        let sql = format!(
-            "SELECT CAST(scan_id AS bigint) AS scan_id, CAST(map_name AS character(254)) AS map_name, \
-             CAST(edition AS integer) AS edition, CAST(imprint AS integer) AS imprint, \
-             CAST(scale AS integer) AS scale, CAST(band AS character(32)) AS band, \
-             CAST(epochs AS character(254)) AS epochs, CAST(quarantined AS integer) AS quarantined, \
-             CAST(geotiff_url AS character(254)) AS geotiff_url FROM \"{stem}\""
-        );
-        let mut args: Vec<String> = vec!["-f".into(), "GPKG".into()];
-        if !first {
-            args.push("-update".into());
-            args.push("-append".into());
+    let total: usize = groups.values().map(Vec::len).sum();
+    // One gdaltransform per datum group (none for groups already in 3857), then ONE ogr2ogr.
+    let (features, extent) = reproject_groups(gdal, groups, 3857)?;
+    let fc = serde_json::json!({ "type": "FeatureCollection", "features": features });
+    let src = scratch.join(format!("{FOOTPRINT_LAYER}.geojson"));
+    std::fs::write(&src, serde_json::to_vec(&fc)?)?;
+    let sql = format!(
+        "SELECT CAST(scan_id AS bigint) AS scan_id, CAST(map_name AS character(254)) AS map_name, \
+         CAST(edition AS integer) AS edition, CAST(imprint AS integer) AS imprint, \
+         CAST(scale AS integer) AS scale, CAST(band AS character(32)) AS band, \
+         CAST(epochs AS character(254)) AS epochs, CAST(quarantined AS integer) AS quarantined, \
+         CAST(geotiff_url AS character(254)) AS geotiff_url FROM \"{FOOTPRINT_LAYER}\""
+    );
+    let mut args: Vec<String> = vec!["-f".into(), "GPKG".into()];
+    args.extend(["-a_srs", "EPSG:3857", "-nln", FOOTPRINT_LAYER, "-dialect", "OGRSQL", "-sql", &sql].map(String::from));
+    args.push(dst.display().to_string());
+    args.push(src.display().to_string());
+    gdal.run("ogr2ogr", &args).context("writing footprints")?;
+    let _ = std::fs::remove_file(&src);
+    Ok((total, extent))
+}
+
+fn collect_geom_coords(v: &serde_json::Value, out: &mut Vec<[f64; 2]>) {
+    if let Some(a) = v.as_array() {
+        if a.len() >= 2 && a[0].is_number() && a[1].is_number() {
+            out.push([a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)]);
+        } else {
+            a.iter().for_each(|x| collect_geom_coords(x, out));
         }
-        args.extend(
-            ["-t_srs", "EPSG:3857", "-s_srs", &format!("EPSG:{epsg}"), "-nln", FOOTPRINT_LAYER, "-dialect", "OGRSQL", "-sql", &sql]
-                .map(String::from),
-        );
-        args.push(dst.display().to_string());
-        args.push(src.display().to_string());
-        gdal.run("ogr2ogr", &args).with_context(|| format!("writing footprints for EPSG:{epsg}"))?;
-        first = false;
-        let _ = std::fs::remove_file(&src);
     }
-    Ok(total)
+}
+
+fn replace_geom_coords(v: &mut serde_json::Value, it: &mut std::slice::Iter<'_, [f64; 2]>) {
+    if let Some(a) = v.as_array_mut() {
+        if a.len() >= 2 && a[0].is_number() && a[1].is_number() {
+            if let Some(p) = it.next() {
+                a[0] = serde_json::json!(p[0]);
+                a[1] = serde_json::json!(p[1]);
+            }
+        } else {
+            a.iter_mut().for_each(|x| replace_geom_coords(x, it));
+        }
+    }
+}
+
+/// Reproject every feature geometry of `groups` (keyed by source EPSG) to `EPSG:<dst_epsg>` with one
+/// `gdaltransform` process per non-identical source CRS, returning the features (group order, then
+/// feature order) plus the `[xmin, ymin, xmax, ymax]` of all output vertices. Output FeatureCollections
+/// carry no `crs` member: the caller assigns the CRS (`-a_srs`) when converting.
+pub(crate) fn reproject_groups(gdal: &Gdal, groups: BTreeMap<u32, Vec<serde_json::Value>>, dst_epsg: u32) -> Result<(Vec<serde_json::Value>, Option<[f64; 4]>)> {
+    let dst = format!("EPSG:{dst_epsg}");
+    let mut out = Vec::new();
+    let mut ext = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for (epsg, mut feats) in groups {
+        let mut pts = Vec::new();
+        for f in &feats {
+            collect_geom_coords(&f["geometry"]["coordinates"], &mut pts);
+        }
+        let t = geom::transform_points(gdal, &format!("EPSG:{epsg}"), &dst, &pts).with_context(|| format!("reprojecting EPSG:{epsg} -> {dst}"))?;
+        for p in &t {
+            ext = [ext[0].min(p[0]), ext[1].min(p[1]), ext[2].max(p[0]), ext[3].max(p[1])];
+        }
+        let mut it = t.iter();
+        for f in feats.iter_mut() {
+            replace_geom_coords(&mut f["geometry"]["coordinates"], &mut it);
+        }
+        out.extend(feats);
+    }
+    Ok((out, ext[0].is_finite().then_some(ext)))
 }
 
 // ---------------------------------------------------------------------------
@@ -394,9 +434,10 @@ pub fn run_publish(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> R
         }
     }
 
-    let n = write_footprints(gdal, layout, plan)?;
+    let (n, fp_extent) = write_footprints_with_extent(gdal, layout, plan)?;
     let gpkg = layout.footprints_gpkg();
-    let extent = extent_of_footprints(gdal, &gpkg)
+    let extent = fp_extent
+        .or_else(|| extent_of_footprints(gdal, &gpkg))
         .or_else(|| extent_of_aoi(gdal, &layout.aoi_geojson()))
         .unwrap_or([-20037508.34, -20037508.34, 20037508.34, 20037508.34]);
 

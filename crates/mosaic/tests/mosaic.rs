@@ -246,3 +246,24 @@ fn combine_uses_virtual_overviews_without_vrt_ovr() {
     let vrt_xml = std::fs::read_to_string(vrt).unwrap();
     assert!(vrt_xml.contains("<OverviewList"), "VRT should contain <OverviewList>");
 }
+
+#[test]
+fn build_layer_rust_writer_matches_gdal_writer() {
+    let (gdal, _d, layout, a, b) = setup();
+    let (_, gcog) = build_layer(&gdal, &cfg(), &layout, "latest", "24k", &[a.clone(), b.clone()]).unwrap();
+    let ginfo = gdal.info_json(&gcog).unwrap();
+    let mut rc = cfg();
+    rc.mosaic.writer = "rust".into();
+    let (_, rcog) = build_layer(&gdal, &rc, &layout, "latest", "24k", &[a.clone(), b.clone()]).unwrap();
+    let rinfo = gdal.info_json(&rcog).unwrap();
+    assert_eq!(ginfo["size"], rinfo["size"]);
+    assert_eq!(ginfo["bands"].as_array().unwrap().len(), rinfo["bands"].as_array().unwrap().len());
+    assert!(histopo_mosaic::cogwrite::tiles_sidecar_path(&rcog).exists());
+    let t: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(layout.report("timing_latest_24k")).unwrap()).unwrap();
+    assert_eq!(t["cog_writer"], "rust");
+    assert_eq!(t["cog_tiles_reused"], 0);
+    // second build: everything reused
+    build_layer(&gdal, &rc, &layout, "latest", "24k", &[a, b]).unwrap();
+    let t: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(layout.report("timing_latest_24k")).unwrap()).unwrap();
+    assert_eq!(t["cog_tiles_reused"], t["cog_tiles_total"]);
+}
