@@ -47,7 +47,7 @@ source "$HOME/.cargo/env"
 
 ### Optional Tools
 - **QGIS** (to inspect generated `.qgs` projects and `footprints.gpkg`)
-- **`numpy`** (`pip install numpy`) — only required for `scripts/align_check.py`. The core CLI, `scripts/gui.sh`, `scripts/blocks.py`, `scripts/years.py`, and `scripts/bench_compare.py` need only Python 3's standard library.
+- **`numpy` + optional `opencv-python`** (`pip install numpy opencv-python`) — only needed for `scripts/align_check.py` (when `cv2` is installed, correlation runs ~18× faster via OpenCV; `--jobs N` runs sheets concurrently). The core CLI, `scripts/gui.sh`, `scripts/blocks.py`, `scripts/years.py`, and `scripts/bench_compare.py` need only Python 3's standard library.
 
 ---
 

@@ -46,6 +46,10 @@ pub struct Excluded { pub scan_id: u64, pub reason: String }
 /// Build the plan. `candidates` = catalog rows intersecting the AOI bbox (any scale).
 pub fn build_plan(cfg: &Config, aoi: &aoi::Aoi, candidates: &[Sheet], overrides: &Overrides)
     -> Result<(Plan, CoverageReport)>;
+/// Variant accepting cached `woodland` pixel-share map for duplicate-edition tie-breaking;
+/// computes multiple `(epoch, band)` layers concurrently via `rayon`.
+pub fn build_plan_with(cfg: &Config, aoi: &aoi::Aoi, candidates: &[Sheet], overrides: &Overrides, woodland: &std::collections::HashMap<u64, f64>)
+    -> Result<(Plan, CoverageReport)>;
 ```
 
 ## Rules

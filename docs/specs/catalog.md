@@ -80,6 +80,7 @@ Use `reqwest::blocking` with a generic User-Agent `histopo/0.1` (no personal inf
   (`meta.schema_version`).
 - `CREATE VIRTUAL TABLE sheets_rtree USING rtree(id, minx, maxx, miny, maxy)` (id = scan_id).
   rusqlite `bundled` includes RTREE.
+- `CREATE INDEX IF NOT EXISTS idx_sheets_state_scale ON sheets(state, scale)` speeds up state/scale startup filtering; `ingest_csv` uses `tx.prepare_cached` directly on CSV slices without per-row heap `Sheet`/`String` allocations.
 - `meta(key TEXT PRIMARY KEY, value TEXT)` — `last_sync` = SyncReport JSON.
 
 ## Row mapping / edge cases

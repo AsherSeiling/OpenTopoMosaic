@@ -111,7 +111,7 @@ For full macOS/Linux setup instructions, troubleshooting, and storage guidance, 
 | **Rust** (stable, 2021 edition) | `cargo build --release` |
 | **GDAL ≥ 3.6** (CLI tools) | `gdalinfo`, `gdal_translate`, `gdalwarp`, `gdalbuildvrt`, `gdaladdo`, `ogr2ogr`. A **release build** is strongly recommended: on macOS Homebrew GDAL (`/opt/homebrew/bin`) is 5–13× faster than a MacPorts debug build for LUT/COG work. |
 | **PROJ with the NADCON5 grid** | `us_noaa_nadcon5_nad27_nad83_1986_conus.tif`. Get it with `projsync --all` (or download that one file into a PROJ data dir). The pipeline **refuses to run** if NAD27→NAD83 would not use this grid. |
-| **Python 3 + numpy** | `numpy` is only needed for `scripts/align_check.py`. The Planner GUI (`scripts/gui.sh`), `blocks.py`, `years.py`, and `bench_compare.py` use the Python 3 standard library only. |
+| **Python 3 + numpy (+ optional OpenCV)** | `numpy` (and optional `opencv-python` `cv2` for ~18× faster Gaussian blur + `matchTemplate` correlation, plus `--jobs`) is only needed for `scripts/align_check.py`. The Planner GUI (`scripts/gui.sh`), `blocks.py`, `years.py`, and `bench_compare.py` use the Python 3 standard library only. |
 | **QGIS** (optional) | To open the generated `.qgs` projects. |
 | Disk | About 13 MB per raw 24k scan (kept for rebuilds), about 80 MB per clipped sheet while a block is building (deleted after the mosaic if `prune_clipped`), and about 17 MB of final COG per quad. Tennessee: about 9 GB of downloads plus 12 GB of COGs. |
 
@@ -198,14 +198,12 @@ python3 scripts/blocks.py --state Tennessee --name tn --template configs/putnam.
 python3 scripts/blocks.py --state CONUS --name conus --template configs/conus.toml --prune
 ```
 
-- One config per block is generated from the template into `<work>/tn_configs/`.
+- Configs and AOIs for each block live cleanly under `<work>/blocks/<name>/{configs,aois,bin,logs,sizes.json}`.
 - Clipped sheets are **kept** by default (about 80 MB per quad, about 56 GB for Tennessee), so a
   later colour or seam change only re-runs the mosaic. Add `--prune` to delete them after each
   block's mosaic when they won't fit (CONUS would need about 4.2 TB).
-- `--min-free-gb` (default 50) stops before a block would leave less free space on the work
-  volume; `--budget-gb` optionally caps the area's total size (default 0 = no cap). Both checks
-  run before every block.
-- `--plan-only` runs only the selection per block (no downloads). `scripts/merge_plans.py` then
+- `--jobs N` (default `1`) runs up to `N` block builds concurrently with thread-safe disk-budget tracking (`sizes.json`). `--min-free-gb` (default 50) stops before a block would leave less free space on the work volume; `--budget-gb` optionally caps the area's total size (default 0 = no cap).
+- `--plan-only` prepares all blocks and runs one fast batched `histopo plan-blocks --fast` pass (single catalog query, skipping `fingerprints.json`, per-block PDFs, and remote `/vsicurl/` probes; pass `--full-plan` if you want remote title OCR during planning). `scripts/merge_plans.py` then
   merges the block plans into one catalog (`<work>/<name>/catalog_<epoch>.{csv,json,md}`), e.g.
   `--name tn50s --epoch 1950s --from 1950 --to 1959 --compare tn` for the 1950s series
   (template `configs/tn_1950s.toml`).
@@ -218,8 +216,8 @@ python3 scripts/blocks.py --state CONUS --name conus --template configs/conus.to
   `--work`). `blocks.py` stops with a clear message if the drive is not mounted.
 - `--start lon,lat` builds outward from a point, so you see results near it first.
 - `--dry-run` prints the block plan.
-- The binary is frozen into `<work>/tn_bin/` so you can keep developing while a build runs.
-- Progress goes to `<work>/tn_blocks.log`. Re-running resumes: finished blocks whose inputs
+- The binary is frozen into `<work>/blocks/<name>/bin/` so you can keep developing while a build runs.
+- Progress goes to `<work>/blocks/<name>/logs/blocks.log`. Re-running resumes: finished blocks whose inputs
   are unchanged take seconds.
 
 `histopo combine --config <state.toml> --blocks <cfg>...` (called automatically) writes:
@@ -359,13 +357,14 @@ valid edition. Passing/accepted QA results and pruned sheets carry forward keyed
   keep `pruned: true`). If a layer later needs rebuilding it reports `needs_restore`, and the
   CLI runs one restore pass (re-fetch → clip → qa → mosaic for just those sheets).
 
-### 7. Publish
+### 7. Publish & Export
 
-`crates/publish`
+`crates/publish` (+ `crates/mosaic::pmtiles` for tile archives)
 
 - `footprints.gpkg`;
 - a QGIS project with one group per epoch, scale-based band visibility, footprints and OSM;
-- zipped shapefiles `frames`, `quads_all` and `seams`.
+- zipped shapefiles `frames`, `quads_all` and `seams`;
+- `histopo export --format pmtiles [--all]` (streaming PMTiles v3 / MBTiles per layer, parallel across layers with `--all`) and `--format web` (EPSG:4326 `editions.geojson`, spatially indexed `editions.fgb`, `manifest.json`, and an interactive MapLibre + PMTiles `index.html` viewer).
 
 ### 8. Report
 
@@ -510,10 +509,11 @@ grid_sizes = ["7.5 X 7.5 Minute"]
 
 [[epochs]]
 name = "latest"
-rule = "latest"                      # latest | earliest | decade | edition
+rule = "latest"                      # latest | earliest | decade | series | edition | nearest
 # rule = "edition"                   # exact edition: date_on_map and/or imprint_year
-# year = 1954                        # map/survey year (date_on_map)
+# year = 1954                        # map/survey year (date_on_map) or nearest target year
 # imprint = 1983                     # print/revision year (imprint_year)
+# bias = -0.3                        # nearest only (-1.0..=1.0): <0 older, >0 newer
 
 [fetch]
 concurrency = 16
@@ -651,14 +651,14 @@ Measured on an Apple Silicon laptop (Homebrew GDAL 3.13, `clip.jobs = 4`), downl
 Downloads come on top (about 13 MB per quad from USGS S3; fetch overlaps with clip).
 
 Speed comes from:
-- direct in-process GeoTIFF decoding, tag inspection, and RGBA patch encoding (`tiff` crate with ZSTD + Predictor=2) for chunk-sparse distortion edge fitting, center-window + collar colour sampling, clipped geometry readback, QA checks, direct seam window compositing, and non-combine seam patch writes — eliminating `gdalinfo` / `gdal_translate` subprocesses across `clip`, `qa`, and `mosaic`;
-- `33³` 3D LUT colour calibration, optional 2D flat-field, UTM/PLSS `grid` removal (`GRID_VERSION=3`), and `QaPixelStats` (`qa_stats`) computed in memory on the hot clipped buffer during `clip`, skipping redundant ZSTD decodes in `qa` (`-52%` cold QA time) and grid-patching in `mosaic` (`~0 ms` `grid_s`);
-- batched `gdaltransform` coordinate projection across both QA and mosaic seam matching, plus 128-px diagonal-slant strip blending and 24-px local surface feathering (`MOSAIC_VERSION=12`);
+- direct in-process GeoTIFF decoding and encoding (`tiff` + `zstd` + `rayon`): `YCbCr(8)` JPEG-in-TIFF chunks decode directly in Rust (`distortion`, `color`), intermediate VRTs reuse source metadata without extra `gdalinfo` spawns, `clip` computes the 2D flat-field, `33³` 3D LUT, UTM/PLSS `grid` removal (`GRID_VERSION=3`), and `QaPixelStats` (`qa_stats`) in a single in-memory pass on the warped BSQ buffer before writing 256×256 tiled ZSTD (`PREDICTOR=2`) EPSG:3857 GeoTIFFs directly in parallel (`write_rgba_bsq_tiled_zstd_geotiff`), and `qa` reads padded seam alpha strips in Rust (`read_alpha_window_padded`);
+- `vrt_size_and_gt` (`quick-xml`) avoiding `gdalinfo` on layer/combined `.vrt` files, batched `gdaltransform` reprojection in both `qa` (`run_qa`) and `mosaic` seams (`MOSAIC_VERSION=12`), plus parallel `(epoch, band)` builds across `run_mosaic`, `combine`, `select` (`build_plan_with`), `duplicate_check`, and `export --all` (with streaming PMTiles blob spooling in `mbtiles_to_pmtiles`);
+- fast batched chunk planning (`histopo plan-blocks --fast` + `ContentStore::load_titles` skipping `fingerprints.json`, and `idx_sheets_state_scale` SQLite indexing + prepared CSV bulk ingest);
 - buffered off-thread debug file logging so `rayon`/`tokio` workers never stall on mutex-guarded disk writes;
 - a fixed-standard colour recipe, so no cross-sheet solve;
 - cached raw downloads in `<work>/cache/downloads/` with `.verified/` length markers (zero redundant HTTP `HEAD` requests on cache hits);
 - single-pass `combine` mask patching + native block-COG `<OverviewList>` delegation (avoiding 20+ GB `.vrt.ovr` pyramids);
-- pipelined fetch/clip, rayon parallelism, and `--resume` hashing.
+- pipelined fetch/clip, PID/sequence-unique atomic `write_json`, `blocks.py --jobs`, and `--resume` hashing.
 
 ---
 
@@ -668,10 +668,10 @@ Speed comes from:
 |---|---|
 | `scripts/gui.sh` / `scripts/gui.py` | Launch the localhost Area & Edition Planner GUI (`http://127.0.0.1:8765`) for BBox/State/County/CONUS selection, `.geojson` upload, exact edition / every-edition / multiscale pyramid dataset export, **Output / Work Directory** selection with free disk space readout, cache-aware **Est. Build Time**, live progress bar, built COG map overlay, 1-click quarantine triage, PDF report links, and PMTiles/Align/Years/Bench tools. |
 | `scripts/doctor.sh` | Environment preflight check: Rust/Cargo, release binary, GDAL release vs debug, PROJ NADCON5 grid, Python 3, Tesseract, and work dir / catalog SQLite. |
-| `scripts/blocks.py` | Build a whole state or `--state CONUS` as 1°×0.5° blocks, then combine (with O(1) disk-budget tracking). |
+| `scripts/blocks.py` | Build a whole state or `--state CONUS` as 1°×0.5° blocks (with `--jobs`, `--plan-only` / `plan-blocks --fast`, `--full-plan`, and thread-safe disk-budget tracking), then combine. |
 | `scripts/bench_compare.py` | Compare wall time, GDAL subprocess counts, QA metrics, and seam metrics between two runs. |
 | `scripts/years.py` + `queries/years.sql` | Which edition years/decades are available or complete for one or more regions, written to a Markdown table. |
-| `scripts/align_check.py --config <cfg>` | Horizontal alignment of each sheet vs USGS 3DEP contours and NHD flowlines (`reports/alignment.{json,csv}`), with optional `--write-overrides` to emit `[[shift]]` fixes into `overrides.toml`. |
+| `scripts/align_check.py --config <cfg> [--jobs N]` | Horizontal alignment of each sheet vs USGS 3DEP contours and NHD flowlines (`reports/alignment.{json,csv}`), accelerated by OpenCV `cv2.GaussianBlur` + `matchTemplate` when installed (NumPy fallback), with optional `--write-overrides` to emit `[[shift]]` fixes into `overrides.toml`. |
 | `Dockerfile` | Multi-stage Ubuntu 24.04 container with Rust release binary, GDAL, PROJ NADCON5, Tesseract, and `gui.py` on port `8765`. |
 | `scripts/make_fixtures.sh` | Regenerate the small synthetic GeoTIFF test fixtures. |
 

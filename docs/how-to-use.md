@@ -86,6 +86,7 @@ In **2. Narrow Editions**, refine which historical edition wins each cell:
 ### Edition Rules
 - **Latest edition:** Newest `date_on_map` per cell (ties break toward Woodland green plate → `Standard` print release → newest `imprint_year` → highest `scan_id`).
 - **Earliest edition:** Oldest `date_on_map` per cell.
+- **Nearest Year (`year` + `bias`):** Picks the edition closest to a target year across either `date_on_map` (base) or `imprint_year` (photorevised/reprint), breaking equal-distance ties in favor of the base year, with an optional directional bias (`-1.0..=1.0`) to favor older vs. newer editions (`rule = "nearest"`).
 - **Series window (`from–to`):** Picks the latest edition dated within `[from, to]`; cells with no edition inside the window fall back to the edition closest in age (ties break toward the newer edition).
 - **Strict decade:** Only accepts editions dated inside `[decade, decade + 9]`.
 - **Exact Edition (map year + imprint):** Matches specific `date_on_map` and/or `imprint_year` values—for example, selecting all `1983` revised/imprinted printings of a `1954` topographic map (`Map year = 1954`, `Imprint year = 1983`). Generates `rule = "edition"` in TOML.
@@ -129,7 +130,7 @@ python3 scripts/blocks.py --state Tennessee --name tn50s --template configs/tn_1
 python3 scripts/blocks.py --state CONUS --name conus --template configs/conus.toml --prune
 ```
 
-`blocks.py` freezes a copy of `target/release/histopo`, tracks block disk usage incrementally in `<work>/<name>_sizes.json`, enforces `--min-free-gb` (default `50 GB`) and `--budget-gb`, and automatically runs `histopo combine` at the end.
+`blocks.py` freezes a copy of `target/release/histopo` under `<work>/blocks/<name>/bin/`, supports concurrent `--jobs N` execution and fast batched `--plan-only` selection (`histopo plan-blocks --fast`; pass `--full-plan` for remote OCR), tracks block disk usage incrementally in `<work>/blocks/<name>/sizes.json`, enforces `--min-free-gb` (default `50 GB`) and `--budget-gb`, and automatically runs `histopo combine` at the end. You can also export ready-to-host tile archives or a deployable web viewer via `./target/release/histopo export --config <cfg> --format pmtiles [--all]` or `--format web`.
 
 ---
 
