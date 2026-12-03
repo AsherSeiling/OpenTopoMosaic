@@ -1,7 +1,7 @@
 # Graph Report - TΝ Μosaic  (2026-12-02)
 
 ## Corpus Check
-- 96 files · ~171,617 words
+- 97 files · ~177,443 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 17 file(s) not represented in the graph (top: .toml 5, (none) 4, .tif 4)
 
@@ -11,7 +11,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `18a62271`
+- Built from commit: `ec1df68f`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -452,7 +452,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `mosaic/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.14623655913978495 - nodes in this community are weakly interconnected._
 - **Why does `Layout` connect `Layout` to `mosaic/src/lib.rs`, `run_stages`, `catalog/src/lib.rs`, `report/src/lib.rs`, `clip/src/lib.rs`, `publish/src/lib.rs`, `Sheet`, `content.rs`, `tests/rustwarp.rs`, `mosaic.rs`, `Gdal`, `Config`, `Quarantine`, `main.rs`, `clean.rs`, `web.rs`, `gdal.rs`, `combine_cross_seams.rs`, `footprints.rs`, `Gdal`, `qa.rs`, `write_json`?**
-  _High betweenness centrality (0.079) - this node is a cross-community bridge._
+  _High betweenness centrality (0.080) - this node is a cross-community bridge._
 - **Should `fetch/src/lib.rs` be split into smaller, more focused modules?**
   _Cohesion score 0.07243243243243243 - nodes in this community are weakly interconnected._
 - **Why does `clip()` connect `clip` to `PdfReport`, `Colour correction in depth`, `Install & Build Guide`, `How the pipeline works, stage by stage`, `histopo`, `report`, `Spec: histopo-clip`, `OpenTopoMosaic — In-Depth How-To-Use Guide`?**

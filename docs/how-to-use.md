@@ -39,9 +39,11 @@ Options:
 
 The GUI runs purely on Python's standard library (`scripts/gui.py` + `scripts/gui.html`) and queries `htmc.sqlite` read-only in milliseconds.
 
-![OpenTopoMosaic Planner GUI main view and Cell Editions Inspector](images/gui_main_inspector.png)
+![OpenTopoMosaic Planner GUI main view and Quad inspector](images/gui_main_inspector.png)
 
-Click **`? Help`** in the top bar at any time for an in-app quick reference:
+The sidebar is organised as four steps — **Area → Editions → Output → Review** — that you can switch between at any time (a green check marks each finished step). The action bar pinned to the bottom of the sidebar always shows the live estimate (quads, coverage, size, time) and the **Save config**, **Preview plan** and **Build mosaic** buttons. The drawer under the map holds the edition-year histogram and the **Quad inspector**; the **Edition year** legend toggles in the map's bottom-left corner.
+
+Click **Help** in the sidebar header (or press `?`) at any time for an in-app quick reference:
 
 ![OpenTopoMosaic Planner Quick Help modal](images/gui_help.png)
 
@@ -53,7 +55,7 @@ In **1. Area of Interest**, choose any of six selection methods:
 
 | Mode | Best For | How It Works |
 |---|---|---|
-| **Draw BBox** | Custom corridors, watersheds, metro regions | Click **Drag Rectangle on Map** and drag a box, or enter exact West/South/East/North coordinates and click **Apply Coordinates**. |
+| **Draw BBox** | Custom corridors, watersheds, metro regions | Click **Drag rectangle on map** and drag a box, or enter exact West/South/East/North coordinates and click **Apply coordinates**. |
 | **Pick Quads** | Hand-picked clusters of 7.5′ quads | Query a BBox first, then click individual 7.5′ rectangles on the map to toggle them in or out. |
 | **State** | Entire states | Pick any state in the catalog; fetches and caches its Census TIGERweb polygon under `<work>/regions/<state>.geojson` (with catalog-extent fallback) and lets you build the whole state as 1°×0.5° blocks directly from the GUI. |
 | **County** | Single US counties | Enter a 5-digit Census FIPS GEOID (e.g. `47141` for Putnam County, TN) or a county name to fetch its boundary from Census TIGERweb. |
@@ -62,7 +64,7 @@ In **1. Area of Interest**, choose any of six selection methods:
 
 ### Previewing the Entire Country (CONUS)
 
-When you click **Entire Country → Load Entire Country (CONUS)**, the backend computes exact nationwide cell counts, coverage percentages, disk estimates, and edition-year histograms across all ~135,587 eligible 7.5′ scans, while aggregating the map overlay into **1° × 0.5° blocks** (~1,800 rectangles) so the browser stays fast:
+When you click **Country → Load entire country (CONUS)**, the backend computes exact nationwide cell counts, coverage percentages, disk estimates, and edition-year histograms across all ~135,587 eligible 7.5′ scans, while aggregating the map overlay into **1° × 0.5° blocks** (~1,800 rectangles) so the browser stays fast:
 
 ![Entire Country (CONUS) 1°×0.5° block preview in OpenTopoMosaic Planner](images/gui_conus.png)
 
@@ -73,7 +75,7 @@ When you click **Entire Country → Load Entire Country (CONUS)**, the backend c
 
 ## 4. Narrowing Editions & Inspecting Single Quads
 
-In **2. Narrow Editions**, refine which historical edition wins each cell:
+On the **Editions** step, refine which historical edition wins each cell:
 
 ![Narrowing editions with Series window (1950–1959) and inspecting Cookeville West](images/gui_series_filter.png)
 
@@ -102,25 +104,25 @@ In **2. Narrow Editions**, refine which historical edition wins each cell:
 - **Standard release only:** Excludes `Advance` editions.
 - **Woodland-tagged editions only:** Restricts selection to scans tagged with the green woodland plate.
 - **Min / Max Year Filter:** Hard year clamp before ranking.
-- **Cell Editions Inspector (bottom-right):** Click any 7.5′ quad on the map to see every available edition (`date_on_map`, `imprint_year`, `datum`, `variations`). Click **Pin** to force a specific `scan_id` (`[[force_edition]]`), or **Ban** to exclude it (`blacklist`).
+- **Quad inspector (drawer under the map, right):** Click any 7.5′ quad on the map to see every available edition (`date_on_map`, `imprint_year`, `datum`, `variations`). Click **Pin** to force a specific `scan_id` (`[[force_edition]]`), or **Ban** to exclude it (`blacklist`).
 
 ---
 
 ## 5. Choosing an Output Directory, Estimating Time & Running Builds
 
-In **4. Output Directory & Run**:
+On the **Output** step (the run buttons live in the action bar at the bottom of the sidebar):
 
-1. **(Optional) Output / Work Directory:** Enter any output path and click **Apply** (or click **Browse…** on macOS). Shared downloads remain linked to `<catalog_work>/catalog/htmc.sqlite`, and Card 3 (**Est. Build Time**) updates dynamically based on how many selected scans are already cached in `<work>/cache/downloads/`.
+1. **(Optional) Output / Work Directory:** Enter any output path and click **Apply** (or click **Browse…** on macOS). Shared downloads remain linked to `<catalog_work>/catalog/htmc.sqlite`, and the action bar's **Est. time** updates dynamically based on how many selected scans are already cached in `<work>/cache/downloads/`.
 2. Set **AOI Name** (e.g. `putnam_50s` or `conus`) and **GEOID** (`00000` for custom polygons/BBoxes, 5-digit FIPS for counties, `CONUS` for countrywide).
-3. Click **1. Save Config, AOI & Dataset Files**. This writes:
+3. Click **Save config**. This writes:
    - `configs/<aoi_name>.toml` — validated `histopo` config
    - `<work>/<aoi_name>/aoi.geojson` — exact polygon / BBox / selected-cells MultiPolygon
    - `<work>/<aoi_name>/overrides.toml` — your pinned `[[force_edition]]` and `blacklist` choices
    - `<work>/<aoi_name>/editions_dataset.{json,csv}` and `reports/pdf/editions_dataset_report.pdf`
 
 ### Running Small, State, or Countrywide (CONUS) Builds
-- **Single AOIs (BBox, Quads, County, GeoJSON):** Click **2a. Preview Plan Only (Dry)** to inspect selected quads without downloading GeoTIFFs, or **2b. Build Final Mosaic** to run fetch, clip, QA, seam matching, COG export, and PDF reports live in the browser (use **Clean & Dedupe Storage** to consolidate legacy downloads and drop scratch clips, or **Stop Running Job** to cancel). Use **Copy CLI** to paste commands into a terminal.
-- **States & Entire Country (CONUS):** Check **Use block runner (`scripts/blocks.py` for States/CONUS)** to update the buttons to **2a. Plan State/CONUS Blocks (Dry)** and **2b. Build Entire Area in Blocks**, or run from the CLI:
+- **Single AOIs (BBox, Quads, County, GeoJSON):** Click **Preview plan** to inspect selected quads without downloading GeoTIFFs, or **Build mosaic** to run fetch, clip, QA, seam matching, COG export, and PDF reports live in the browser (use **Clean & dedupe storage** on the Output step to consolidate legacy downloads and drop scratch clips, or **Stop running job** to cancel). Use **Copy CLI** (Output step → Command line) to paste commands into a terminal.
+- **States & Entire Country (CONUS):** Check **Use block runner** on the Output step to switch the buttons to **Plan blocks** and **Build in blocks**, or run from the CLI:
 
 ```bash
 # Single state (example: Tennessee 1950s series)
@@ -156,5 +158,5 @@ python3 scripts/blocks.py --state CONUS --name conus --template configs/conus.to
   ./target/release/histopo merge --config configs/new_england.toml --states configs/maine.toml configs/vermont.toml
   python3 scripts/align_check.py --config configs/putnam.toml --write-overrides
   ```
-- **Inspect Built Outputs & Triage Quarantine in the GUI:** Card **5. Review Outputs, Triage & Tools** lets you overlay built COGs directly onto the Leaflet map, open every PDF report in a click, resolve quarantined scans (`qa_accept`, `Force NAD27`, `Ban`), export PMTiles v3, run 3DEP/NHD alignment checks/overrides, and compare benchmarks.
+- **Inspect Built Outputs & Triage Quarantine in the GUI:** The **Review** step lets you overlay built COGs directly onto the Leaflet map, open every PDF report in a click, resolve quarantined scans (`qa_accept`, `Force NAD27`, `Ban`), export PMTiles v3, run 3DEP/NHD alignment checks/overrides, and compare benchmarks.
 - **Serve on the Web:** Point `OpenTopoMosaicWeb` (`make data && make dev`) at `~/histopo-work` to serve WMS 1.3.0, WMTS 1.0.0, XYZ tiles, custom PDF/GeoTIFF exports, and the browser explorer. For the CONUS multi-year arbitrary-stacking architecture, see [docs/specs/conus_multiyear.md](specs/conus_multiyear.md).

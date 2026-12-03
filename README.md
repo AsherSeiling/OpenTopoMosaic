@@ -134,10 +134,10 @@ See **[How-To-Use Guide](docs/how-to-use.md)** and **[Install & Building Guide](
 
 | View | What You Can Do |
 |---|---|
-| ![Planner GUI with Cell Editions Inspector](docs/images/gui_main_inspector.png) | **Pick areas & inspect quads:** Drag a BBox, pick individual 7.5′ cells, load a **State** boundary (cached from TIGERweb), query a Census **County**, or upload/load any `.geojson`. Click any quad to inspect all historical editions and **Pin** (`[[force_edition]]`) or **Ban** (`blacklist`) scans. |
+| ![Planner GUI with Quad inspector](docs/images/gui_main_inspector.png) | **Pick areas & inspect quads:** Drag a BBox, pick individual 7.5′ cells, load a **State** boundary (cached from TIGERweb), query a Census **County**, or upload/load any `.geojson`. Click any quad to inspect all historical editions and **Pin** (`[[force_edition]]`) or **Ban** (`blacklist`) scans. |
 | ![Planner GUI with Series Window filter](docs/images/gui_series_filter.png) | **Narrow editions & build edition datasets:** Switch scale bands (`24k`, `62.5k`, `100k`, `250k`) and rules (`Latest`, `Earliest`, `Nearest Year (distribution + bias)`, `Series window`, `Strict decade`, `Exact Edition (year + imprint)`, `Every Edition Dataset`, or `Custom year priority`), download `editions_dataset.{csv,json}`, and launch single-AOI or State/CONUS block builds from the browser. |
 | ![Planner GUI Entire Country CONUS view](docs/images/gui_conus.png) | **Entire Country (CONUS):** Preview all ~53,423 contiguous-US cells aggregated as 1°×0.5° blocks with exact nationwide coverage/size estimates, zoom into any block, and export a `scripts/blocks.py --state CONUS` config. |
-| ![Planner GUI Quick Help modal](docs/images/gui_help.png) | **In-app Quick Help:** Built-in `? Help` modal documenting every control, filter, override, and export path. |
+| ![Planner GUI Quick Help modal](docs/images/gui_help.png) | **In-app Quick Help:** Built-in **Help** modal (press `?`) documenting every control, filter, override, and export path. |
 
 ---
 

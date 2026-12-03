@@ -6,390 +6,858 @@
   <title>OpenTopoMosaic — Area &amp; Edition Planner</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <style>
+    /* ==========================================================================
+       Design tokens
+       ========================================================================== */
     :root {
-      --bg: #0f1419; --panel: #161d24; --card: #1d2630; --border: #2c3846;
-      --text: #e6edf3; --muted: #93a1b1; --accent: #38bdf8; --good: #34d399;
-      --warn: #fbbf24; --bad: #f87171;
+      color-scheme: dark;
+      /* surfaces */
+      --bg-0: #0a0f15;      /* app / map backdrop */
+      --bg-1: #10161e;      /* sidebar, drawer */
+      --bg-2: #171f29;      /* raised: cards, inputs */
+      --bg-3: #212c39;      /* hover */
+      --line: #253141;
+      --line-strong: #37475c;
+      /* text (AA on bg-1 / bg-2) */
+      --text: #e8eef5;
+      --text-2: #b2bfcd;
+      --text-3: #8b9bae;
+      /* accents */
+      --accent: #38bdf8;
+      --accent-bg: rgba(56, 189, 248, 0.12);
+      --primary: #0369a1;
+      --primary-hover: #0e7ab8;
+      --good: #34d399;
+      --good-bg: rgba(52, 211, 153, 0.12);
+      --warn: #fbbf24;
+      --warn-bg: rgba(251, 191, 36, 0.12);
+      --bad: #f87171;
+      --bad-bg: rgba(248, 113, 113, 0.12);
+      /* spacing (4px scale) */
+      --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 20px; --s6: 24px;
+      /* radii */
+      --r1: 4px; --r2: 6px; --r3: 8px; --r4: 12px;
+      /* type scale */
+      --fs-xs: 11px; --fs-sm: 12px; --fs-md: 13px; --fs-lg: 15px; --fs-xl: 18px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      /* elevation */
+      --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-2: 0 6px 20px rgba(0, 0, 0, 0.45);
+      --shadow-3: 0 16px 48px rgba(0, 0, 0, 0.6);
+      /* layout */
+      --sidebar-w: clamp(380px, 28vw, 420px);
+      --control-h: 32px;
+      --drawer-body-h: 236px;
     }
+
+    /* ==========================================================================
+       Base
+       ========================================================================== */
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: grid; grid-template-columns: 390px 1fr; overflow: hidden; }
-    aside { background: var(--panel); border-right: 1px solid var(--border); overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
-    main { display: grid; grid-template-rows: 1fr auto; height: 100vh; position: relative; }
-    #map { width: 100%; height: 100%; background: #10161c; }
-    h1 { font-size: 16px; margin: 0; display: flex; justify-content: space-between; align-items: center; }
-    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px 0; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 11px; }
-    .row { display: flex; gap: 6px; align-items: center; margin-bottom: 7px; }
-    .row:last-child { margin-bottom: 0; }
-    label { font-size: 12px; color: var(--muted); display: block; margin-bottom: 3px; }
-    input, select, textarea { width: 100%; background: #0f1419; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 6px 8px; font-size: 12.5px; }
-    input[type="checkbox"] { width: auto; }
-    button { background: #263240; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 12.5px; cursor: pointer; font-weight: 500; }
-    button:hover { border-color: var(--accent); }
-    button.primary { background: #0284c7; border-color: #0ea5e9; color: #fff; }
-    button.good { background: #059669; border-color: #10b981; color: #fff; }
-    button.active { background: #0369a1; border-color: var(--accent); color: #fff; }
-    .tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
-    .tabs button { padding: 4px 8px; font-size: 11.5px; }
-    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .stat-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; text-align: center; }
-    .stat-box { background: #111820; border: 1px solid var(--border); border-radius: 6px; padding: 6px; }
-    .stat-val { font-size: 15px; font-weight: 700; color: var(--accent); }
-    .stat-lbl { font-size: 10.5px; color: var(--muted); }
-    .chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
-    .chip { background: #0f1419; border: 1px solid var(--border); border-radius: 12px; padding: 2px 8px; font-size: 11px; display: inline-flex; align-items: center; gap: 5px; }
-    .chip button { border: none; background: none; color: var(--muted); padding: 0; font-size: 12px; cursor: pointer; }
-    #bottom-bar { background: var(--panel); border-top: 1px solid var(--border); padding: 10px 14px; display: grid; grid-template-columns: 1fr 340px; gap: 14px; max-height: 230px; }
-    #hist-wrap { display: flex; flex-direction: column; min-width: 0; }
-    #hist { display: flex; align-items: flex-end; gap: 2px; height: 92px; padding-top: 8px; overflow-x: auto; border-bottom: 1px solid var(--border); }
-    .bar-col { display: flex; flex-direction: column; align-items: center; min-width: 14px; cursor: pointer; }
-    .bar { width: 11px; border-radius: 2px 2px 0 0; background: var(--accent); transition: opacity 0.15s; }
-    .bar-col:hover .bar { opacity: 0.75; }
-    .bar-yr { font-size: 9px; color: var(--muted); writing-mode: vertical-rl; transform: rotate(180deg); margin-top: 3px; height: 26px; }
-    #cell-inspector { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; overflow-y: auto; max-height: 205px; font-size: 12px; }
-    .ed-row { display: flex; justify-content: space-between; align-items: center; padding: 4px 0; border-bottom: 1px solid #25303d; gap: 6px; }
-    .ed-row:last-child { border-bottom: none; }
-    .badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #263240; }
-    .badge.win { background: #065f46; color: #a7f3d0; }
-    .badge.blk { background: #7f1d1d; color: #fecaca; }
-    pre { background: #0b0f14; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-size: 11px; overflow: auto; max-height: 150px; margin: 6px 0 0 0; white-space: pre-wrap; }
-    .legend { position: absolute; top: 64px; right: 10px; z-index: 500; background: rgba(22, 29, 36, 0.92); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 11px; }
-    .leg-ramp { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
-    .leg-swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
-    .muted { color: var(--muted); font-size: 11.5px; }
-    #status-msg { font-size: 12px; min-height: 16px; }
-    .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65); z-index: 2000; display: none; align-items: center; justify-content: center; padding: 20px; }
-    .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; max-width: 680px; width: 100%; max-height: 86vh; overflow-y: auto; padding: 18px 20px; line-height: 1.5; font-size: 13px; }
-    .modal h3 { margin: 12px 0 6px 0; font-size: 13.5px; color: var(--accent); }
-    .modal ol, .modal ul { margin: 4px 0 8px 18px; padding: 0; }
-    .modal code { background: #0b0f14; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+    [hidden] { display: none !important; }
+    html, body { height: 100%; }
+    body {
+      margin: 0; font-family: var(--font); font-size: var(--fs-md); line-height: 1.4;
+      background: var(--bg-0); color: var(--text);
+      display: grid; grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+      height: 100vh; height: 100dvh; overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    * { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+    code { font-family: var(--mono); font-size: var(--fs-sm); background: var(--bg-0); border: 1px solid var(--line); padding: 0 var(--s1); border-radius: var(--r1); }
+    pre { font-family: var(--mono); }
+    h1, h2, h3, p { margin: 0; }
+    a { color: var(--accent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    .ic-fill { fill: currentColor; stroke: none; }
+    .num { font-variant-numeric: tabular-nums; }
+
+    /* ==========================================================================
+       Buttons
+       ========================================================================== */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: var(--s2);
+      min-height: var(--control-h); padding: 0 var(--s3);
+      font: 500 var(--fs-md)/1 var(--font); color: var(--text); white-space: nowrap;
+      background: var(--bg-3); border: 1px solid var(--line-strong); border-radius: var(--r2);
+      cursor: pointer; user-select: none;
+      transition: background 0.12s, border-color 0.12s, color 0.12s, transform 0.05s;
+    }
+    .btn:hover { background: #2a3849; border-color: #4a5e78; }
+    .btn:active { transform: translateY(1px); }
+    .btn:disabled, .btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; transform: none; }
+    .btn-primary { background: var(--primary); border-color: #0b84c6; color: #fff; }
+    .btn-primary:hover { background: var(--primary-hover); border-color: #38a8e0; }
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--text-2); }
+    .btn-ghost:hover { background: var(--bg-3); border-color: var(--line); color: var(--text); }
+    .btn-outline { background: transparent; }
+    .btn-danger { background: var(--bad-bg); border-color: rgba(248, 113, 113, 0.5); color: var(--bad); }
+    .btn-danger:hover { background: rgba(248, 113, 113, 0.22); border-color: var(--bad); }
+    .btn-sm { min-height: 26px; padding: 0 var(--s2); font-size: var(--fs-sm); gap: var(--s1); border-radius: var(--r2); }
+    .btn-block { width: 100%; }
+    .btn.is-active { background: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
+    .btn-icon { padding: 0; width: var(--control-h); }
+    .btn-sm.btn-icon { width: 26px; }
+    .btn .lbl { overflow: hidden; text-overflow: ellipsis; }
+
+    /* ==========================================================================
+       Form controls
+       ========================================================================== */
+    .field { display: flex; flex-direction: column; gap: var(--s1); min-width: 0; }
+    .field > label, .field-label { font-size: var(--fs-sm); font-weight: 500; color: var(--text-2); }
+    .field-hint { font-size: var(--fs-xs); color: var(--text-3); line-height: 1.45; }
+    input[type="text"], input[type="number"], input:not([type]), select, textarea {
+      width: 100%; min-height: var(--control-h); padding: 0 var(--s2);
+      font: var(--fs-md)/1.2 var(--font); color: var(--text);
+      background: var(--bg-0); border: 1px solid var(--line-strong); border-radius: var(--r2);
+      transition: border-color 0.12s, box-shadow 0.12s;
+    }
+    input::placeholder { color: var(--text-3); }
+    input:hover, select:hover { border-color: #4a5e78; }
+    input:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
+    input:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
+    select { appearance: none; padding-right: var(--s6);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%238b9bae' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+      background-repeat: no-repeat; background-position: right 6px center; background-size: 14px; }
+    input[type="file"] { padding: var(--s1) var(--s2); font-size: var(--fs-sm); height: auto; }
+    input[type="file"]::file-selector-button { margin-right: var(--s2); padding: var(--s1) var(--s2); font: 500 var(--fs-sm) var(--font); color: var(--text); background: var(--bg-3); border: 1px solid var(--line-strong); border-radius: var(--r1); cursor: pointer; }
+    input[type="range"] { min-height: 0; height: 20px; padding: 0; accent-color: var(--accent); background: transparent; border: none; }
+    input[type="range"]:focus { box-shadow: none; }
+    input[type="range"]:focus-visible { outline: 2px solid var(--accent); }
+    input[type="checkbox"] { width: 16px; height: 16px; min-height: 0; margin: 1px 0 0; accent-color: var(--accent); flex: none; cursor: pointer; }
+    .check { display: flex; gap: var(--s2); align-items: flex-start; cursor: pointer; padding: var(--s1) 0; }
+    .check-t { display: block; font-size: var(--fs-md); color: var(--text); }
+    .check-h { display: block; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.45; margin-top: 1px; }
+    .input-row { display: flex; gap: var(--s2); align-items: center; }
+    .input-row > input, .input-row > select { flex: 1; min-width: 0; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s3); }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s2); }
+    .stack { display: flex; flex-direction: column; gap: var(--s3); }
+    .stack-sm { display: flex; flex-direction: column; gap: var(--s2); }
+    .row { display: flex; align-items: center; gap: var(--s2); }
+    .row-between { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+    .wrap { flex-wrap: wrap; }
+    .grow { flex: 1; min-width: 0; }
+
+    /* segmented control (AOI mode) */
+    .seg { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px; padding: 2px; background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r3); }
+    .seg button { min-height: 28px; padding: 0 var(--s1); font: 500 var(--fs-sm) var(--font); color: var(--text-2); background: transparent; border: 1px solid transparent; border-radius: var(--r2); cursor: pointer; transition: background 0.12s, color 0.12s; }
+    .seg button:hover { color: var(--text); background: var(--bg-2); }
+    .seg button.active { color: #fff; background: var(--primary); box-shadow: var(--shadow-1); }
+
+    /* ==========================================================================
+       Badges, pills, chips
+       ========================================================================== */
+    .badge { display: inline-flex; align-items: center; gap: var(--s1); padding: 1px var(--s2); font-size: var(--fs-xs); font-weight: 500; line-height: 1.5; color: var(--text-2); background: var(--bg-3); border: 1px solid var(--line); border-radius: 999px; }
+    .badge.win { color: #a7f3d0; background: rgba(5, 150, 105, 0.28); border-color: rgba(52, 211, 153, 0.4); }
+    .badge.blk { color: #fecaca; background: rgba(185, 28, 28, 0.3); border-color: rgba(248, 113, 113, 0.4); }
+    .badge.pin { color: #bae6fd; background: rgba(3, 105, 161, 0.35); border-color: rgba(56, 189, 248, 0.4); }
+    .badge.warn { color: var(--warn); background: var(--warn-bg); border-color: rgba(251, 191, 36, 0.4); }
+    .status-pill { display: inline-flex; align-items: center; gap: var(--s2); padding: var(--s1) var(--s2); font-size: var(--fs-xs); font-weight: 500; color: var(--text-2); background: var(--bg-2); border: 1px solid var(--line); border-radius: 999px; white-space: nowrap; max-width: 100%; }
+    .status-pill::before { content: ""; width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--text-3); }
+    .status-pill[data-state="loading"]::before { background: var(--warn); animation: pulse 1.1s ease-in-out infinite; }
+    .status-pill[data-state="ok"]::before { background: var(--good); box-shadow: 0 0 0 3px var(--good-bg); }
+    .status-pill[data-state="bad"] { color: var(--bad); border-color: rgba(248, 113, 113, 0.45); background: var(--bad-bg); }
+    .status-pill[data-state="bad"]::before { background: var(--bad); }
+    @keyframes pulse { 50% { opacity: 0.3; } }
+    .chips { display: flex; flex-wrap: wrap; gap: var(--s1); }
+    .chips:empty { display: none; }
+    .chip { display: inline-flex; align-items: center; gap: var(--s1); padding: 2px var(--s1) 2px var(--s2); font-size: var(--fs-sm); color: var(--text); background: var(--bg-0); border: 1px solid var(--line-strong); border-radius: 999px; }
+    .chip .ord { color: var(--text-3); }
+    .chip button { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; font-size: var(--fs-md); line-height: 1; color: var(--text-3); background: none; border: none; border-radius: 50%; cursor: pointer; }
+    .chip button:hover { color: var(--text); background: var(--bg-3); }
+    .muted { color: var(--text-3); font-size: var(--fs-sm); }
+
+    /* ==========================================================================
+       Sidebar shell: header / stepper / panels / action bar
+       ========================================================================== */
+    aside { background: var(--bg-1); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; min-width: 0; z-index: 10; }
+    .brand { display: flex; align-items: center; gap: var(--s3); padding: var(--s4) var(--s4) var(--s3); }
+    .brand-logo { width: 32px; height: 32px; flex: none; display: grid; place-items: center; color: var(--accent); background: var(--accent-bg); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: var(--r3); }
+    .brand-logo .ic { width: 20px; height: 20px; }
+    .brand-text { min-width: 0; flex: 1; }
+    .brand-title { font-size: var(--fs-lg); font-weight: 650; letter-spacing: -0.01em; }
+    .brand-sub { font-size: var(--fs-xs); color: var(--text-3); }
+    .brand-status { display: flex; padding: 0 var(--s4) var(--s3); }
+
+    .stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--s1); padding: 0 var(--s3) var(--s3); border-bottom: 1px solid var(--line); }
+    .step { position: relative; display: flex; flex-direction: column; align-items: center; gap: var(--s1); padding: var(--s2) var(--s1); font: 500 var(--fs-sm) var(--font); color: var(--text-2); background: transparent; border: 1px solid transparent; border-radius: var(--r3); cursor: pointer; transition: background 0.12s, color 0.12s; }
+    .step:hover { background: var(--bg-2); color: var(--text); }
+    .step.active { background: var(--bg-2); border-color: var(--line-strong); color: var(--text); }
+    .step-dot { width: 24px; height: 24px; display: grid; place-items: center; font-size: var(--fs-sm); font-weight: 650; color: var(--text-2); background: var(--bg-0); border: 1.5px solid var(--line-strong); border-radius: 50%; }
+    .step.active .step-dot { color: #fff; background: var(--primary); border-color: var(--accent); }
+    .step .step-dot .ic { display: none; width: 14px; height: 14px; stroke-width: 2.2; }
+    .step.done .step-dot { color: #052e22; background: var(--good); border-color: var(--good); }
+    .step.done .step-dot span { display: none; }
+    .step.done .step-dot .ic { display: block; }
+    .step.warn .step-dot { color: #422006; background: var(--warn); border-color: var(--warn); }
+
+    .panels { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s4); }
+    .panel { display: flex; flex-direction: column; gap: var(--s4); }
+    .panel-head h2 { font-size: var(--fs-lg); font-weight: 650; letter-spacing: -0.01em; }
+    .panel-head p { margin-top: var(--s1); font-size: var(--fs-sm); color: var(--text-3); line-height: 1.5; }
+    .group { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s3); background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r4); }
+    .group-title { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); font-size: var(--fs-xs); font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); }
+    .subpanel { display: flex; flex-direction: column; gap: var(--s3); padding: var(--s3); background: var(--bg-0); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--r2); }
+    .rule-help { display: flex; gap: var(--s2); align-items: flex-start; font-size: var(--fs-sm); color: var(--text-2); line-height: 1.5; }
+    .rule-help .ic { margin-top: 2px; color: var(--accent); width: 14px; height: 14px; }
+    .panel-next { display: flex; justify-content: flex-end; }
+    .panel-next .ic { transform: rotate(-90deg); }
+    .aoi-summary { display: flex; align-items: center; gap: var(--s2); padding: var(--s2) var(--s3); font-size: var(--fs-sm); color: var(--text-2); background: var(--bg-0); border: 1px dashed var(--line-strong); border-radius: var(--r2); }
+    .aoi-summary strong { color: var(--text); font-weight: 600; }
+    .aoi-summary .ic { color: var(--accent); }
+    .ed-layers { max-height: 150px; overflow-y: auto; background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r2); padding: var(--s1) var(--s2); }
+    .ed-layer-row { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); padding: var(--s1) 0; font-size: var(--fs-sm); color: var(--text); cursor: pointer; }
+    .ed-layer-row + .ed-layer-row { border-top: 1px solid var(--line); }
+    .ed-layer-row .l { display: flex; gap: var(--s2); align-items: center; min-width: 0; }
+    .ed-layer-row .r { font-variant-numeric: tabular-nums; color: var(--text-3); white-space: nowrap; }
+    .bias-val { color: var(--accent); font-weight: 600; }
+
+    /* output / review panels */
+    .out-row { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); padding: var(--s2); background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r2); }
+    .out-row code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .out-row .acts { display: flex; gap: var(--s1); flex: none; }
+    .pill-link { display: inline-flex; align-items: center; gap: var(--s1); padding: 3px var(--s2); font-size: var(--fs-sm); color: var(--accent); text-decoration: none; background: var(--bg-0); border: 1px solid var(--line-strong); border-radius: 999px; }
+    .pill-link:hover { background: var(--accent-bg); border-color: var(--accent); }
+    .q-card { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s3); font-size: var(--fs-sm); background: var(--bg-0); border: 1px solid rgba(251, 191, 36, 0.35); border-radius: var(--r2); }
+    .q-card img { max-width: 100%; border-radius: var(--r1); display: block; }
+    .q-card .q-title { color: var(--text); }
+    .q-card .q-detail { color: var(--text-3); }
+    .q-actions { display: flex; flex-wrap: wrap; gap: var(--s1); }
+    .tool-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
+    .tool-grid .btn { white-space: normal; text-align: center; line-height: 1.2; padding-top: var(--s1); padding-bottom: var(--s1); }
+    .tool-grid .span-2 { grid-column: span 2; }
+    .cli-pre { margin: 0; padding: var(--s3); max-height: 220px; overflow: auto; font-size: var(--fs-xs); line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: var(--text-2); background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r2); }
+    .empty { display: flex; flex-direction: column; align-items: center; gap: var(--s1); padding: var(--s4) var(--s3); text-align: center; color: var(--text-3); font-size: var(--fs-sm); line-height: 1.5; }
+    .empty .ic { width: 24px; height: 24px; color: var(--line-strong); stroke-width: 1.3; }
+    .empty strong { color: var(--text-2); font-size: var(--fs-md); font-weight: 600; }
+    .empty.boxed { background: var(--bg-0); border: 1px dashed var(--line-strong); border-radius: var(--r2); }
+
+    /* persistent action bar */
+    .actionbar { flex: none; display: flex; flex-direction: column; gap: var(--s3); padding: var(--s3) var(--s4) var(--s4); background: var(--bg-2); border-top: 1px solid var(--line-strong); box-shadow: 0 -8px 20px rgba(0, 0, 0, 0.25); }
+    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--s2); }
+    .stat { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: var(--s2); background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r2); }
+    .stat-val { font-size: 14px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.2; color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .stat-lbl { font-size: var(--fs-xs); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .summary-lines { display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.45; }
+    .summary-lines:empty { display: none; }
+    .summary-lines > div:empty { display: none; }
+    .progress { display: flex; flex-direction: column; gap: var(--s1); }
+    .progress-meta { display: flex; justify-content: space-between; gap: var(--s2); font-size: var(--fs-xs); color: var(--text-2); font-variant-numeric: tabular-nums; }
+    .progress-meta #prog-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .progress-track { height: 6px; overflow: hidden; background: var(--bg-0); border: 1px solid var(--line); border-radius: 999px; }
+    #prog-bar { width: 0; height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s, background 0.2s; }
+    #prog-bar.ok { background: var(--good); }
+    #prog-bar.err { background: var(--bad); }
+    #status-msg { min-height: 0; font-size: var(--fs-xs); color: var(--good); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #status-msg.err { color: var(--bad); }
+    #status-msg:empty { display: none; }
+    .actions { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s2); }
+    .actions .btn-primary { grid-column: span 2; min-height: 38px; font-size: var(--fs-md); font-weight: 600; }
+    .actions #btn-stop { grid-column: span 2; }
+
+    /* ==========================================================================
+       Map area
+       ========================================================================== */
+    main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .map-wrap { position: relative; flex: 1; min-height: 0; }
+    #map { position: absolute; inset: 0; background: var(--bg-0); }
+    .map-overlay { position: absolute; z-index: 500; }
+    .legend { left: var(--s3); bottom: var(--s3); min-width: 148px; background: rgba(16, 22, 30, 0.94); border: 1px solid var(--line-strong); border-radius: var(--r3); box-shadow: var(--shadow-2); font-size: var(--fs-sm); backdrop-filter: blur(6px); }
+    .legend-toggle { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); width: 100%; padding: var(--s2) var(--s3); font: 600 var(--fs-sm) var(--font); color: var(--text); background: none; border: none; border-radius: var(--r3); cursor: pointer; }
+    .legend-toggle .ic { transition: transform 0.15s; color: var(--text-3); }
+    .legend.collapsed .legend-toggle .ic.chev { transform: rotate(-90deg); }
+    .legend-body { display: flex; flex-direction: column; gap: var(--s1); padding: 0 var(--s3) var(--s3); color: var(--text-2); }
+    .legend.collapsed .legend-body { display: none; }
+    .leg-ramp { display: flex; gap: var(--s2); align-items: center; }
+    .leg-swatch { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+    .map-banner { top: var(--s3); left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: var(--s2); max-width: min(560px, 80%); padding: var(--s2) var(--s3); font-size: var(--fs-sm); color: var(--text); background: rgba(16, 22, 30, 0.95); border: 1px solid var(--line-strong); border-radius: var(--r3); box-shadow: var(--shadow-2); }
+    .map-banner.warn { border-color: rgba(251, 191, 36, 0.6); }
+    .map-banner .ic { color: var(--warn); }
+    .map-banner.info .ic { color: var(--accent); }
+    .map-banner .banner-close { margin-left: var(--s1); }
+    /* leaflet chrome, dark */
+    .leaflet-container { font-family: var(--font); background: var(--bg-0); }
+    .leaflet-bar { border: 1px solid var(--line-strong) !important; box-shadow: var(--shadow-2) !important; border-radius: var(--r2) !important; overflow: hidden; }
+    .leaflet-bar a, .leaflet-bar a:hover { background-color: var(--bg-1); color: var(--text); border-bottom: 1px solid var(--line); }
+    .leaflet-bar a:hover { background-color: var(--bg-3); }
+    .leaflet-control-layers { background: var(--bg-1); color: var(--text); border: 1px solid var(--line-strong) !important; border-radius: var(--r3) !important; box-shadow: var(--shadow-2) !important; font-size: var(--fs-sm); }
+    .leaflet-control-layers-expanded { padding: var(--s2) var(--s3); }
+    .leaflet-control-layers-toggle { filter: invert(0.85); }
+    .leaflet-control-attribution { background: rgba(16, 22, 30, 0.8) !important; color: var(--text-3) !important; font-size: var(--fs-xs); }
+    .leaflet-control-attribution a { color: var(--text-2) !important; }
+    .leaflet-tooltip { color: var(--text); background: var(--bg-1); border: 1px solid var(--line-strong); box-shadow: var(--shadow-2); font-size: var(--fs-sm); border-radius: var(--r2); }
+    .leaflet-tooltip::before { display: none; }
+    body.drawing .leaflet-container { cursor: crosshair; }
+
+    /* ==========================================================================
+       Bottom drawer: histogram + quad inspector
+       ========================================================================== */
+    #bottom-bar { flex: none; background: var(--bg-1); border-top: 1px solid var(--line-strong); z-index: 20; }
+    .drawer-head { display: flex; align-items: center; gap: var(--s3); padding: 0 var(--s3); min-height: 40px; }
+    .drawer-toggle { display: flex; align-items: center; gap: var(--s2); padding: var(--s1) var(--s2); font: 600 var(--fs-md) var(--font); color: var(--text); background: none; border: none; border-radius: var(--r2); cursor: pointer; }
+    .drawer-toggle:hover { background: var(--bg-3); }
+    .drawer-toggle .ic { transition: transform 0.15s; color: var(--text-3); }
+    #bottom-bar.collapsed .drawer-toggle .ic { transform: rotate(-180deg); }
+    .drawer-peek { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); color: var(--text-3); }
+    .drawer-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 400px); gap: var(--s4); height: var(--drawer-body-h); padding: 0 var(--s4) var(--s4); }
+    #bottom-bar.collapsed .drawer-body { display: none; }
+    .drawer-section { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; min-height: 0; }
+    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); }
+    .section-title { font-size: var(--fs-md); font-weight: 650; }
+    .section-hint { font-size: var(--fs-xs); color: var(--text-3); }
+    #hist-wrap { min-width: 0; }
+    #hist { flex: 1; min-height: 0; display: flex; align-items: stretch; gap: 3px; padding: var(--s2) var(--s2) 0; overflow-x: auto; overflow-y: hidden; background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r3); }
+    #hist > .muted, #hist > .empty { margin: auto; }
+    .bar-col { display: flex; flex-direction: column; justify-content: flex-end; align-items: center; min-width: 22px; padding: 0 1px var(--s1); border-radius: var(--r1) var(--r1) 0 0; cursor: pointer; }
+    .bar-col:hover { background: var(--bg-3); }
+    .bar-col:focus-visible { outline-offset: -2px; }
+    .bar-col .bar-n { font-size: var(--fs-xs); line-height: 1; color: var(--text-3); margin-bottom: 2px; font-variant-numeric: tabular-nums; }
+    .bar-col:hover .bar-n, .bar-col.sel .bar-n { color: var(--text); }
+    .bar { width: 14px; border-radius: 3px 3px 0 0; transition: filter 0.12s; min-height: 3px; }
+    .bar-col:hover .bar { filter: brightness(1.25); }
+    .bar-col.sel { background: var(--accent-bg); box-shadow: inset 0 -2px 0 var(--accent); }
+    .bar-col.dim .bar { opacity: 0.4; }
+    .bar-yr { flex: none; margin-top: var(--s1); height: 34px; font-size: var(--fs-xs); line-height: 1; color: var(--text-2); font-variant-numeric: tabular-nums; writing-mode: vertical-rl; transform: rotate(180deg); }
+    .bar-col.sel .bar-yr { color: var(--accent); font-weight: 600; }
+    #hist.dense { gap: 1px; overflow-x: hidden; }
+    #hist.dense .bar-col { flex: 1 1 0; min-width: 2px; padding: 0 0 var(--s1); }
+    #hist.dense .bar { width: 100%; max-width: 14px; border-radius: 1px 1px 0 0; }
+    #hist.dense .bar-yr { overflow: visible; }
+    #hist.dense .bar-yr.skip { visibility: hidden; }
+    #cell-inspector { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s2) var(--s3); font-size: var(--fs-sm); background: var(--bg-2); border: 1px solid var(--line); border-radius: var(--r3); }
+    .insp-title { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s2); padding-bottom: var(--s2); font-size: var(--fs-md); }
+    .insp-title strong { font-weight: 650; }
+    .ed-row { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); padding: var(--s2) 0; border-top: 1px solid var(--line); }
+    .ed-main { min-width: 0; }
+    .ed-year { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); font-size: var(--fs-md); font-weight: 650; font-variant-numeric: tabular-nums; }
+    .ed-meta { margin-top: 2px; font-size: var(--fs-xs); color: var(--text-3); }
+    .ed-actions { display: flex; gap: var(--s1); flex: none; }
+
+    /* ==========================================================================
+       Toasts
+       ========================================================================== */
+    .toasts { position: absolute; top: var(--s4); left: 50%; transform: translateX(-50%); z-index: 1500; display: flex; flex-direction: column; align-items: center; gap: var(--s2); width: min(520px, calc(100% - 32px)); pointer-events: none; }
+    .toast { display: flex; align-items: flex-start; gap: var(--s2); width: 100%; padding: var(--s3); font-size: var(--fs-md); line-height: 1.4; color: var(--text); background: var(--bg-1); border: 1px solid var(--line-strong); border-left: 3px solid var(--accent); border-radius: var(--r3); box-shadow: var(--shadow-3); pointer-events: auto; animation: toast-in 0.18s ease-out; word-break: break-word; }
+    .toast.ok { border-left-color: var(--good); }
+    .toast.err { border-left-color: var(--bad); }
+    .toast .ic { margin-top: 1px; }
+    .toast.ok .ic { color: var(--good); }
+    .toast.err .ic { color: var(--bad); }
+    .toast.info .ic { color: var(--accent); }
+    .toast .t-msg { flex: 1; min-width: 0; }
+    .toast .t-x { padding: 0; width: 20px; height: 20px; display: grid; place-items: center; color: var(--text-3); background: none; border: none; border-radius: var(--r1); cursor: pointer; }
+    .toast .t-x:hover { color: var(--text); background: var(--bg-3); }
+    .toast.leaving { opacity: 0; transform: translateY(-6px); transition: opacity 0.2s, transform 0.2s; }
+    @keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } }
+
+    /* ==========================================================================
+       Help modal
+       ========================================================================== */
+    .modal-backdrop { position: fixed; inset: 0; z-index: 2000; display: none; align-items: center; justify-content: center; padding: var(--s5); background: rgba(3, 7, 12, 0.72); backdrop-filter: blur(3px); }
+    .modal-backdrop.open { display: flex; }
+    .modal { display: flex; flex-direction: column; width: 100%; max-width: 700px; max-height: 86vh; background: var(--bg-1); border: 1px solid var(--line-strong); border-radius: var(--r4); box-shadow: var(--shadow-3); }
+    .modal-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s4) var(--s5); border-bottom: 1px solid var(--line); }
+    .modal-head h2 { font-size: var(--fs-xl); font-weight: 650; letter-spacing: -0.01em; }
+    .modal-body { overflow-y: auto; padding: var(--s4) var(--s5) var(--s5); font-size: var(--fs-md); line-height: 1.6; color: var(--text-2); }
+    .modal-body h3 { margin: var(--s5) 0 var(--s2); font-size: var(--fs-md); font-weight: 650; color: var(--accent); }
+    .modal-body ol, .modal-body ul { margin: var(--s1) 0 var(--s2) var(--s5); padding: 0; }
+    .modal-body li { margin-bottom: var(--s1); }
+    .modal-body strong { color: var(--text); }
+    .modal-body p { margin: var(--s1) 0; }
+    .kbd { font-family: var(--mono); font-size: var(--fs-xs); padding: 1px var(--s2); color: var(--text); background: var(--bg-3); border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: var(--r1); }
+
+    /* ==========================================================================
+       Responsive
+       ========================================================================== */
+    @media (max-width: 1200px) {
+      :root { --sidebar-w: 360px; }
+      .drawer-body { grid-template-columns: minmax(0, 1fr) 300px; }
+    }
+    @media (max-height: 760px) {
+      :root { --drawer-body-h: 190px; }
+      .stat-lbl { font-size: 10px; line-height: 1.2; }
+      .stat { padding: var(--s1) var(--s2); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { animation: none !important; transition: none !important; }
+    }
   </style>
 </head>
 <body>
+  <!-- Icon sprite -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-logo" viewBox="0 0 16 16"><path d="M1.5 10.5c1.3-3.6 3.6-5.6 6.4-5.6 3 0 4.6 2 4.6 4.1 0 2.2-2.1 3.5-4.4 3.5-2.6 0-5-.7-6.6-2z"/><path d="M5 9.7c.8-1.6 2-2.3 3.2-2.3 1.2 0 1.9.7 1.9 1.5 0 1-1 1.7-2.2 1.7-1.2 0-2.2-.3-2.9-.9z"/><path d="M12.5 3.2l1.6-1.2M13 5.2h2"/></symbol>
+      <symbol id="i-area" viewBox="0 0 16 16"><path d="M2 4.2l4-1.8 4 2 4-1.8v9.4l-4 1.8-4-2-4 1.8z"/><path d="M6 2.4v9.4M10 4.4v9.4"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 16 16"><path d="M2 4.5h5.5M11.5 4.5H14M2 8h2M8 8h6M2 11.5h7M13 11.5h1"/><circle cx="9.5" cy="4.5" r="1.7"/><circle cx="6" cy="8" r="1.7"/><circle cx="11" cy="11.5" r="1.7"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.8 4.2a1 1 0 0 1 1-1h3.2l1.5 1.6h6.7a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H2.8a1 1 0 0 1-1-1z"/></symbol>
+      <symbol id="i-review" viewBox="0 0 16 16"><rect x="3.2" y="2.5" width="9.6" height="11.5" rx="1.5"/><path d="M6 2.5V1.6h4v.9M5.6 8.3l1.8 1.8 3-3.5"/></symbol>
+      <symbol id="i-save" viewBox="0 0 16 16"><path d="M3 2.5h8l2 2V13a.5.5 0 0 1-.5.5h-9A.5.5 0 0 1 3 13z"/><path d="M5.5 2.5v3h4v-3M5.5 13.5v-4h5v4"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.5 8s2.3-4.5 6.5-4.5S14.5 8 14.5 8s-2.3 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></symbol>
+      <symbol id="i-play" viewBox="0 0 16 16"><path d="M5 3.2v9.6l7.6-4.8z"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.2"/></symbol>
+      <symbol id="i-check" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7"/></symbol>
+      <symbol id="i-chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></symbol>
+      <symbol id="i-help" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2"/><path d="M6.2 6.3a1.9 1.9 0 1 1 2.7 1.7c-.6.3-.9.7-.9 1.4M8 11.6v.01"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 16 16"><path d="M8 2l6 3.2L8 8.4 2 5.2z"/><path d="M2 8l6 3.2L14 8M2 10.8L8 14l6-3.2"/></symbol>
+      <symbol id="i-pin" viewBox="0 0 16 16"><path d="M8 14s4.5-4 4.5-7.5a4.5 4.5 0 0 0-9 0C3.5 10 8 14 8 14z"/><circle cx="8" cy="6.5" r="1.6"/></symbol>
+      <symbol id="i-ban" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6"/><path d="M4 4l8 8"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.2 8A5.2 5.2 0 1 1 11.7 4.3M13.2 2.4v2.6h-2.6"/></symbol>
+      <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v8M4.5 7.5L8 11l3.5-3.5M3 13.5h10"/></symbol>
+      <symbol id="i-external" viewBox="0 0 16 16"><path d="M9 2.5h4.5V7M13.5 2.5L7 9M11.5 9.5v3a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h3"/></symbol>
+      <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2"/><path d="M8 7.3v3.7M8 5v.01"/></symbol>
+      <symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2.4l6.2 10.8H1.8z"/><path d="M8 6.6v3M8 11.4v.01"/></symbol>
+      <symbol id="i-rect" viewBox="0 0 16 16"><rect x="2.5" y="3.5" width="11" height="9" rx="1" stroke-dasharray="2.2 2"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 16 16"><rect x="1.8" y="3" width="12.4" height="10" rx="1.6"/><path d="M4.6 6.4l2 1.6-2 1.6M8.4 10h3"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.8 4.5h10.4M6.2 4.5V3h3.6v1.5M4.3 4.5l.7 8.5h6l.7-8.5"/></symbol>
+      <symbol id="i-chart" viewBox="0 0 16 16"><path d="M2.5 13.5h11M4.5 13.5V8M8 13.5V3.5M11.5 13.5V6"/></symbol>
+    </defs>
+  </svg>
+
   <aside>
-    <h1>
-      <span>OpenTopoMosaic Planner</span>
-      <span style="display:flex; gap:6px; align-items:center;">
-        <span class="badge" id="cat-badge">loading…</span>
-        <button id="btn-help" style="padding:2px 8px; font-size:11.5px;">? Help</button>
-      </span>
-    </h1>
-
-    <div class="card">
-      <h2>1. Area of Interest</h2>
-      <div class="tabs" id="aoi-tabs">
-        <button data-mode="bbox" class="active">Draw BBox</button>
-        <button data-mode="cells">Pick Quads</button>
-        <button data-mode="state">State</button>
-        <button data-mode="county">County</button>
-        <button data-mode="country">Entire Country</button>
-        <button data-mode="saved">Saved GeoJSON</button>
+    <header class="brand">
+      <div class="brand-logo"><svg class="ic"><use href="#i-logo"/></svg></div>
+      <div class="brand-text">
+        <h1 class="brand-title">OpenTopoMosaic</h1>
+        <div class="brand-sub">Area &amp; Edition Planner</div>
       </div>
-
-      <div id="pane-bbox">
-        <div class="row">
-          <button id="btn-draw-bbox" class="primary" style="flex:1">Drag Rectangle on Map</button>
-          <button id="btn-clear-aoi">Clear</button>
-        </div>
-        <div class="grid2">
-          <div><label>West</label><input id="bbox-w" type="number" step="0.01" value="-85.85" /></div>
-          <div><label>East</label><input id="bbox-e" type="number" step="0.01" value="-85.20" /></div>
-          <div><label>South</label><input id="bbox-s" type="number" step="0.01" value="35.95" /></div>
-          <div><label>North</label><input id="bbox-n" type="number" step="0.01" value="36.38" /></div>
-        </div>
-        <div class="row" style="margin-top:6px"><button id="btn-apply-bbox" style="width:100%">Apply Coordinates</button></div>
-      </div>
-
-      <div id="pane-cells" style="display:none">
-        <p class="muted" style="margin:0 0 6px 0">Query a BBox first, then click quads on the map to toggle them in or out of your selection.</p>
-        <div class="row">
-          <button id="btn-clear-cells">Clear Picked (<span id="picked-count">0</span>)</button>
-        </div>
-      </div>
-
-      <div id="pane-state" style="display:none">
-        <label>State in Catalog</label>
-        <div class="row">
-          <select id="sel-state"></select>
-          <button id="btn-load-state" class="primary">Load</button>
-        </div>
-      </div>
-
-      <div id="pane-county" style="display:none">
-        <label>County GEOID (e.g. 47141) or Name</label>
-        <div class="row">
-          <input id="inp-county" placeholder="47141 or Putnam" />
-          <button id="btn-load-county" class="primary">Lookup</button>
-        </div>
-      </div>
-
-      <div id="pane-country" style="display:none">
-        <p class="muted" style="margin:0 0 8px 0">
-          Select all 7.5′ cells across the <strong>contiguous United States (48 states + DC)</strong>.
-          The map previews 1°×0.5° blocks for speed while computing exact nationwide quad counts, year histograms, and disk estimates.
-        </p>
-        <button id="btn-load-country" class="primary" style="width:100%">Load Entire Country (CONUS)</button>
-      </div>
-
-      <div id="pane-saved" style="display:none">
-        <label>Region GeoJSON in &lt;work&gt;/regions/</label>
-        <div class="row">
-          <select id="sel-saved"></select>
-          <button id="btn-load-saved" class="primary">Load</button>
-        </div>
-        <label style="margin-top:6px">Or Upload Local GeoJSON File</label>
-        <input type="file" id="inp-gj-file" accept=".geojson,.json" />
-      </div>
+      <button id="btn-help" class="btn btn-ghost btn-sm" title="How this planner works (?)" aria-haspopup="dialog"><svg class="ic"><use href="#i-help"/></svg><span class="lbl">Help</span></button>
+    </header>
+    <div class="brand-status">
+      <span class="status-pill" id="cat-badge" data-state="loading" role="status">Connecting to catalog…</span>
     </div>
 
-    <div class="card">
-      <h2>2. Narrow Editions</h2>
-      <div class="grid2">
-        <div>
-          <label>Scale Band</label>
-          <select id="sel-band">
-            <option value="24k">24k (7.5' quads)</option>
-            <option value="62k">62.5k (15' quads)</option>
-            <option value="100k">100k (30'x60')</option>
-            <option value="250k">250k (1°x2°)</option>
-            <option value="multiscale">All Scale Bands (250k→24k)</option>
-          </select>
-        </div>
-        <div>
-          <label>Edition Rule</label>
-          <select id="sel-rule">
-            <option value="latest">Latest edition</option>
-            <option value="earliest">Earliest edition</option>
-            <option value="nearest">Nearest Year (distribution + bias)</option>
-            <option value="series">Series window (from–to)</option>
-            <option value="decade">Strict decade</option>
-            <option value="edition">Exact Edition (map year + imprint)</option>
-            <option value="all_editions">Every Edition Dataset (per year type)</option>
-            <option value="custom_order">Custom year priority</option>
-          </select>
-        </div>
-      </div>
+    <nav class="stepper" id="stepper" role="tablist" aria-label="Planning steps">
+      <button class="step active" role="tab" aria-selected="true" aria-controls="panel-area" data-step="area" id="step-area" title="Choose the area of interest">
+        <span class="step-dot"><span>1</span><svg class="ic"><use href="#i-check"/></svg></span>Area
+      </button>
+      <button class="step" role="tab" aria-selected="false" aria-controls="panel-editions" data-step="editions" id="step-editions" title="Choose which map editions to use">
+        <span class="step-dot"><span>2</span><svg class="ic"><use href="#i-check"/></svg></span>Editions
+      </button>
+      <button class="step" role="tab" aria-selected="false" aria-controls="panel-output" data-step="output" id="step-output" title="Set the output folder and run options">
+        <span class="step-dot"><span>3</span><svg class="ic"><use href="#i-check"/></svg></span>Output
+      </button>
+      <button class="step" role="tab" aria-selected="false" aria-controls="panel-review" data-step="review" id="step-review" title="Review built outputs and run tools">
+        <span class="step-dot"><span>4</span><svg class="ic"><use href="#i-check"/></svg></span>Review
+      </button>
+    </nav>
 
-      <div id="rule-nearest" style="display:none; margin-top:8px">
-        <div class="grid2">
-          <div><label>Target Year (base or rev)</label><input id="inp-target-year" type="number" value="1975" /></div>
-          <div>
-            <label>Age Bias: <span id="lbl-year-bias" style="color:var(--accent)">Balanced (0.0)</span></label>
-            <input id="inp-year-bias" type="range" min="-1" max="1" step="0.1" value="0" />
+    <div class="panels">
+      <!-- ============ Step 1: Area ============ -->
+      <section class="panel" id="panel-area" role="tabpanel" aria-labelledby="step-area" data-panel="area">
+        <div class="panel-head">
+          <h2>Area of interest</h2>
+          <p>Define what to map. Draw on the map, or load a state, county or boundary file.</p>
+        </div>
+
+        <div class="group">
+          <div class="seg" id="aoi-tabs" role="group" aria-label="Area selection method">
+            <button data-mode="bbox" class="active" title="Drag a rectangle on the map or type coordinates">Draw box</button>
+            <button data-mode="cells" title="Click individual 7.5′ quads on the map">Pick quads</button>
+            <button data-mode="state" title="Select every quad in a state">State</button>
+            <button data-mode="county" title="Look up a county by FIPS GEOID or name">County</button>
+            <button data-mode="country" title="All contiguous-US quads (very large)">Country</button>
+            <button data-mode="saved" title="Use a saved or uploaded GeoJSON boundary">GeoJSON</button>
+          </div>
+
+          <div id="pane-bbox" class="stack">
+            <div class="row">
+              <button id="btn-draw-bbox" class="btn btn-primary grow"><svg class="ic"><use href="#i-rect"/></svg><span class="lbl">Drag rectangle on map</span></button>
+              <button id="btn-clear-aoi" class="btn" title="Clear the area and any picks, pins and bans">Clear</button>
+            </div>
+            <div class="grid-2">
+              <div class="field"><label for="bbox-w">West (°)</label><input id="bbox-w" type="number" step="0.01" value="-85.85" /></div>
+              <div class="field"><label for="bbox-e">East (°)</label><input id="bbox-e" type="number" step="0.01" value="-85.20" /></div>
+              <div class="field"><label for="bbox-s">South (°)</label><input id="bbox-s" type="number" step="0.01" value="35.95" /></div>
+              <div class="field"><label for="bbox-n">North (°)</label><input id="bbox-n" type="number" step="0.01" value="36.38" /></div>
+            </div>
+            <button id="btn-apply-bbox" class="btn btn-block">Apply coordinates</button>
+          </div>
+
+          <div id="pane-cells" class="stack" hidden>
+            <p class="field-hint">Query a box first, then click quads on the map to toggle them in or out of your selection. Picked quads get a white outline.</p>
+            <button id="btn-clear-cells" class="btn btn-block">Clear picked (<span id="picked-count">0</span>)</button>
+          </div>
+
+          <div id="pane-state" class="field" hidden>
+            <label for="sel-state">State in catalog</label>
+            <div class="input-row">
+              <select id="sel-state"></select>
+              <button id="btn-load-state" class="btn btn-primary">Load</button>
+            </div>
+            <div class="field-hint">Builds run state-wide in 1°×0.5° blocks, with intermediate clips pruned.</div>
+          </div>
+
+          <div id="pane-county" class="field" hidden>
+            <label for="inp-county">County GEOID or name</label>
+            <div class="input-row">
+              <input id="inp-county" placeholder="47141 or Putnam" />
+              <button id="btn-load-county" class="btn btn-primary">Look up</button>
+            </div>
+            <div class="field-hint">GEOID is the 5-digit Census FIPS code (state + county), e.g. 47141.</div>
+          </div>
+
+          <div id="pane-country" class="stack" hidden>
+            <p class="field-hint">Selects all 7.5′ cells across the <strong>contiguous United States (48 states + DC)</strong>. The map previews 1°×0.5° blocks for speed while computing exact nationwide quad counts, year histograms and disk estimates.</p>
+            <button id="btn-load-country" class="btn btn-primary btn-block">Load entire country (CONUS)</button>
+          </div>
+
+          <div id="pane-saved" class="stack" hidden>
+            <div class="field">
+              <label for="sel-saved">Saved region (<code>&lt;work&gt;/regions/</code>)</label>
+              <div class="input-row">
+                <select id="sel-saved"></select>
+                <button id="btn-load-saved" class="btn btn-primary">Load</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="inp-gj-file">Or upload a local GeoJSON file</label>
+              <input type="file" id="inp-gj-file" accept=".geojson,.json" />
+            </div>
           </div>
         </div>
-        <div class="muted" style="font-size:10.5px; margin-top:2px;">Closest base or photorevised year wins (base year wins ties). Slide left to bias older (before year), right for newer (after year).</div>
-      </div>
 
-      <div id="rule-series" style="display:none; margin-top:8px" class="grid2">
-        <div><label>Series From</label><input id="inp-from" type="number" value="1950" /></div>
-        <div><label>Series To</label><input id="inp-to" type="number" value="1959" /></div>
-      </div>
-      <div id="rule-decade" style="display:none; margin-top:8px">
-        <label>Decade Start Year</label>
-        <input id="inp-decade" type="number" step="10" value="1950" />
-      </div>
-      <div id="rule-edition" style="display:none; margin-top:8px" class="grid2">
-        <div><label>Map Year (date_on_map)</label><input id="inp-ed-year" type="number" placeholder="e.g. 1954" /></div>
-        <div><label>Revision / Imprint Year</label><input id="inp-ed-imprint" type="number" placeholder="e.g. 1983" /></div>
-      </div>
-      <div id="rule-all-editions" style="display:none; margin-top:8px">
-        <label>Generate Layer Per Year Type</label>
-        <select id="sel-layer-by">
-          <option value="year_imprint">Map Year + Revision (e.g. y1954_imp1983)</option>
-          <option value="year">Map Year only (e.g. y1954)</option>
-          <option value="imprint">Revision / Imprint Year only (e.g. imp1983)</option>
-        </select>
-        <div class="row" style="margin-top:6px; justify-content:space-between;">
-          <span class="muted" id="ed-layers-count">0 layers in AOI</span>
-          <span style="display:flex; gap:4px;">
-            <button id="btn-ed-all" style="padding:2px 6px; font-size:11px;">All</button>
-            <button id="btn-ed-none" style="padding:2px 6px; font-size:11px;">None</button>
-          </span>
+        <div class="aoi-summary" id="aoi-summary"><svg class="ic"><use href="#i-area"/></svg><span id="aoi-summary-text">No area selected yet.</span></div>
+
+        <div class="panel-next"><button class="btn btn-ghost btn-sm" data-goto="editions">Next: Editions <svg class="ic"><use href="#i-chev"/></svg></button></div>
+      </section>
+
+      <!-- ============ Step 2: Editions ============ -->
+      <section class="panel" id="panel-editions" role="tabpanel" aria-labelledby="step-editions" data-panel="editions" hidden>
+        <div class="panel-head">
+          <h2>Choose editions</h2>
+          <p>Each quad has been printed many times. Decide which edition wins for every quad in your area.</p>
         </div>
-        <div id="ed-layers-list" style="max-height:130px; overflow-y:auto; background:#0f1419; border:1px solid var(--border); border-radius:6px; padding:6px; font-size:11.5px;"></div>
-        <div class="row" style="margin-top:6px;">
-          <button id="btn-dl-csv" style="flex:1; font-size:11.5px;">Dataset CSV</button>
-          <button id="btn-dl-json" style="flex:1; font-size:11.5px;">JSON</button>
-          <button id="btn-dl-pdf" style="flex:1; font-size:11.5px;">PDF Report</button>
+
+        <div class="group">
+          <div class="group-title">Scale &amp; rule</div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="sel-band">Scale band</label>
+              <select id="sel-band">
+                <option value="24k">24k (7.5' quads)</option>
+                <option value="62k">62.5k (15' quads)</option>
+                <option value="100k">100k (30'x60')</option>
+                <option value="250k">250k (1°x2°)</option>
+                <option value="multiscale">All Scale Bands (250k→24k)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="sel-rule">Edition rule</label>
+              <select id="sel-rule">
+                <option value="latest">Latest edition</option>
+                <option value="earliest">Earliest edition</option>
+                <option value="nearest">Nearest Year (distribution + bias)</option>
+                <option value="series">Series window (from–to)</option>
+                <option value="decade">Strict decade</option>
+                <option value="edition">Exact Edition (map year + imprint)</option>
+                <option value="all_editions">Every Edition Dataset (per year type)</option>
+                <option value="custom_order">Custom year priority</option>
+              </select>
+            </div>
+          </div>
+          <div class="rule-help"><svg class="ic"><use href="#i-info"/></svg><span id="rule-help-text">Picks the newest line-drawn edition for every quad.</span></div>
+
+          <div id="rule-nearest" class="subpanel" hidden>
+            <div class="grid-2">
+              <div class="field"><label for="inp-target-year">Target year (base or rev.)</label><input id="inp-target-year" type="number" value="1975" /></div>
+              <div class="field">
+                <label for="inp-year-bias">Age bias: <span id="lbl-year-bias" class="bias-val">Balanced (0.0)</span></label>
+                <input id="inp-year-bias" type="range" min="-1" max="1" step="0.1" value="0" />
+              </div>
+            </div>
+            <div class="field-hint">Closest base or photorevised year wins (base year wins ties). Slide left to prefer older editions (before the year), right for newer (after).</div>
+          </div>
+
+          <div id="rule-series" class="subpanel grid-2" hidden>
+            <div class="field"><label for="inp-from">Series from</label><input id="inp-from" type="number" value="1950" /></div>
+            <div class="field"><label for="inp-to">Series to</label><input id="inp-to" type="number" value="1959" /></div>
+          </div>
+          <div id="rule-decade" class="subpanel" hidden>
+            <div class="field"><label for="inp-decade">Decade start year</label><input id="inp-decade" type="number" step="10" value="1950" /></div>
+          </div>
+          <div id="rule-edition" class="subpanel grid-2" hidden>
+            <div class="field"><label for="inp-ed-year">Map year <span class="muted">(date_on_map)</span></label><input id="inp-ed-year" type="number" placeholder="e.g. 1954" /></div>
+            <div class="field"><label for="inp-ed-imprint">Revision / imprint year</label><input id="inp-ed-imprint" type="number" placeholder="e.g. 1983" /></div>
+          </div>
+          <div id="rule-all-editions" class="subpanel" hidden>
+            <div class="field">
+              <label for="sel-layer-by">Generate one layer per…</label>
+              <select id="sel-layer-by">
+                <option value="year_imprint">Map Year + Revision (e.g. y1954_imp1983)</option>
+                <option value="year">Map Year only (e.g. y1954)</option>
+                <option value="imprint">Revision / Imprint Year only (e.g. imp1983)</option>
+              </select>
+            </div>
+            <div class="row-between">
+              <span class="muted num" id="ed-layers-count">0 layers in AOI</span>
+              <span class="row"><button id="btn-ed-all" class="btn btn-sm">All</button><button id="btn-ed-none" class="btn btn-sm">None</button></span>
+            </div>
+            <div id="ed-layers-list" class="ed-layers"></div>
+            <div class="row">
+              <button id="btn-dl-csv" class="btn btn-sm grow" title="Download the edition dataset as CSV"><svg class="ic"><use href="#i-download"/></svg>CSV</button>
+              <button id="btn-dl-json" class="btn btn-sm grow" title="Download the edition dataset as JSON"><svg class="ic"><use href="#i-download"/></svg>JSON</button>
+              <button id="btn-dl-pdf" class="btn btn-sm grow" title="Download a PDF report of the edition dataset"><svg class="ic"><use href="#i-download"/></svg>PDF</button>
+            </div>
+          </div>
+          <div id="rule-custom" class="subpanel" hidden>
+            <div class="field">
+              <label for="inp-custom-years">Priority years (first wins)</label>
+              <input id="inp-custom-years" placeholder="1955, 1954, 1956, 1950" />
+              <div class="field-hint">Comma-separated, or click bars in the histogram drawer to add years.</div>
+            </div>
+            <div class="chips" id="custom-chips"></div>
+          </div>
         </div>
-      </div>
-      <div id="rule-custom" style="display:none; margin-top:8px">
-        <label>Priority Years (comma-separated, first wins — or click histogram bars)</label>
-        <input id="inp-custom-years" placeholder="1955, 1954, 1956, 1950" />
-        <div class="chips" id="custom-chips"></div>
-      </div>
 
-      <div class="grid2" style="margin-top:8px">
-        <div><label>Min Year Filter</label><input id="inp-ymin" type="number" placeholder="any" /></div>
-        <div><label>Max Year Filter</label><input id="inp-ymax" type="number" placeholder="any" /></div>
-      </div>
+        <div class="group">
+          <div class="group-title">Filters</div>
+          <div class="grid-2">
+            <div class="field"><label for="inp-ymin">Earliest year</label><input id="inp-ymin" type="number" placeholder="any" /></div>
+            <div class="field"><label for="inp-ymax">Latest year</label><input id="inp-ymax" type="number" placeholder="any" /></div>
+          </div>
+          <div class="stack-sm">
+            <label class="check"><input type="checkbox" id="chk-excl-ortho" checked /><span><span class="check-t">Exclude orthophoto / planimetric</span><span class="check-h">Skip aerial-photo and contour-less editions so only real line-drawn topo maps are used (recommended).</span></span></label>
+            <label class="check"><input type="checkbox" id="chk-std-only" /><span><span class="check-t">Standard release only</span><span class="check-h">Skip “Advance” preliminary printings.</span></span></label>
+            <label class="check"><input type="checkbox" id="chk-wood-only" /><span><span class="check-t">Woodland-tagged editions only</span><span class="check-h">Keep scans with the green woodland tint plate.</span></span></label>
+            <label class="check"><input type="checkbox" id="chk-red-grid" /><span><span class="check-t">Remove red PLSS / land-survey lines</span><span class="check-h">Detects and repairs printed red survey grids during clipping.</span></span></label>
+          </div>
+        </div>
 
-      <div style="margin-top:8px; display:flex; flex-direction:column; gap:4px; font-size:12px;">
-        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
-          <input type="checkbox" id="chk-excl-ortho" checked /> Exclude Orthophoto / Planimetric
-        </label>
-        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
-          <input type="checkbox" id="chk-std-only" /> Standard release only (skip Advance)
-        </label>
-        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
-          <input type="checkbox" id="chk-wood-only" /> Woodland-tagged editions only
-        </label>
-        <label style="margin:0; display:flex; gap:6px; align-items:center; color:var(--text);">
-          <input type="checkbox" id="chk-red-grid" /> Remove red PLSS / land-survey lines
-        </label>
-      </div>
+        <div class="panel-next"><button class="btn btn-ghost btn-sm" data-goto="output">Next: Output <svg class="ic"><use href="#i-chev"/></svg></button></div>
+      </section>
+
+      <!-- ============ Step 3: Output ============ -->
+      <section class="panel" id="panel-output" role="tabpanel" aria-labelledby="step-output" data-panel="output" hidden>
+        <div class="panel-head">
+          <h2>Output &amp; run options</h2>
+          <p>Choose where results go and how the build runs. Use the action bar below to save, preview or build.</p>
+        </div>
+
+        <div class="group">
+          <div class="group-title"><span>Output folder</span><span class="badge" id="disk-badge" title="Free space on the output drive">Disk: unknown</span></div>
+          <div class="field">
+            <label for="inp-workdir">Output / work directory</label>
+            <div class="input-row">
+              <input id="inp-workdir" placeholder="/Users/.../histopo-work" />
+              <button id="btn-browse-dir" class="btn" title="Pick output folder">Browse…</button>
+              <button id="btn-set-dir" class="btn" title="Apply output folder">Apply</button>
+            </div>
+            <div class="field-hint">Raw scans are cached in <code>cache/downloads</code> and shared by all areas.</div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label for="inp-aoiname">AOI name</label><input id="inp-aoiname" value="putnam_gui" /></div>
+            <div class="field"><label for="inp-geoid">GEOID</label><input id="inp-geoid" value="00000" /></div>
+          </div>
+          <div class="field-hint">AOI name becomes the folder and file prefix. GEOID is the Census code stored in the config (00000 for custom areas).</div>
+        </div>
+
+        <div class="group">
+          <div class="group-title">Run options</div>
+          <label class="check"><input type="checkbox" id="chk-prune" /><span><span class="check-t">Prune intermediate clips</span><span class="check-h">Delete the clipped per-sheet rasters after a clean mosaic. Saves a lot of disk; sheets are re-fetched if a rebuild is needed.</span></span></label>
+          <label class="check"><input type="checkbox" id="chk-blocks-mode" /><span><span class="check-t">Use block runner</span><span class="check-h">Splits big areas into 1°×0.5° blocks via <code>scripts/blocks.py</code>, then combines them. Use for states and the whole country.</span></span></label>
+          <div id="blocks-opts" class="subpanel grid-3" hidden>
+            <div class="field"><label for="inp-min-free">Min free GB</label><input id="inp-min-free" type="number" placeholder="50" /></div>
+            <div class="field"><label for="inp-budget">Budget GB</label><input id="inp-budget" type="number" placeholder="any" /></div>
+            <div class="field"><label for="inp-blk-jobs">Jobs</label><input id="inp-blk-jobs" type="number" placeholder="1" /></div>
+            <div class="field-hint" style="grid-column: 1 / -1">Min free: pause when the drive drops below this. Budget: cap total disk used. Jobs: blocks processed in parallel.</div>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-title"><span>Command line</span><button id="btn-copy-cli" class="btn btn-sm" hidden><svg class="ic"><use href="#i-copy"/></svg>Copy CLI</button></div>
+          <div class="empty boxed" id="cli-empty"><svg class="ic"><use href="#i-terminal"/></svg><span>Save the config to see the equivalent <code>histopo</code> commands. Live job output appears here while running.</span></div>
+          <pre id="cli-out" class="cli-pre" style="display:none"></pre>
+        </div>
+
+        <div class="group">
+          <div class="group-title">Storage</div>
+          <button id="btn-clean" class="btn btn-block" title="Deduplicate shared downloads and remove pruned scratch files"><svg class="ic"><use href="#i-trash"/></svg><span class="lbl">Clean &amp; dedupe storage</span></button>
+          <div class="field-hint">Reclaims disk by removing duplicate downloads and scratch files left behind by pruned runs.</div>
+        </div>
+      </section>
+
+      <!-- ============ Step 4: Review ============ -->
+      <section class="panel" id="panel-review" role="tabpanel" aria-labelledby="step-review" data-panel="review" hidden>
+        <div class="panel-head">
+          <div class="row-between"><h2>Review &amp; tools</h2><button id="btn-refresh-out" class="btn btn-sm"><svg class="ic"><use href="#i-refresh"/></svg>Refresh</button></div>
+          <p>Inspect built mosaics, triage quarantined scans, and export or audit the result.</p>
+        </div>
+
+        <div class="group">
+          <div class="group-title">Built outputs</div>
+          <div id="out-rasters" class="stack-sm"><div class="empty boxed"><svg class="ic"><use href="#i-layers"/></svg><strong>No built mosaic yet</strong><span>Run <em>Build mosaic</em> for this AOI and it will appear here.</span></div></div>
+          <div id="out-pdfs" class="row wrap"></div>
+        </div>
+
+        <div class="group">
+          <div class="group-title">Quarantine triage</div>
+          <div id="out-quarantine" class="stack-sm"></div>
+          <div class="field-hint" id="q-hint">Scans that failed QA appear here. <b>qa_accept</b> keeps a scan despite the check; <b>Force NAD27</b> overrides its datum; <b>Ban</b> excludes it. Choices are written to <code>overrides.toml</code>.</div>
+        </div>
+
+        <div class="group">
+          <div class="group-title">Export</div>
+          <div class="tool-grid">
+            <button id="btn-export-pmtiles" class="btn btn-sm" title="Export the mosaic as a single PMTiles archive">Export PMTiles</button>
+            <button id="btn-export-web" class="btn btn-sm" title="Export a static web viewer with edition explorer">Export web viewer</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-title">Audit</div>
+          <div class="tool-grid">
+            <button id="btn-years-audit" class="btn btn-sm span-2" title="Evaluate which exact years or decades cover the area">Years matrix</button>
+            <button id="btn-align-check" class="btn btn-sm" title="Measure alignment against 3DEP contours and NHD flowlines">Check 3DEP / NHD alignment</button>
+            <button id="btn-align-apply" class="btn btn-sm" title="Write the measured per-sheet shifts to overrides.toml">Auto-apply shifts</button>
+          </div>
+          <div class="field-hint">Alignment checks only measure; <em>Auto-apply shifts</em> writes corrections to <code>overrides.toml</code>.</div>
+        </div>
+
+        <div class="group">
+          <div class="group-title">Benchmark</div>
+          <div class="field">
+            <label for="inp-bench-base">Baseline AOI</label>
+            <div class="input-row">
+              <input id="inp-bench-base" placeholder="baseline AOI name or path" />
+              <button id="btn-bench-compare" class="btn" title="Compare speed and quality of this AOI against a baseline run">Compare</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
 
-    <div class="card">
-      <h2>3. Selection Summary</h2>
-      <div class="stat-grid">
-        <div class="stat-box"><div class="stat-val" id="st-cells">0</div><div class="stat-lbl">Quads</div></div>
-        <div class="stat-box"><div class="stat-val" id="st-cov">0%</div><div class="stat-lbl">Coverage</div></div>
-        <div class="stat-box"><div class="stat-val" id="st-size">0 MB</div><div class="stat-lbl">Est. COG</div></div>
-        <div class="stat-box"><div class="stat-val" id="st-time">0s</div><div class="stat-lbl">Est. Build Time</div></div>
+    <!-- Persistent action bar -->
+    <footer class="actionbar" aria-label="Selection summary and actions">
+      <div class="stats" aria-live="polite">
+        <div class="stat"><div class="stat-val" id="st-cells">0</div><div class="stat-lbl">Quads</div></div>
+        <div class="stat"><div class="stat-val" id="st-cov">0%</div><div class="stat-lbl">Coverage</div></div>
+        <div class="stat"><div class="stat-val" id="st-size">0 MB</div><div class="stat-lbl">Est. size</div></div>
+        <div class="stat"><div class="stat-val" id="st-time">0s</div><div class="stat-lbl">Est. time</div></div>
       </div>
-      <div class="muted" style="margin-top:6px" id="st-years">Select an area to inspect editions.</div>
-      <div class="muted" style="margin-top:2px" id="st-time-detail"></div>
-    </div>
-
-    <div class="card">
-      <h2>4. Output Directory &amp; Run</h2>
-      <div class="row" style="justify-content:space-between; margin-bottom:2px;">
-        <label style="margin:0">Output / Work Directory</label>
-        <span class="badge" id="disk-badge" style="font-size:10.5px;">-- GB free</span>
+      <div class="summary-lines">
+        <div id="st-years">Select an area to inspect editions.</div>
+        <div id="st-time-detail"></div>
       </div>
-      <div class="row" style="margin-top:2px">
-        <input id="inp-workdir" placeholder="/Users/.../histopo-work" style="flex:1" />
-        <button id="btn-browse-dir" title="Pick output folder">Browse…</button>
-        <button id="btn-set-dir" title="Apply output folder">Apply</button>
+      <div class="progress" id="prog-wrap" hidden>
+        <div class="progress-meta"><span id="prog-label">Starting…</span><span id="prog-pct">0%</span></div>
+        <div class="progress-track"><div id="prog-bar"></div></div>
+        <button id="btn-view-log" class="btn btn-ghost btn-sm" style="align-self:flex-start"><svg class="ic"><use href="#i-terminal"/></svg>View live log</button>
       </div>
-      <div class="grid2" style="margin-top:6px">
-        <div><label>AOI Name</label><input id="inp-aoiname" value="putnam_gui" /></div>
-        <div><label>GEOID</label><input id="inp-geoid" value="00000" /></div>
+      <div id="status-msg" role="status"></div>
+      <div class="actions">
+        <button id="btn-save" class="btn" title="Write the config, AOI GeoJSON and dataset files to the output folder"><svg class="ic"><use href="#i-save"/></svg><span class="lbl">Save config</span></button>
+        <button id="btn-plan" class="btn" title="Select scans and estimate cost without downloading any GeoTIFFs"><svg class="ic"><use href="#i-eye"/></svg><span class="lbl">Preview plan</span></button>
+        <button id="btn-run" class="btn btn-primary" title="Fetch, clip, QA, seam-match and write the final COG mosaic"><svg class="ic ic-fill"><use href="#i-play"/></svg><span class="lbl">Build mosaic</span></button>
+        <button id="btn-stop" class="btn btn-danger" hidden title="Stop the running job"><svg class="ic ic-fill"><use href="#i-stop"/></svg><span class="lbl">Stop running job</span></button>
       </div>
-      <div style="margin-top:6px; display:flex; flex-direction:column; gap:4px; font-size:12px;">
-        <label style="margin:0; display:flex; gap:5px; align-items:center; color:var(--text);">
-          <input type="checkbox" id="chk-prune" /> Prune intermediate clips after mosaic (saves disk)
-        </label>
-        <label style="margin:0; display:flex; gap:5px; align-items:center; color:var(--text);">
-          <input type="checkbox" id="chk-blocks-mode" /> Use block runner (<code>scripts/blocks.py</code> for States/CONUS)
-        </label>
-      </div>
-      <div id="blocks-opts" style="display:none; margin-top:6px; grid-template-columns:1fr 1fr 1fr; gap:6px;">
-        <div><label>Min Free GB</label><input id="inp-min-free" type="number" placeholder="50" /></div>
-        <div><label>Budget GB</label><input id="inp-budget" type="number" placeholder="any" /></div>
-        <div><label>Jobs</label><input id="inp-blk-jobs" type="number" placeholder="1" /></div>
-      </div>
-      <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px;">
-        <button id="btn-save" class="good" style="width:100%">1. Save Config, AOI &amp; Dataset Files</button>
-        <div class="row">
-          <button id="btn-plan" style="flex:1" title="Select scans &amp; compute cost without downloading GeoTIFFs">2a. Preview Plan Only (Dry)</button>
-          <button id="btn-run" class="primary" style="flex:1" title="Fetch, clip, QA, seam-match, and write final COG">2b. Build Final Mosaic</button>
-        </div>
-        <div class="row">
-          <button id="btn-clean" style="flex:1" title="Deduplicate shared downloads and remove pruned scratch files">Clean &amp; Dedupe Storage</button>
-          <button id="btn-stop" style="display:none; border-color:var(--bad); color:var(--bad);">Stop Running Job</button>
-        </div>
-      </div>
-      <div id="prog-wrap" style="display:none; margin-top:6px;">
-        <div class="row" style="justify-content:space-between; font-size:11px; margin-bottom:2px;">
-          <span id="prog-label" class="muted">Starting…</span>
-          <span id="prog-pct" class="muted">0%</span>
-        </div>
-        <div style="background:#0f1419; border:1px solid var(--border); border-radius:4px; height:8px; overflow:hidden;">
-          <div id="prog-bar" style="width:0%; height:100%; background:var(--accent); transition:width 0.25s;"></div>
-        </div>
-      </div>
-      <div class="row" style="margin-top:4px; justify-content:space-between;">
-        <div id="status-msg" class="muted"></div>
-        <button id="btn-copy-cli" style="display:none; padding:2px 7px; font-size:11px;">Copy CLI</button>
-      </div>
-      <pre id="cli-out" style="display:none"></pre>
-    </div>
-
-    <div class="card">
-      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-        <h2 style="margin:0">5. Review Outputs, Triage &amp; Tools</h2>
-        <button id="btn-refresh-out" style="padding:2px 7px; font-size:11px;">Refresh</button>
-      </div>
-      <div id="out-rasters" class="muted" style="font-size:11.5px; margin-bottom:6px;">No built mosaic found for current AOI yet.</div>
-      <div id="out-pdfs" style="display:flex; flex-wrap:wrap; gap:4px; margin-bottom:6px;"></div>
-      <div id="out-quarantine" style="display:flex; flex-direction:column; gap:6px; margin-bottom:6px;"></div>
-      <div style="display:flex; flex-direction:column; gap:5px; margin-top:4px;">
-        <div class="row">
-          <button id="btn-export-pmtiles" style="flex:1; font-size:11.5px;">Export PMTiles</button>
-          <button id="btn-export-web" style="flex:1; font-size:11.5px;">Export Web Viewer</button>
-          <button id="btn-years-audit" style="flex:1; font-size:11.5px;">Years Matrix</button>
-        </div>
-        <div class="row">
-          <button id="btn-align-check" style="flex:1; font-size:11.5px;">Check 3DEP/NHD Align</button>
-          <button id="btn-align-apply" style="flex:1; font-size:11.5px;">Auto-Apply Shifts</button>
-        </div>
-        <div class="row">
-          <input id="inp-bench-base" placeholder="baseline AOI name or path" style="flex:1; font-size:11.5px;" />
-          <button id="btn-bench-compare" style="font-size:11.5px;">Bench Compare</button>
-        </div>
-      </div>
-    </div>
+    </footer>
   </aside>
 
   <main>
-    <div id="map">
-      <div class="legend">
-        <div><strong>Selected Edition Year</strong></div>
-        <div class="leg-ramp"><span class="leg-swatch" style="background:#7c3aed"></span> &lt; 1940</div>
-        <div class="leg-ramp"><span class="leg-swatch" style="background:#2563eb"></span> 1940–1954</div>
-        <div class="leg-ramp"><span class="leg-swatch" style="background:#10b981"></span> 1955–1969</div>
-        <div class="leg-ramp"><span class="leg-swatch" style="background:#f59e0b"></span> 1970–1984</div>
-        <div class="leg-ramp"><span class="leg-swatch" style="background:#ec4899"></span> 1985+</div>
-        <div class="leg-ramp"><span class="leg-swatch" style="background:#ef4444; opacity:0.45"></span> No match</div>
+    <div class="map-wrap">
+      <div id="map"></div>
+
+      <div class="map-overlay map-banner warn" id="catalog-banner" hidden role="alert">
+        <svg class="ic"><use href="#i-alert"/></svg>
+        <span>Catalog not found. Mount the work drive and reload to query editions.</span>
+        <button class="btn btn-ghost btn-sm btn-icon banner-close" id="btn-close-banner" aria-label="Dismiss"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="map-overlay map-banner info" id="draw-hint" hidden>
+        <svg class="ic"><use href="#i-rect"/></svg><span>Click and drag on the map to draw a rectangle. Press <span class="kbd">Esc</span> to cancel.</span>
+      </div>
+
+      <div class="map-overlay legend" id="legend">
+        <button class="legend-toggle" id="btn-legend" aria-expanded="true" aria-controls="legend-body">
+          <span class="row"><svg class="ic"><use href="#i-layers"/></svg>Edition year</span>
+          <svg class="ic chev"><use href="#i-chev"/></svg>
+        </button>
+        <div class="legend-body" id="legend-body">
+          <div class="leg-ramp"><span class="leg-swatch" style="background:#7c3aed"></span> &lt; 1940</div>
+          <div class="leg-ramp"><span class="leg-swatch" style="background:#2563eb"></span> 1940–1954</div>
+          <div class="leg-ramp"><span class="leg-swatch" style="background:#10b981"></span> 1955–1969</div>
+          <div class="leg-ramp"><span class="leg-swatch" style="background:#f59e0b"></span> 1970–1984</div>
+          <div class="leg-ramp"><span class="leg-swatch" style="background:#ec4899"></span> 1985+</div>
+          <div class="leg-ramp"><span class="leg-swatch" style="background:#ef4444; opacity:0.45"></span> No match</div>
+        </div>
       </div>
     </div>
 
-    <div id="bottom-bar">
-      <div id="hist-wrap">
-        <div class="row" style="justify-content:space-between">
-          <h2 style="margin:0">Edition Years in AOI <span class="muted">(click a bar to filter / add priority)</span></h2>
-          <span class="muted" id="hist-mode-label">Selected winners</span>
+    <section id="bottom-bar" aria-label="Edition years and quad inspector">
+      <div class="drawer-head">
+        <button class="drawer-toggle" id="btn-drawer" aria-expanded="true" aria-controls="drawer-body"><svg class="ic"><use href="#i-chev"/></svg>Edition years &amp; quad inspector</button>
+        <span class="drawer-peek" id="drawer-peek"></span>
+      </div>
+      <div class="drawer-body" id="drawer-body">
+        <div id="hist-wrap" class="drawer-section">
+          <div class="section-head">
+            <div>
+              <div class="section-title">Edition years in this area</div>
+              <div class="section-hint">Number of quads won by each year. Click a bar to filter to that year, or add it to your custom priority.</div>
+            </div>
+            <span class="row">
+              <span class="badge" id="hist-mode-label">Selected winners</span>
+              <button id="btn-hist-clear" class="btn btn-sm" hidden title="Clear the min/max year filter">Clear filter</button>
+            </span>
+          </div>
+          <div id="hist" role="list"></div>
         </div>
-        <div id="hist"></div>
+        <div class="drawer-section">
+          <div class="section-head"><div class="section-title">Quad inspector</div></div>
+          <div id="cell-inspector">
+            <div class="empty"><svg class="ic"><use href="#i-pin"/></svg><strong>No quad selected</strong><span>Click a 7.5′ quad on the map to compare its editions, pin one or ban a bad scan.</span></div>
+          </div>
+        </div>
       </div>
-      <div id="cell-inspector">
-        <div class="muted">Click any 7.5′ quad on the map to inspect all available years/editions, pin a scan (`force_edition`), or blacklist one.</div>
-      </div>
-    </div>
+    </section>
+
+    <div class="toasts" id="toasts" aria-live="polite"></div>
   </main>
 
-  <div id="help-modal" class="modal-backdrop">
-    <div class="modal">
-      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-        <strong style="font-size:15px;">Quick Help — OpenTopoMosaic Planner</strong>
-        <button id="btn-close-help">Close</button>
+  <div id="help-modal" class="modal-backdrop" aria-hidden="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="help-title" tabindex="-1">
+      <div class="modal-head">
+        <h2 id="help-title">Quick help — OpenTopoMosaic Planner</h2>
+        <button id="btn-close-help" class="btn btn-sm" aria-label="Close help">Close <span class="kbd">Esc</span></button>
       </div>
-      <p class="muted" style="margin-top:0">Plan an area of interest, preview which USGS HTMC topo editions win each cell, and export a ready-to-run <code>histopo</code> config.</p>
-      <h3>1. Choose Your Area</h3>
-      <ul>
-        <li><strong>Draw BBox:</strong> Click <em>Drag Rectangle on Map</em> and drag across any region, or type West/South/East/North coordinates.</li>
-        <li><strong>Pick Quads:</strong> Click individual 7.5′ quadrangles on the map to build a custom subset.</li>
-        <li><strong>State / County / Saved GeoJSON:</strong> Load an entire state, query a Census county by FIPS GEOID (e.g. <code>47141</code>) or name, or pick a boundary from <code>&lt;work&gt;/regions/</code>.</li>
-        <li><strong>Entire Country (CONUS):</strong> Queries all ~53,856 contiguous-US cells and aggregates the map preview into 1°×0.5° blocks (click any block to zoom in to its 7.5′ quads). Automatically enables <code>prune_clipped</code> and generates a <code>scripts/blocks.py --state CONUS</code> command.</li>
-      </ul>
-      <h3>2. Narrow Editions &amp; Multi-Year Datasets</h3>
-      <ul>
-        <li><strong>Scale Band:</strong> Choose <code>24k</code> (7.5′), <code>62.5k</code> (15′), <code>100k</code>, or <code>250k</code>.</li>
-        <li><strong>Edition Rule:</strong> Pick <em>Latest</em>, <em>Earliest</em>, <em>Nearest Year (distribution + bias)</em> (picks closest base or photorevised/imprint year with base-year priority and an older-vs-newer bias slider), <em>Series window</em>, <em>Strict decade</em>, <em>Exact Edition</em> (filter by specific Map Year e.g. <code>1954</code> + Revision/Imprint Year e.g. <code>1983</code>), <em>Every Edition Dataset</em> (generates a separate layer for each year / revision type in your AOI), or <em>Custom year priority</em>.</li>
-        <li><strong>Filters:</strong> Exclude Orthophoto/Planimetric aerial editions (recommended), restrict to Standard releases or Woodland-tinted scans, or clamp <code>Min/Max Year</code>.</li>
-      </ul>
-      <h3>3. Inspect &amp; Override Single Quads</h3>
-      <p style="margin:4px 0">Click any 7.5′ quad on the map to list all historical scans in the bottom-right inspector. Use <strong>Pin</strong> (writes <code>[[force_edition]]</code>) or <strong>Ban</strong> (writes <code>blacklist</code>) into <code>overrides.toml</code>.</p>
-      <h3>4. Output Directory, Estimate &amp; Execution</h3>
-      <p style="margin:4px 0">Pick any <strong>Output / Work Directory</strong> (with <strong>Browse…</strong> or by typing a path + <strong>Apply</strong>); cached GeoTIFF downloads stay shared in <code>&lt;work&gt;/cache/downloads/</code>, and the catalog stays linked automatically. Card 3 shows the estimated wall-clock build time accounting for scans already cached on disk. Click <strong>1. Save Config, AOI &amp; Dataset Files</strong> first, then <strong>2a. Preview Plan Only (Dry)</strong> to verify without downloading, or <strong>2b. Build Final Mosaic</strong> to run end-to-end (automatically using <code>scripts/blocks.py</code> for States/CONUS). Use <strong>Clean &amp; Dedupe Storage</strong> to reclaim disk space anytime.</p>
+      <div class="modal-body">
+        <p>Plan an area of interest, preview which USGS HTMC topo editions win each cell, and export a ready-to-run <code>histopo</code> config. Work through the four steps at the top of the sidebar in any order.</p>
+        <h3>1. Choose Your Area</h3>
+        <ul>
+          <li><strong>Draw box:</strong> Click <em>Drag rectangle on map</em> and drag across any region, or type West/South/East/North coordinates.</li>
+          <li><strong>Pick quads:</strong> Click individual 7.5′ quadrangles on the map to build a custom subset.</li>
+          <li><strong>State / County / GeoJSON:</strong> Load an entire state, query a Census county by FIPS GEOID (e.g. <code>47141</code>) or name, or pick a boundary from <code>&lt;work&gt;/regions/</code>.</li>
+          <li><strong>Country (CONUS):</strong> Queries all ~53,856 contiguous-US cells and aggregates the map preview into 1°×0.5° blocks (click any block to zoom in to its 7.5′ quads). Automatically enables <code>prune_clipped</code> and generates a <code>scripts/blocks.py --state CONUS</code> command.</li>
+        </ul>
+        <h3>2. Narrow Editions &amp; Multi-Year Datasets</h3>
+        <ul>
+          <li><strong>Scale band:</strong> Choose <code>24k</code> (7.5′), <code>62.5k</code> (15′), <code>100k</code>, or <code>250k</code>.</li>
+          <li><strong>Edition rule:</strong> Pick <em>Latest</em>, <em>Earliest</em>, <em>Nearest Year (distribution + bias)</em> (picks closest base or photorevised/imprint year with base-year priority and an older-vs-newer bias slider), <em>Series window</em>, <em>Strict decade</em>, <em>Exact Edition</em> (filter by specific Map Year e.g. <code>1954</code> + Revision/Imprint Year e.g. <code>1983</code>), <em>Every Edition Dataset</em> (generates a separate layer for each year / revision type in your AOI), or <em>Custom year priority</em>.</li>
+          <li><strong>Filters:</strong> Exclude Orthophoto/Planimetric aerial editions (recommended), restrict to Standard releases or Woodland-tinted scans, or clamp the earliest/latest year.</li>
+        </ul>
+        <h3>3. Inspect &amp; Override Single Quads</h3>
+        <p>Click any 7.5′ quad on the map to list all historical scans in the <strong>Quad inspector</strong> in the drawer under the map. Use <strong>Pin</strong> (writes <code>[[force_edition]]</code>) or <strong>Ban</strong> (writes <code>blacklist</code>) into <code>overrides.toml</code>.</p>
+        <h3>4. Output Directory, Estimate &amp; Execution</h3>
+        <p>On the <strong>Output</strong> step, pick any <strong>Output / work directory</strong> (with <strong>Browse…</strong> or by typing a path + <strong>Apply</strong>); cached GeoTIFF downloads stay shared in <code>&lt;work&gt;/cache/downloads/</code>, and the catalog stays linked automatically. The action bar at the bottom of the sidebar always shows the estimated quads, coverage, size and wall-clock build time (accounting for scans already cached on disk). Click <strong>Save config</strong> first, then <strong>Preview plan</strong> to verify without downloading, or <strong>Build mosaic</strong> to run end-to-end (automatically using <code>scripts/blocks.py</code> for States/CONUS). Use <strong>Clean &amp; dedupe storage</strong> to reclaim disk space anytime.</p>
+      </div>
     </div>
   </div>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
   <script>
+    const $ = id => document.getElementById(id);
+    const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    const icon = (name, cls = "") => `<svg class="ic ${cls}"><use href="#i-${name}"/></svg>`;
+    const store = {
+      get(k) { try { return localStorage.getItem("otm." + k); } catch (_) { return null; } },
+      set(k, v) { try { localStorage.setItem("otm." + k, v); } catch (_) { /* ignore */ } },
+    };
+
     const state = {
       mode: "bbox",
       bbox: [-85.85, 35.95, -85.20, 36.38],
@@ -407,12 +875,14 @@
       drawStart: null,
       drawRect: null,
       pollTimer: null,
+      saved: false,
+      catalogOk: null,
     };
 
     const map = L.map("map", { preferCanvas: true }).setView([36.16, -85.52], 10);
     const osm = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "&copy; OSM", maxZoom: 18 }).addTo(map);
     const usgs = L.tileLayer("https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}", { attribution: "USGS", maxZoom: 16 });
-    L.control.layers({ "OpenStreetMap": osm, "USGS Topo": usgs }).addTo(map);
+    L.control.layers({ "OpenStreetMap": osm, "USGS Topo": usgs }, null, { position: "topright" }).addTo(map);
 
     const aoiLayer = L.geoJSON(null, { style: { color: "#38bdf8", weight: 2, fillOpacity: 0.05 } }).addTo(map);
     const cellsLayer = L.layerGroup().addTo(map);
@@ -427,39 +897,97 @@
       return "#ec4899";
     }
 
+    /* ---------- feedback: API, toasts, status ---------- */
     async function api(path, body = null) {
       const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
-      const r = await fetch(path, opts);
-      return r.json();
+      try {
+        const r = await fetch(path, opts);
+        return await r.json();
+      } catch (err) {
+        return { ok: false, error: "Could not reach the planner server — is it still running?", network: true };
+      }
+    }
+
+    function toast(msg, kind = "ok") {
+      const host = $("toasts");
+      const existing = Array.from(host.children).find(t => t.dataset.msg === msg);
+      if (existing) { clearTimeout(existing._timer); existing._timer = setTimeout(() => dismissToast(existing), kind === "err" ? 8000 : 4000); return; }
+      while (host.children.length >= 4) host.firstChild.remove();
+      const t = document.createElement("div");
+      t.className = `toast ${kind}`;
+      t.dataset.msg = msg;
+      t.setAttribute("role", kind === "err" ? "alert" : "status");
+      const ic = kind === "err" ? "alert" : (kind === "info" ? "info" : "check");
+      t.innerHTML = `${icon(ic)}<div class="t-msg">${esc(msg)}</div><button class="t-x" aria-label="Dismiss">${icon("x")}</button>`;
+      t.querySelector(".t-x").onclick = () => dismissToast(t);
+      host.appendChild(t);
+      t._timer = setTimeout(() => dismissToast(t), kind === "err" ? 8000 : 4000);
+    }
+    function dismissToast(t) {
+      clearTimeout(t._timer);
+      t.classList.add("leaving");
+      setTimeout(() => t.remove(), 220);
     }
 
     function setStatus(msg, isErr = false) {
-      const el = document.getElementById("status-msg");
-      el.textContent = msg;
-      el.style.color = isErr ? "var(--bad)" : "var(--good)";
+      const el = $("status-msg");
+      el.textContent = msg || "";
+      el.title = msg || "";
+      el.classList.toggle("err", Boolean(isErr));
+      if (msg) toast(msg, isErr ? "err" : (/…$/.test(msg) ? "info" : "ok"));
+    }
+
+    /* ---------- step navigation ---------- */
+    function goStep(name) {
+      document.querySelectorAll(".step").forEach(b => {
+        const on = b.dataset.step === name;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      document.querySelectorAll(".panel").forEach(p => { p.hidden = p.dataset.panel !== name; });
+      $("panel-" + name).parentElement.scrollTop = 0;
+    }
+    function markStep(name, cls) {
+      const b = $("step-" + name);
+      b.classList.toggle("done", cls === "done");
+      b.classList.toggle("warn", cls === "warn");
+    }
+    document.querySelectorAll(".step").forEach(b => { b.onclick = () => goStep(b.dataset.step); });
+    document.querySelectorAll("[data-goto]").forEach(b => { b.onclick = () => goStep(b.dataset.goto); });
+
+    function updateAoiSummary() {
+      let txt;
+      const [w, s, e, n] = state.bbox.map(v => Number(v));
+      if (state.isCountry) txt = "<strong>Contiguous United States</strong> · all 7.5′ cells";
+      else if (state.stateName) txt = `<strong>${esc(state.stateName)}</strong> · whole state`;
+      else if (state.mode === "cells" && state.pickedCells.size) txt = `<strong>${state.pickedCells.size}</strong> picked quad${state.pickedCells.size === 1 ? "" : "s"}`;
+      else if (state.polygon) txt = `<strong>${esc($("inp-aoiname").value || "Custom polygon")}</strong> · boundary polygon`;
+      else if ([w, s, e, n].every(Number.isFinite)) txt = `<strong>Box</strong> · ${Math.abs(e - w).toFixed(2)}° × ${Math.abs(n - s).toFixed(2)}° near ${((s + n) / 2).toFixed(2)}°, ${((w + e) / 2).toFixed(2)}°`;
+      else txt = "No area selected yet.";
+      $("aoi-summary-text").innerHTML = txt;
     }
 
     function syncBboxInputs() {
       const [w, s, e, n] = state.bbox;
-      document.getElementById("bbox-w").value = w.toFixed(4);
-      document.getElementById("bbox-s").value = s.toFixed(4);
-      document.getElementById("bbox-e").value = e.toFixed(4);
-      document.getElementById("bbox-n").value = n.toFixed(4);
+      $("bbox-w").value = w.toFixed(4);
+      $("bbox-s").value = s.toFixed(4);
+      $("bbox-e").value = e.toFixed(4);
+      $("bbox-n").value = n.toFixed(4);
     }
 
     function currentPayload() {
-      const rule = document.getElementById("sel-rule").value;
-      const customRaw = document.getElementById("inp-custom-years").value;
+      const rule = $("sel-rule").value;
+      const customRaw = $("inp-custom-years").value;
       const customYears = customRaw.split(/[,\s]+/).map(x => parseInt(x, 10)).filter(x => !isNaN(x));
-      const ymin = document.getElementById("inp-ymin").value;
-      const ymax = document.getElementById("inp-ymax").value;
+      const ymin = $("inp-ymin").value;
+      const ymax = $("inp-ymax").value;
       const customPins = (state.lastResult && rule === "custom_order")
         ? state.lastResult.cells.filter(c => c.winner).map(c => c.winner.scan_id)
         : [];
       const selectedEditionLayers = state.availableEditionLayers.filter(l => state.selectedEpochs.has(l.epoch));
       return {
-        aoi_name: document.getElementById("inp-aoiname").value,
-        geoid: document.getElementById("inp-geoid").value,
+        aoi_name: $("inp-aoiname").value,
+        geoid: $("inp-geoid").value,
         bbox: state.bbox,
         polygon: state.polygon,
         is_country: state.isCountry,
@@ -468,34 +996,34 @@
         selected_cells_bounds: state.mode === "cells" && state.pickedCells.size > 0
           ? Array.from(state.pickedCells).map(k => state.pickedBounds[k]).filter(Boolean)
           : null,
-        band: document.getElementById("sel-band").value,
+        band: $("sel-band").value,
         rule,
-        target_year: parseInt(document.getElementById("inp-target-year").value || "1975", 10),
-        year_bias: parseFloat(document.getElementById("inp-year-bias").value || "0"),
-        year_from: parseInt(document.getElementById("inp-from").value || "1950", 10),
-        year_to: parseInt(document.getElementById("inp-to").value || "1959", 10),
-        decade: parseInt(document.getElementById("inp-decade").value || "1950", 10),
-        edition_year: document.getElementById("inp-ed-year").value || null,
-        edition_imprint: document.getElementById("inp-ed-imprint").value || null,
-        layer_by: document.getElementById("sel-layer-by").value,
+        target_year: parseInt($("inp-target-year").value || "1975", 10),
+        year_bias: parseFloat($("inp-year-bias").value || "0"),
+        year_from: parseInt($("inp-from").value || "1950", 10),
+        year_to: parseInt($("inp-to").value || "1959", 10),
+        decade: parseInt($("inp-decade").value || "1950", 10),
+        edition_year: $("inp-ed-year").value || null,
+        edition_imprint: $("inp-ed-imprint").value || null,
+        layer_by: $("sel-layer-by").value,
         selected_epochs: rule === "all_editions" && state.selectedEpochs.size > 0 ? Array.from(state.selectedEpochs) : null,
         edition_layers_to_build: selectedEditionLayers,
         custom_years: customYears,
         custom_pins: customPins,
         year_min: ymin ? parseInt(ymin, 10) : null,
         year_max: ymax ? parseInt(ymax, 10) : null,
-        exclude_variations: document.getElementById("chk-excl-ortho").checked ? ["OrthophotoQuad", "OrthophotoMap", "Planimetric"] : [],
-        standard_only: document.getElementById("chk-std-only").checked,
-        woodland_only: document.getElementById("chk-wood-only").checked,
-        remove_red_grid: document.getElementById("chk-red-grid").checked,
+        exclude_variations: $("chk-excl-ortho").checked ? ["OrthophotoQuad", "OrthophotoMap", "Planimetric"] : [],
+        standard_only: $("chk-std-only").checked,
+        woodland_only: $("chk-wood-only").checked,
+        remove_red_grid: $("chk-red-grid").checked,
         pinned: state.pinned,
         blacklisted: Array.from(state.blacklisted),
-        prune_clipped: document.getElementById("chk-prune").checked,
-        min_free_gb: document.getElementById("inp-min-free").value.trim() || null,
-        budget_gb: document.getElementById("inp-budget").value.trim() || null,
-        blocks_jobs: document.getElementById("inp-blk-jobs").value.trim() || null,
-        baseline_aoi: document.getElementById("inp-bench-base").value.trim() || null,
-        work_dir: document.getElementById("inp-workdir").value.trim() || null,
+        prune_clipped: $("chk-prune").checked,
+        min_free_gb: $("inp-min-free").value.trim() || null,
+        budget_gb: $("inp-budget").value.trim() || null,
+        blocks_jobs: $("inp-blk-jobs").value.trim() || null,
+        baseline_aoi: $("inp-bench-base").value.trim() || null,
+        work_dir: $("inp-workdir").value.trim() || null,
       };
     }
 
@@ -504,15 +1032,19 @@
       if (state.selectedEpochs.size === 0 && state.availableEditionLayers.length > 0) {
         state.availableEditionLayers.forEach(l => state.selectedEpochs.add(l.epoch));
       }
-      document.getElementById("ed-layers-count").textContent = `${state.availableEditionLayers.length} year-type layers in AOI`;
-      const list = document.getElementById("ed-layers-list");
+      $("ed-layers-count").textContent = `${state.availableEditionLayers.length} year-type layers in AOI`;
+      const list = $("ed-layers-list");
       list.innerHTML = "";
+      if (!state.availableEditionLayers.length) {
+        list.innerHTML = '<div class="empty"><span>No edition layers yet. Select an area first.</span></div>';
+        return;
+      }
       for (const l of state.availableEditionLayers) {
         const row = document.createElement("label");
-        row.style.cssText = "display:flex; justify-content:space-between; align-items:center; margin:2px 0; color:var(--text); cursor:pointer;";
+        row.className = "ed-layer-row";
         const checked = state.selectedEpochs.has(l.epoch) ? "checked" : "";
         const desc = (l.year && l.imprint) ? `${l.year} (rev ${l.imprint})` : (l.year ? `map ${l.year}` : `rev ${l.imprint}`);
-        row.innerHTML = `<span style="display:flex; gap:6px; align-items:center;"><input type="checkbox" ${checked} data-ep="${l.epoch}" /> <code>${l.epoch}</code> <span class="muted">${desc}</span></span><span class="muted">${l.cells}q / ${l.scans}s</span>`;
+        row.innerHTML = `<span class="l"><input type="checkbox" ${checked} data-ep="${esc(l.epoch)}" /> <code>${esc(l.epoch)}</code> <span class="muted">${esc(desc)}</span></span><span class="r">${l.cells}q / ${l.scans}s</span>`;
         row.querySelector("input").onchange = e => {
           if (e.target.checked) state.selectedEpochs.add(l.epoch);
           else state.selectedEpochs.delete(l.epoch);
@@ -522,10 +1054,19 @@
       }
     }
 
+    function emptyBox(title, text, ic = "pin") {
+      return `<div class="empty">${icon(ic)}<strong>${esc(title)}</strong><span>${esc(text)}</span></div>`;
+    }
+
     async function refreshQuery() {
+      updateAoiSummary();
       const data = await api("/api/query", currentPayload());
       if (data.error && (!data.cells || data.cells.length === 0) && (!data.blocks || data.blocks.length === 0)) {
         setStatus(data.error, true);
+        renderStats(null);
+        renderHistogram({});
+        markStep("area", "");
+        markStep("editions", "");
         return;
       }
       state.lastResult = data;
@@ -533,6 +1074,8 @@
       renderCells(data);
       renderStats(data.stats);
       renderHistogram(data.stats.year_hist || {});
+      markStep("area", data.stats.total_cells > 0 ? "done" : "");
+      markStep("editions", data.stats.covered_cells > 0 ? "done" : (data.stats.total_cells > 0 ? "warn" : ""));
     }
 
     function renderCells(data) {
@@ -547,6 +1090,7 @@
           rect.bindTooltip(`Block ${b.block_id}: ${b.covered_cells}/${b.total_cells} quads (median ${b.median_year || "?"}) — click to zoom in`, { sticky: true });
           rect.on("click", () => {
             state.isCountry = false;
+            state.stateName = "";
             state.polygon = null;
             state.bbox = [w, s, e, n];
             syncBboxInputs();
@@ -555,7 +1099,9 @@
           });
           rect.addTo(cellsLayer);
         }
-        document.getElementById("cell-inspector").innerHTML = `<div class="muted">Showing ${(data.blocks || []).length} 1°×0.5° blocks (${data.stats.total_cells.toLocaleString()} total quads). Click any block on the map to zoom into its 7.5′ quads.</div>`;
+        $("cell-inspector").innerHTML = emptyBox(
+          `${(data.blocks || []).length} blocks shown`,
+          `Aggregated 1°×0.5° blocks (${data.stats.total_cells.toLocaleString()} total quads). Click a block on the map to zoom into its 7.5′ quads.`, "layers");
         return;
       }
       for (const c of (data.cells || [])) {
@@ -579,7 +1125,7 @@
               state.pickedCells.add(c.cell_key);
               state.pickedBounds[c.cell_key] = c.bounds;
             }
-            document.getElementById("picked-count").textContent = state.pickedCells.size;
+            $("picked-count").textContent = state.pickedCells.size;
             refreshQuery();
           }
           inspectCell(c);
@@ -589,83 +1135,153 @@
     }
 
     function renderStats(st) {
-      document.getElementById("st-cells").textContent = `${st.covered_cells}/${st.total_cells}`;
-      document.getElementById("st-cov").textContent = `${st.coverage_pct}%`;
-      document.getElementById("st-size").textContent = `${st.est_cog_mb} MB`;
+      if (!st) {
+        $("st-cells").textContent = "0";
+        $("st-cov").textContent = "0%";
+        $("st-size").textContent = "0 MB";
+        $("st-time").textContent = "0s";
+        $("st-years").textContent = state.catalogOk === false
+          ? "Catalog unavailable — mount the work drive and reload."
+          : "Could not load editions for this area.";
+        $("st-time-detail").textContent = "";
+        $("drawer-peek").textContent = "";
+        return;
+      }
+      const compact = (n) => (n >= 10000 ? new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(n) : Number(n).toLocaleString());
+      const fmtMB = (mb) => (mb >= 1048576 ? `${(mb / 1048576).toFixed(2)} TB` : mb >= 1024 ? `${(mb / 1024).toFixed(mb >= 102400 ? 0 : 1)} GB` : `${Math.round(mb)} MB`);
+      const setStat = (id, text, full) => { const el = $(id); el.textContent = text; el.title = full || text; };
+      const cellsText = st.total_cells >= 10000 ? compact(st.covered_cells) : `${st.covered_cells}/${st.total_cells}`;
+      setStat("st-cells", cellsText, `${Number(st.covered_cells).toLocaleString()} of ${Number(st.total_cells).toLocaleString()} quads have a matching edition`);
+      setStat("st-cov", `${st.coverage_pct}%`);
+      setStat("st-size", fmtMB(Number(st.est_cog_mb) || 0), `${Number(st.est_cog_mb).toLocaleString()} MB estimated output`);
       const et = st.est_time || {};
-      document.getElementById("st-time").textContent = et.label || (st.covered_cells ? "<1s" : "0s");
-      document.getElementById("st-years").textContent = st.year_min
+      const timeFull = et.label || (st.covered_cells ? "<1s" : "0s");
+      setStat("st-time", timeFull.replace(/^~\s*/, ""), `Estimated wall time: ${timeFull}`);
+      $("st-years").textContent = st.year_min
         ? `Editions ${st.year_min}–${st.year_max} · ${st.total_candidates} catalog scans · ~${st.est_download_mb} MB raw`
         : "No matching editions for current filter.";
+      $("drawer-peek").textContent = st.year_min ? `${st.year_min}–${st.year_max} · ${st.covered_cells}/${st.total_cells} quads matched` : "No matching editions";
       if (et.total_seconds) {
         const layerNote = et.layers_count > 1 ? ` · ${et.layers_count} layers` : "";
-        document.getElementById("st-time-detail").textContent =
-          `Est. time breakdown: ${et.cached_scans || 0} cached / ${et.missing_downloads || 0} to fetch` +
+        $("st-time-detail").textContent =
+          `Time: ${et.cached_scans || 0} cached / ${et.missing_downloads || 0} to fetch` +
           ` (~${Math.round(et.download_seconds || 0)}s fetch + ~${Math.round(et.process_seconds || 0)}s process${layerNote})`;
       } else {
-        document.getElementById("st-time-detail").textContent = "";
+        $("st-time-detail").textContent = "";
       }
     }
 
+    function selectedYears() {
+      const out = new Set();
+      if ($("sel-rule").value === "custom_order") {
+        $("inp-custom-years").value.split(/[,\s]+/).filter(Boolean).forEach(y => out.add(y));
+      } else {
+        const a = $("inp-ymin").value, b = $("inp-ymax").value;
+        if (a && a === b) out.add(a);
+      }
+      return out;
+    }
+
     function renderHistogram(hist) {
-      const container = document.getElementById("hist");
+      const container = $("hist");
       container.innerHTML = "";
       const entries = Object.entries(hist);
+      const active = $("inp-ymin").value || $("inp-ymax").value;
+      $("btn-hist-clear").hidden = !active;
+      $("hist-mode-label").textContent = $("sel-rule").value === "custom_order" ? "Click adds to priority" : "Selected winners";
       if (!entries.length) {
-        container.innerHTML = '<span class="muted">No matching editions</span>';
+        container.innerHTML = emptyBox("No editions to chart", "Select an area (and make sure the catalog is available) to see which years win each quad.", "chart");
         return;
       }
+      const sel = selectedYears();
       const maxVal = Math.max(...entries.map(e => e[1]));
+      const showN = entries.length <= 28;
+      // Many years (state / CONUS): squeeze bars to fit and label one year per decade.
+      const dense = entries.length > 24;
+      container.classList.toggle("dense", dense);
+      let lastDecade = null, lastLabelIdx = -Infinity, idx = -1;
+      const minGap = Math.ceil(entries.length / 12);
       for (const [yr, cnt] of entries) {
+        idx += 1;
         const col = document.createElement("div");
         col.className = "bar-col";
+        col.setAttribute("role", "listitem");
+        col.tabIndex = 0;
+        const isSel = sel.has(yr);
+        if (isSel) col.classList.add("sel");
+        else if (sel.size) col.classList.add("dim");
         col.title = `${yr}: ${cnt} quad(s) — click to add to Custom Priority or Min/Max filter`;
         const bar = document.createElement("div");
         bar.className = "bar";
-        bar.style.height = `${Math.max(4, Math.round((cnt / maxVal) * 58))}px`;
+        bar.style.height = `${Math.max(3, Math.round((cnt / maxVal) * 86))}px`;
         bar.style.background = yearColor(parseInt(yr, 10));
         const lbl = document.createElement("div");
         lbl.className = "bar-yr";
         lbl.textContent = yr;
+        if (dense) {
+          const dec = Math.floor(parseInt(yr, 10) / 10);
+          if (dec === lastDecade || idx - lastLabelIdx < minGap) lbl.classList.add("skip");
+          else lastLabelIdx = idx;
+          lastDecade = dec;
+        }
+        if (showN) {
+          const n = document.createElement("div");
+          n.className = "bar-n";
+          n.textContent = cnt;
+          col.append(n);
+        }
         col.append(bar, lbl);
-        col.onclick = () => {
-          const ruleEl = document.getElementById("sel-rule");
+        const act = () => {
+          const ruleEl = $("sel-rule");
           if (ruleEl.value === "custom_order") {
-            const inp = document.getElementById("inp-custom-years");
+            const inp = $("inp-custom-years");
             const list = inp.value.split(/[,\s]+/).filter(Boolean);
             if (!list.includes(yr)) list.push(yr);
             inp.value = list.join(", ");
             renderCustomChips();
           } else {
-            document.getElementById("inp-ymin").value = yr;
-            document.getElementById("inp-ymax").value = yr;
+            $("inp-ymin").value = yr;
+            $("inp-ymax").value = yr;
           }
           refreshQuery();
         };
+        col.onclick = act;
+        col.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); act(); } };
         container.appendChild(col);
       }
     }
+    $("btn-hist-clear").onclick = () => {
+      $("inp-ymin").value = "";
+      $("inp-ymax").value = "";
+      refreshQuery();
+    };
 
     function inspectCell(cell) {
-      const box = document.getElementById("cell-inspector");
+      setDrawer(true);
+      const box = $("cell-inspector");
       if (!cell.editions) {
-        box.innerHTML = `<strong>${cell.cell_key}</strong><div class="muted">${cell.total_editions} editions (zoom in / select smaller AOI to list individual scans).</div>`;
+        box.innerHTML = `<div class="insp-title"><strong>${esc(cell.cell_key)}</strong><span class="muted">${cell.total_editions} editions</span></div>` +
+          `<div class="muted">Zoom in or select a smaller area to list individual scans.</div>`;
         return;
       }
       const winId = cell.winner ? cell.winner.scan_id : null;
-      let html = `<div><strong>${cell.editions[0]?.map_name || cell.cell_key}</strong> <span class="muted">(${cell.total_editions} editions)</span></div>`;
+      let html = `<div class="insp-title"><strong>${esc(cell.editions[0]?.map_name || cell.cell_key)}</strong> <span class="muted">${cell.total_editions} editions</span></div>`;
       for (const ed of cell.editions) {
         const isWin = ed.scan_id === winId;
         const isBlk = state.blacklisted.has(ed.scan_id);
+        const isPin = state.pinned[cell.cell_key] === ed.scan_id;
         html += `<div class="ed-row">
-          <div>
-            <strong>${ed.date_on_map || "?"}</strong> <span class="muted">imp:${ed.imprint_year || "-"} · ${ed.datum} · ${ed.variations || "Standard"}</span>
-            ${isWin ? '<span class="badge win">selected</span>' : ""}
-            ${isBlk ? '<span class="badge blk">blacklisted</span>' : ""}
+          <div class="ed-main">
+            <div class="ed-year">${esc(ed.date_on_map || "?")}
+              ${isWin ? '<span class="badge win">selected</span>' : ""}
+              ${isPin ? '<span class="badge pin">pinned</span>' : ""}
+              ${isBlk ? '<span class="badge blk">banned</span>' : ""}
+            </div>
+            <div class="ed-meta">imprint ${esc(ed.imprint_year || "–")} · ${esc(ed.datum)} · ${esc(ed.variations || "Standard")}</div>
           </div>
-          <div style="display:flex; gap:4px;">
-            <button data-pin="${ed.scan_id}" style="padding:2px 6px; font-size:11px;">Pin</button>
-            <button data-blk="${ed.scan_id}" style="padding:2px 6px; font-size:11px;">${isBlk ? "Unban" : "Ban"}</button>
+          <div class="ed-actions">
+            <button class="btn btn-sm" data-pin="${esc(ed.scan_id)}" title="Force this scan for this quad (writes force_edition to overrides)">${icon("pin")}Pin</button>
+            <button class="btn btn-sm ${isBlk ? "" : "btn-danger"}" data-blk="${esc(ed.scan_id)}" title="${isBlk ? "Remove this scan from the blacklist" : "Blacklist this scan so it is never used"}">${icon("ban")}${isBlk ? "Unban" : "Ban"}</button>
           </div>
         </div>`;
       }
@@ -673,6 +1289,7 @@
       box.querySelectorAll("[data-pin]").forEach(btn => {
         btn.onclick = () => {
           state.pinned[cell.cell_key] = parseInt(btn.dataset.pin, 10);
+          toast(`Pinned scan ${btn.dataset.pin} for ${cell.cell_key}`, "ok");
           refreshQuery();
         };
       });
@@ -687,16 +1304,16 @@
     }
 
     function renderCustomChips() {
-      const chips = document.getElementById("custom-chips");
-      const list = document.getElementById("inp-custom-years").value.split(/[,\s]+/).filter(Boolean);
+      const chips = $("custom-chips");
+      const list = $("inp-custom-years").value.split(/[,\s]+/).filter(Boolean);
       chips.innerHTML = "";
       list.forEach((yr, idx) => {
         const span = document.createElement("span");
         span.className = "chip";
-        span.innerHTML = `#${idx + 1}: <strong>${yr}</strong> <button title="Remove">×</button>`;
+        span.innerHTML = `<span class="ord">#${idx + 1}</span> <strong>${esc(yr)}</strong> <button title="Remove" aria-label="Remove ${esc(yr)}">×</button>`;
         span.querySelector("button").onclick = () => {
           list.splice(idx, 1);
-          document.getElementById("inp-custom-years").value = list.join(", ");
+          $("inp-custom-years").value = list.join(", ");
           renderCustomChips();
           refreshQuery();
         };
@@ -704,29 +1321,94 @@
       });
     }
 
-    // Help modal & AOI mode tabs
-    const helpModal = document.getElementById("help-modal");
-    document.getElementById("btn-help").onclick = () => { helpModal.style.display = "flex"; };
-    document.getElementById("btn-close-help").onclick = () => { helpModal.style.display = "none"; };
-    helpModal.onclick = e => { if (e.target === helpModal) helpModal.style.display = "none"; };
+    /* ---------- drawer & legend ---------- */
+    function setDrawer(open) {
+      const bar = $("bottom-bar");
+      bar.classList.toggle("collapsed", !open);
+      $("btn-drawer").setAttribute("aria-expanded", open ? "true" : "false");
+      store.set("drawer", open ? "1" : "0");
+      setTimeout(() => map.invalidateSize(), 30);
+    }
+    $("btn-drawer").onclick = () => setDrawer($("bottom-bar").classList.contains("collapsed"));
+    function setLegend(open) {
+      $("legend").classList.toggle("collapsed", !open);
+      $("btn-legend").setAttribute("aria-expanded", open ? "true" : "false");
+      store.set("legend", open ? "1" : "0");
+    }
+    $("btn-legend").onclick = () => setLegend($("legend").classList.contains("collapsed"));
+    if (store.get("drawer") === "0") setDrawer(false);
+    setLegend(store.get("legend") !== null ? store.get("legend") === "1" : window.innerWidth >= 1400);
+    $("btn-close-banner").onclick = () => { $("catalog-banner").hidden = true; };
 
+    /* ---------- Help modal (Esc, focus return, focus trap) ---------- */
+    const helpModal = $("help-modal");
+    let helpOpener = null;
+    function openHelp() {
+      helpOpener = document.activeElement;
+      helpModal.classList.add("open");
+      helpModal.setAttribute("aria-hidden", "false");
+      $("btn-close-help").focus();
+    }
+    function closeHelp() {
+      if (!helpModal.classList.contains("open")) return;
+      helpModal.classList.remove("open");
+      helpModal.setAttribute("aria-hidden", "true");
+      if (helpOpener && helpOpener.focus) helpOpener.focus();
+    }
+    $("btn-help").onclick = openHelp;
+    $("btn-close-help").onclick = closeHelp;
+    helpModal.onclick = e => { if (e.target === helpModal) closeHelp(); };
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        if (helpModal.classList.contains("open")) { closeHelp(); return; }
+        if (state.drawing) cancelDraw();
+        return;
+      }
+      if (e.key === "Tab" && helpModal.classList.contains("open")) {
+        const f = Array.from(helpModal.querySelectorAll("button, a[href], input, select, [tabindex]:not([tabindex='-1'])")).filter(x => !x.disabled);
+        if (!f.length) return;
+        const first = f[0], last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        else if (!helpModal.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+      } else if (e.key === "?" && !/^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName)) {
+        openHelp();
+      }
+    });
+
+    /* ---------- AOI mode tabs ---------- */
     document.querySelectorAll("#aoi-tabs button").forEach(btn => {
       btn.onclick = () => {
         document.querySelectorAll("#aoi-tabs button").forEach(b => b.classList.remove("active"));
         btn.classList.add("active");
         state.mode = btn.dataset.mode;
         ["bbox", "cells", "state", "county", "country", "saved"].forEach(m => {
-          document.getElementById(`pane-${m}`).style.display = (m === state.mode) ? "block" : "none";
+          $(`pane-${m}`).hidden = (m !== state.mode);
         });
+        updateAoiSummary();
       };
     });
 
-    // Interactive map bbox drag
-    document.getElementById("btn-draw-bbox").onclick = () => {
-      state.drawing = !state.drawing;
-      document.getElementById("btn-draw-bbox").textContent = state.drawing ? "Click & Drag on Map…" : "Drag Rectangle on Map";
-      if (state.drawing) map.dragging.disable();
-      else map.dragging.enable();
+    /* ---------- Interactive map bbox drag ---------- */
+    function setDrawUi(on) {
+      const btn = $("btn-draw-bbox");
+      btn.querySelector(".lbl").textContent = on ? "Click & drag on map…" : "Drag rectangle on map";
+      btn.classList.toggle("is-active", on);
+      $("draw-hint").hidden = !on;
+      document.body.classList.toggle("drawing", on);
+    }
+    function cancelDraw() {
+      state.drawing = false;
+      state.drawStart = null;
+      if (state.drawRect) { map.removeLayer(state.drawRect); state.drawRect = null; }
+      map.dragging.enable();
+      setDrawUi(false);
+    }
+    $("btn-draw-bbox").onclick = () => {
+      if (state.drawing) { cancelDraw(); return; }
+      state.drawing = true;
+      setDrawUi(true);
+      map.dragging.disable();
     };
     map.on("mousedown", e => {
       if (!state.drawing) return;
@@ -745,7 +1427,7 @@
       state.drawing = false;
       state.drawStart = null;
       map.dragging.enable();
-      document.getElementById("btn-draw-bbox").textContent = "Drag Rectangle on Map";
+      setDrawUi(false);
       state.polygon = null;
       state.isCountry = false;
       state.stateName = "";
@@ -755,33 +1437,38 @@
       refreshQuery();
     });
 
-    document.getElementById("btn-apply-bbox").onclick = () => {
+    $("btn-apply-bbox").onclick = () => {
       state.polygon = null;
       state.isCountry = false;
       state.stateName = "";
       aoiLayer.clearLayers();
       state.bbox = [
-        parseFloat(document.getElementById("bbox-w").value),
-        parseFloat(document.getElementById("bbox-s").value),
-        parseFloat(document.getElementById("bbox-e").value),
-        parseFloat(document.getElementById("bbox-n").value),
+        parseFloat($("bbox-w").value),
+        parseFloat($("bbox-s").value),
+        parseFloat($("bbox-e").value),
+        parseFloat($("bbox-n").value),
       ];
       map.fitBounds([[state.bbox[1], state.bbox[0]], [state.bbox[3], state.bbox[2]]]);
       refreshQuery();
     };
-    document.getElementById("btn-clear-aoi").onclick = () => {
+    $("btn-clear-aoi").onclick = () => {
       state.polygon = null;
       state.isCountry = false;
       state.stateName = "";
       state.pickedCells.clear();
       state.pinned = {};
       state.blacklisted.clear();
+      $("picked-count").textContent = "0";
       aoiLayer.clearLayers();
       cellsLayer.clearLayers();
+      markStep("area", "");
+      markStep("editions", "");
+      updateAoiSummary();
+      toast("Area cleared", "info");
     };
-    document.getElementById("btn-clear-cells").onclick = () => {
+    $("btn-clear-cells").onclick = () => {
       state.pickedCells.clear();
-      document.getElementById("picked-count").textContent = "0";
+      $("picked-count").textContent = "0";
       refreshQuery();
     };
 
@@ -795,24 +1482,25 @@
       state.stateName = kind === "state" ? val : "";
       state.selectedEpochs.clear();
       const useBlocks = state.isCountry || Boolean(state.stateName);
-      document.getElementById("chk-blocks-mode").checked = useBlocks;
-      if (useBlocks) document.getElementById("chk-prune").checked = true;
+      $("chk-blocks-mode").checked = useBlocks;
+      if (useBlocks) $("chk-prune").checked = true;
       syncRunButtonLabels();
       syncBboxInputs();
       aoiLayer.clearLayers();
       if (res.geojson) aoiLayer.addData(res.geojson);
-      if (res.geoid) document.getElementById("inp-geoid").value = res.geoid;
-      document.getElementById("inp-aoiname").value = (res.name || val).toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      if (res.geoid) $("inp-geoid").value = res.geoid;
+      $("inp-aoiname").value = (res.name || val).toLowerCase().replace(/[^a-z0-9]+/g, "_");
       map.fitBounds([[state.bbox[1], state.bbox[0]], [state.bbox[3], state.bbox[2]]]);
       setStatus(`Loaded ${res.name}`);
       refreshQuery();
     }
 
-    document.getElementById("btn-load-state").onclick = () => loadRegion("state", document.getElementById("sel-state").value);
-    document.getElementById("btn-load-county").onclick = () => loadRegion("county", document.getElementById("inp-county").value);
-    document.getElementById("btn-load-country").onclick = () => loadRegion("country", "conus");
-    document.getElementById("btn-load-saved").onclick = () => loadRegion("saved", document.getElementById("sel-saved").value);
-    document.getElementById("inp-gj-file").onchange = async e => {
+    $("btn-load-state").onclick = () => loadRegion("state", $("sel-state").value);
+    $("btn-load-county").onclick = () => loadRegion("county", $("inp-county").value);
+    $("btn-load-country").onclick = () => loadRegion("country", "conus");
+    $("btn-load-saved").onclick = () => loadRegion("saved", $("sel-saved").value);
+    $("inp-county").addEventListener("keydown", e => { if (e.key === "Enter") $("btn-load-county").click(); });
+    $("inp-gj-file").onchange = async e => {
       const file = e.target.files[0];
       if (!file) return;
       try {
@@ -821,13 +1509,14 @@
         state.isCountry = false;
         state.stateName = "";
         state.selectedEpochs.clear();
-        document.getElementById("chk-blocks-mode").checked = false;
+        $("chk-blocks-mode").checked = false;
+        syncRunButtonLabels();
         aoiLayer.clearLayers();
         aoiLayer.addData(gj);
         const b = aoiLayer.getBounds();
         state.bbox = [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()];
         syncBboxInputs();
-        document.getElementById("inp-aoiname").value = file.name.replace(/\.(geo)?json$/i, "").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+        $("inp-aoiname").value = file.name.replace(/\.(geo)?json$/i, "").toLowerCase().replace(/[^a-z0-9]+/g, "_");
         map.fitBounds(b);
         setStatus(`Loaded ${file.name}`);
         refreshQuery();
@@ -836,116 +1525,137 @@
       }
     };
 
-    // Filter controls
+    /* ---------- Edition filter controls ---------- */
+    const RULE_HELP = {
+      latest: "Picks the newest line-drawn edition for every quad.",
+      earliest: "Picks the oldest available edition for every quad.",
+      nearest: "Picks the edition whose map or revision year is closest to your target year; the slider biases toward older or newer.",
+      series: "Prefers editions dated inside the From–To window (newest wins); a quad with none falls back to the closest edition outside it.",
+      decade: "Only considers editions from the chosen decade.",
+      edition: "Pins one specific edition by its map year and/or revision (imprint) year.",
+      all_editions: "Builds a separate layer for every distinct edition year found in the area, so you can compare years.",
+      custom_order: "You rank the years; for each quad the first year in your list that exists wins.",
+    };
     function syncBiasLabel() {
-      const b = parseFloat(document.getElementById("inp-year-bias").value || "0");
-      const lbl = document.getElementById("lbl-year-bias");
-      if (b <= -0.99) lbl.textContent = "Strictly Older (≤ year)";
+      const b = parseFloat($("inp-year-bias").value || "0");
+      const lbl = $("lbl-year-bias");
+      if (b <= -0.99) lbl.textContent = "Strictly older (≤ year)";
       else if (b < 0) lbl.textContent = `Older (${b.toFixed(1)})`;
-      else if (b >= 0.99) lbl.textContent = "Strictly Newer (≥ year)";
+      else if (b >= 0.99) lbl.textContent = "Strictly newer (≥ year)";
       else if (b > 0) lbl.textContent = `Newer (+${b.toFixed(1)})`;
       else lbl.textContent = "Balanced (0.0)";
     }
-    document.getElementById("sel-rule").onchange = () => {
-      const r = document.getElementById("sel-rule").value;
-      document.getElementById("rule-nearest").style.display = r === "nearest" ? "block" : "none";
-      document.getElementById("rule-series").style.display = r === "series" ? "grid" : "none";
-      document.getElementById("rule-decade").style.display = r === "decade" ? "block" : "none";
-      document.getElementById("rule-edition").style.display = r === "edition" ? "grid" : "none";
-      document.getElementById("rule-all-editions").style.display = r === "all_editions" ? "block" : "none";
-      document.getElementById("rule-custom").style.display = r === "custom_order" ? "block" : "none";
+    function syncRulePanels() {
+      const r = $("sel-rule").value;
+      $("rule-nearest").hidden = r !== "nearest";
+      $("rule-series").hidden = r !== "series";
+      $("rule-decade").hidden = r !== "decade";
+      $("rule-edition").hidden = r !== "edition";
+      $("rule-all-editions").hidden = r !== "all_editions";
+      $("rule-custom").hidden = r !== "custom_order";
+      $("rule-help-text").textContent = RULE_HELP[r] || "";
       syncBiasLabel();
-      refreshQuery();
-    };
+    }
+    $("sel-rule").onchange = () => { syncRulePanels(); refreshQuery(); };
     ["sel-band", "inp-target-year", "inp-year-bias", "inp-from", "inp-to", "inp-decade", "inp-ed-year", "inp-ed-imprint", "sel-layer-by",
      "inp-custom-years", "inp-ymin", "inp-ymax", "chk-excl-ortho", "chk-std-only", "chk-wood-only"].forEach(id => {
-      document.getElementById(id).addEventListener("change", () => {
+      $(id).addEventListener("change", () => {
         if (id === "inp-year-bias") syncBiasLabel();
         if (id === "inp-custom-years") renderCustomChips();
         if (id === "sel-layer-by") state.selectedEpochs.clear();
         refreshQuery();
       });
     });
-    document.getElementById("inp-year-bias").addEventListener("input", syncBiasLabel);
-    document.getElementById("btn-ed-all").onclick = () => {
+    $("inp-year-bias").addEventListener("input", syncBiasLabel);
+    $("btn-ed-all").onclick = () => {
       state.availableEditionLayers.forEach(l => state.selectedEpochs.add(l.epoch));
       refreshQuery();
     };
-    document.getElementById("btn-ed-none").onclick = () => {
+    $("btn-ed-none").onclick = () => {
       state.selectedEpochs.clear();
       renderEditionLayers(state.availableEditionLayers);
     };
     async function downloadDataset(fmt) {
-      const resp = await fetch("/api/dataset", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...currentPayload(), format: fmt }),
-      });
+      let resp;
+      try {
+        resp = await fetch("/api/dataset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...currentPayload(), format: fmt }),
+        });
+      } catch (err) { setStatus("Dataset export failed — server unreachable", true); return; }
       if (!resp.ok) { setStatus("Dataset export failed", true); return; }
       const blob = await resp.blob();
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `${document.getElementById("inp-aoiname").value || "aoi"}_editions_dataset.${fmt}`;
+      a.download = `${$("inp-aoiname").value || "aoi"}_editions_dataset.${fmt}`;
       a.click();
+      toast(`Downloaded ${fmt.toUpperCase()} dataset`, "ok");
     }
-    document.getElementById("btn-dl-csv").onclick = () => downloadDataset("csv");
-    document.getElementById("btn-dl-json").onclick = () => downloadDataset("json");
-    document.getElementById("btn-dl-pdf").onclick = () => downloadDataset("pdf");
+    $("btn-dl-csv").onclick = () => downloadDataset("csv");
+    $("btn-dl-json").onclick = () => downloadDataset("json");
+    $("btn-dl-pdf").onclick = () => downloadDataset("pdf");
 
-    // Output dir & Run labels
+    /* ---------- Output dir & run labels ---------- */
     function renderDisk(disk) {
-      const b = document.getElementById("disk-badge");
-      if (disk && disk.free_gb != null) b.textContent = `${disk.free_gb} / ${disk.total_gb} GB free`;
+      const b = $("disk-badge");
+      if (disk && disk.free_gb != null) {
+        b.textContent = `${disk.free_gb} / ${disk.total_gb} GB free`;
+        b.classList.toggle("warn", Number(disk.free_gb) < 20);
+      }
     }
     function syncRunButtonLabels() {
-      const useBlocks = document.getElementById("chk-blocks-mode").checked;
-      document.getElementById("blocks-opts").style.display = useBlocks ? "grid" : "none";
-      document.getElementById("btn-plan").textContent = useBlocks
-        ? "2a. Plan State/CONUS Blocks (Dry)"
-        : "2a. Preview Plan Only (Dry)";
-      document.getElementById("btn-run").textContent = useBlocks
-        ? "2b. Build Entire Area in Blocks"
-        : "2b. Build Final Mosaic";
+      const useBlocks = $("chk-blocks-mode").checked;
+      $("blocks-opts").hidden = !useBlocks;
+      $("btn-plan").querySelector(".lbl").textContent = useBlocks ? "Plan blocks" : "Preview plan";
+      $("btn-run").querySelector(".lbl").textContent = useBlocks ? "Build in blocks" : "Build mosaic";
+      $("btn-plan").title = useBlocks
+        ? "Plan every 1°×0.5° block without downloading any GeoTIFFs"
+        : "Select scans and estimate cost without downloading any GeoTIFFs";
+      $("btn-run").title = useBlocks
+        ? "Build the whole area block by block, then combine into one mosaic"
+        : "Fetch, clip, QA, seam-match and write the final COG mosaic";
     }
-    document.getElementById("chk-blocks-mode").onchange = syncRunButtonLabels;
-    document.getElementById("inp-aoiname").addEventListener("change", () => refreshOutputs());
+    $("chk-blocks-mode").onchange = syncRunButtonLabels;
+    $("inp-aoiname").addEventListener("change", () => { updateAoiSummary(); refreshOutputs(); });
 
     async function applyWorkDir(rawDir) {
       const res = await api("/api/set_work", { work_dir: rawDir });
       if (!res.ok) { setStatus(res.error || "Failed to set output directory", true); return; }
-      document.getElementById("inp-workdir").value = res.work_dir;
+      $("inp-workdir").value = res.work_dir;
       if (res.disk) renderDisk(res.disk);
       setStatus(`Output directory set to ${res.work_dir}`);
       refreshQuery();
       refreshOutputs();
     }
-    document.getElementById("btn-set-dir").onclick = () => {
-      applyWorkDir(document.getElementById("inp-workdir").value.trim());
-    };
-    document.getElementById("btn-browse-dir").onclick = async () => {
+    $("btn-set-dir").onclick = () => applyWorkDir($("inp-workdir").value.trim());
+    $("btn-browse-dir").onclick = async () => {
       const res = await api("/api/choose_dir", {});
       if (!res.ok) { setStatus(res.error || "Folder picker cancelled", true); return; }
       await applyWorkDir(res.path);
     };
 
+    /* ---------- Review outputs ---------- */
+    const NO_OUTPUTS = '<div class="empty boxed"><svg class="ic"><use href="#i-layers"/></svg><strong>No built mosaic yet</strong><span>Run <em>Build mosaic</em> for this AOI and it will appear here.</span></div>';
     async function refreshOutputs() {
-      const aoi = document.getElementById("inp-aoiname").value.trim() || "custom_aoi";
+      const aoi = $("inp-aoiname").value.trim() || "custom_aoi";
       const out = await api(`/api/outputs?aoi=${encodeURIComponent(aoi)}`);
-      const rEl = document.getElementById("out-rasters");
-      const pEl = document.getElementById("out-pdfs");
-      const qEl = document.getElementById("out-quarantine");
+      const rEl = $("out-rasters");
+      const pEl = $("out-pdfs");
+      const qEl = $("out-quarantine");
       pEl.innerHTML = "";
       qEl.innerHTML = "";
-      if (!out.exists || (!out.rasters.length && !out.pdfs.length && !out.quarantine.length && !out.has_web)) {
-        rEl.innerHTML = '<span class="muted">No built outputs found for current AOI yet.</span>';
+      if (!out || out.error || !out.exists || (!out.rasters.length && !out.pdfs.length && !out.quarantine.length && !out.has_web)) {
+        rEl.innerHTML = NO_OUTPUTS;
+        qEl.innerHTML = '<div class="empty boxed"><svg class="ic"><use href="#i-check"/></svg><span>Nothing in quarantine.</span></div>';
+        markStep("review", "");
         return;
       }
       rEl.innerHTML = "";
       for (const name of out.rasters) {
         const row = document.createElement("div");
-        row.className = "row";
-        row.style.cssText = "justify-content:space-between; margin-bottom:4px;";
-        row.innerHTML = `<code>${name}</code><span><button class="btn-ov" style="padding:2px 6px; font-size:11px;">Overlay on Map</button> <button class="btn-ov-clr" style="padding:2px 6px; font-size:11px;">Clear</button></span>`;
+        row.className = "out-row";
+        row.innerHTML = `<code title="${esc(name)}">${esc(name)}</code><span class="acts"><button class="btn btn-sm btn-ov">Overlay</button><button class="btn btn-sm btn-ghost btn-ov-clr">Clear</button></span>`;
         row.querySelector(".btn-ov").onclick = async () => {
           setStatus(`Rendering ${name} preview…`);
           const pv = await api(`/api/cog_preview?aoi=${encodeURIComponent(out.aoi)}&name=${encodeURIComponent(name)}`);
@@ -968,25 +1678,28 @@
       }
       if (out.has_web) {
         const webRow = document.createElement("div");
-        webRow.style.marginTop = "4px";
-        webRow.innerHTML = `<a href="/web/${encodeURIComponent(out.aoi)}/web/index.html" target="_blank" rel="noopener" style="color:var(--accent); font-size:12px; font-weight:600; text-decoration:none;">Open Web Edition Explorer ↗</a>`;
+        webRow.innerHTML = `<a class="pill-link" href="/web/${encodeURIComponent(out.aoi)}/web/index.html" target="_blank" rel="noopener">Open web edition explorer ${icon("external")}</a>`;
         rEl.appendChild(webRow);
       }
       for (const pdf of out.pdfs || []) {
         const a = document.createElement("a");
         a.href = `/api/file?aoi=${encodeURIComponent(out.aoi)}&rel=${encodeURIComponent(pdf.rel)}`;
         a.target = "_blank";
-        a.style.cssText = "background:#0f1419; border:1px solid var(--border); color:var(--accent); padding:2px 6px; border-radius:4px; font-size:11px; text-decoration:none;";
+        a.rel = "noopener";
+        a.className = "pill-link";
         a.textContent = pdf.label;
         pEl.appendChild(a);
       }
+      if (!(out.quarantine || []).length) {
+        qEl.innerHTML = '<div class="empty boxed"><svg class="ic"><use href="#i-check"/></svg><span>Nothing in quarantine.</span></div>';
+      }
       for (const q of out.quarantine || []) {
         const box = document.createElement("div");
-        box.style.cssText = "background:#0f1419; border:1px solid var(--border); border-radius:6px; padding:6px; font-size:11px;";
+        box.className = "q-card";
         const imgHtml = q.thumb_rel
-          ? `<img src="/api/file?aoi=${encodeURIComponent(out.aoi)}&rel=${encodeURIComponent(q.thumb_rel)}" style="max-width:100%; border-radius:4px; margin:4px 0; display:block;" />`
+          ? `<img alt="Quarantined scan ${esc(q.scan_id)}" src="/api/file?aoi=${encodeURIComponent(out.aoi)}&rel=${encodeURIComponent(q.thumb_rel)}" />`
           : "";
-        box.innerHTML = `<div><strong>Scan ${q.scan_id}</strong> (${q.stage}/${q.check}): <span class="muted">${q.detail || ""}</span></div>${imgHtml}<div class="row" style="margin-top:4px;"><button class="q-acc" style="padding:2px 6px; font-size:10.5px;">qa_accept</button><button class="q-nad27" style="padding:2px 6px; font-size:10.5px;">Force NAD27</button><button class="q-ban" style="padding:2px 6px; font-size:10.5px; border-color:var(--bad); color:var(--bad);">Ban</button></div>`;
+        box.innerHTML = `<div><span class="q-title"><strong>Scan ${esc(q.scan_id)}</strong> <span class="badge warn">${esc(q.stage)}/${esc(q.check)}</span></span><div class="q-detail">${esc(q.detail || "")}</div></div>${imgHtml}<div class="q-actions"><button class="btn btn-sm q-acc" title="Keep this scan despite the failed check">qa_accept</button><button class="btn btn-sm q-nad27" title="Treat this scan's datum as NAD27">Force NAD27</button><button class="btn btn-sm btn-danger q-ban" title="Exclude this scan from the build">Ban</button></div>`;
         const doTriage = async (action, datum) => {
           const r = await api("/api/triage", { aoi_name: out.aoi, scan_id: q.scan_id, action, datum });
           if (!r.ok) { setStatus(r.error || "Triage failed", true); return; }
@@ -997,88 +1710,148 @@
         box.querySelector(".q-ban").onclick = () => doTriage("blacklist");
         qEl.appendChild(box);
       }
+      markStep("review", (out.quarantine || []).length ? "warn" : (out.rasters.length ? "done" : ""));
     }
-    document.getElementById("btn-refresh-out").onclick = refreshOutputs;
+    $("btn-refresh-out").onclick = refreshOutputs;
 
-    // Save & Run
-    document.getElementById("btn-save").onclick = async () => {
+    /* ---------- Save & Run ---------- */
+    function showCli() {
+      $("cli-out").style.display = "block";
+      $("cli-empty").hidden = true;
+      $("btn-copy-cli").hidden = false;
+    }
+    $("btn-save").onclick = async () => {
       const res = await api("/api/save", currentPayload());
       if (res.error) { setStatus(res.error, true); return; }
-      if (res.work_dir) document.getElementById("inp-workdir").value = res.work_dir;
+      if (res.work_dir) $("inp-workdir").value = res.work_dir;
+      state.saved = true;
+      markStep("output", "done");
       setStatus(`Saved ${res.config_path} (${res.dataset_scans} dataset scans)`);
-      const pre = document.getElementById("cli-out");
-      pre.style.display = "block";
-      document.getElementById("btn-copy-cli").style.display = "inline-block";
+      showCli();
       const ds = res.dataset_csv ? `\nDataset: ${res.dataset_csv}` : "";
       const extra = res.blocks_cmd ? `\n\n# State / CONUS block build:\n${res.blocks_cmd}` : "";
-      pre.textContent = `Work:   ${res.work_dir}\nConfig: ${res.config_path}\nAOI:    ${res.aoi_geojson}${ds}\n\n${res.plan_cmd}\n${res.run_cmd}${extra}`;
+      $("cli-out").textContent = `Work:   ${res.work_dir}\nConfig: ${res.config_path}\nAOI:    ${res.aoi_geojson}${ds}\n\n${res.plan_cmd}\n${res.run_cmd}${extra}`;
       refreshOutputs();
     };
-    document.getElementById("btn-copy-cli").onclick = async () => {
-      const txt = document.getElementById("cli-out").textContent;
-      await navigator.clipboard.writeText(txt);
-      setStatus("Copied CLI commands to clipboard");
+    $("btn-copy-cli").onclick = async () => {
+      const txt = $("cli-out").textContent;
+      try {
+        await navigator.clipboard.writeText(txt);
+        setStatus("Copied CLI commands to clipboard");
+      } catch (err) {
+        setStatus("Clipboard unavailable — select the text and copy manually", true);
+      }
     };
+    $("btn-view-log").onclick = () => { goStep("output"); $("cli-out").scrollIntoView({ block: "nearest" }); };
+
+    function setRunning(on) {
+      $("btn-stop").hidden = !on;
+      ["btn-plan", "btn-run", "btn-clean"].forEach(id => { $(id).disabled = on; });
+    }
 
     async function launch(baseMode, saveFirst = true) {
       let mode = baseMode;
       if (baseMode === "plan" || baseMode === "run") {
-        const useBlocks = document.getElementById("chk-blocks-mode").checked;
+        const useBlocks = $("chk-blocks-mode").checked;
         mode = useBlocks ? (baseMode === "plan" ? "blocks_plan" : "blocks_run") : baseMode;
       }
       if (saveFirst) {
         const saved = await api("/api/save", currentPayload());
         if (saved.error) { setStatus(saved.error, true); return; }
+        state.saved = true;
+        markStep("output", "done");
       }
       const res = await api("/api/run", { ...currentPayload(), mode });
       if (!res.ok) { setStatus(res.error || res.message, true); return; }
       setStatus(`Started: ${res.message}`);
-      document.getElementById("btn-stop").style.display = "inline-block";
-      document.getElementById("prog-wrap").style.display = "block";
-      const pre = document.getElementById("cli-out");
-      pre.style.display = "block";
+      setRunning(true);
+      $("prog-wrap").hidden = false;
+      $("prog-bar").className = "";
+      showCli();
+      const pre = $("cli-out");
       if (state.pollTimer) clearInterval(state.pollTimer);
       state.pollTimer = setInterval(async () => {
         const st = await api("/api/run/status");
-        document.getElementById("prog-bar").style.width = `${st.progress_pct || 0}%`;
-        document.getElementById("prog-pct").textContent = `${st.progress_pct || 0}%`;
-        document.getElementById("prog-label").textContent = st.progress_label || st.status;
-        pre.textContent = `[${st.status}] ${st.cmd}\n` + st.lines.slice(-40).join("\n");
+        if (!st || st.error || st.network) return;
+        $("prog-bar").style.width = `${st.progress_pct || 0}%`;
+        $("prog-pct").textContent = `${st.progress_pct || 0}%`;
+        $("prog-label").textContent = st.progress_label || st.status;
+        pre.textContent = `[${st.status}] ${st.cmd}\n` + (st.lines || []).slice(-40).join("\n");
         pre.scrollTop = pre.scrollHeight;
         if (st.status !== "running") {
           clearInterval(state.pollTimer);
-          document.getElementById("btn-stop").style.display = "none";
+          setRunning(false);
+          $("prog-bar").className = st.exit_code === 0 ? "ok" : (st.exit_code === 2 ? "err" : "");
           setStatus(`Finished (${st.status}, exit ${st.exit_code})`, st.exit_code === 2);
           refreshOutputs();
         }
       }, 1000);
     }
-    document.getElementById("btn-plan").onclick = () => launch("plan", true);
-    document.getElementById("btn-run").onclick = () => launch("run", true);
-    document.getElementById("btn-clean").onclick = () => launch("clean", true);
-    document.getElementById("btn-export-pmtiles").onclick = () => launch("export_pmtiles", false);
-    document.getElementById("btn-export-web").onclick = () => launch("export_web", false);
-    document.getElementById("btn-align-check").onclick = () => launch("align_check", false);
-    document.getElementById("btn-align-apply").onclick = () => launch("align_apply", false);
-    document.getElementById("btn-years-audit").onclick = () => launch("years_audit", true);
-    document.getElementById("btn-bench-compare").onclick = () => launch("bench_compare", false);
-    document.getElementById("btn-stop").onclick = async () => {
+    $("btn-plan").onclick = () => launch("plan", true);
+    $("btn-run").onclick = () => launch("run", true);
+    $("btn-clean").onclick = () => launch("clean", true);
+    $("btn-export-pmtiles").onclick = () => launch("export_pmtiles", false);
+    $("btn-export-web").onclick = () => launch("export_web", false);
+    $("btn-align-check").onclick = () => launch("align_check", false);
+    $("btn-align-apply").onclick = () => launch("align_apply", false);
+    $("btn-years-audit").onclick = () => launch("years_audit", true);
+    $("btn-bench-compare").onclick = () => launch("bench_compare", false);
+    $("btn-stop").onclick = async () => {
       const res = await api("/api/run/stop", {});
-      setStatus(res.message, !res.ok);
+      setStatus(res.message || res.error, !res.ok);
     };
 
+    /* ---------- Init ---------- */
     (async () => {
-      const info = await api("/api/info");
-      if (info.work_dir) document.getElementById("inp-workdir").value = info.work_dir;
-      if (info.disk) renderDisk(info.disk);
-      const badge = document.getElementById("cat-badge");
-      badge.textContent = info.catalog.exists ? `${info.catalog.rows.toLocaleString()} scans` : "no catalog";
-      const stSel = document.getElementById("sel-state");
-      info.states.forEach(s => { const o = document.createElement("option"); o.value = s; o.textContent = s; stSel.appendChild(o); });
-      const svSel = document.getElementById("sel-saved");
-      info.saved_regions.forEach(r => { const o = document.createElement("option"); o.value = r; o.textContent = r; svSel.appendChild(o); });
+      syncRulePanels();
       syncRunButtonLabels();
       syncBboxInputs();
+      updateAoiSummary();
+      const badge = $("cat-badge");
+      const info = await api("/api/info");
+      if (!info || info.error || !info.catalog) {
+        state.catalogOk = false;
+        badge.dataset.state = "bad";
+        badge.textContent = info && info.network ? "Planner server unreachable" : "Catalog unavailable";
+        $("catalog-banner").hidden = false;
+        $("catalog-banner").querySelector("span").textContent = (info && info.error) || "Planner backend returned no catalog information.";
+        renderStats(null);
+        renderHistogram({});
+        return;
+      }
+      if (info.work_dir) $("inp-workdir").value = info.work_dir;
+      if (info.disk) renderDisk(info.disk);
+      state.catalogOk = Boolean(info.catalog.exists);
+      if (info.catalog.exists) {
+        badge.dataset.state = "ok";
+        badge.textContent = `Catalog ready · ${info.catalog.rows.toLocaleString()} scans`;
+        if (info.catalog.year_min) badge.title = `Editions ${info.catalog.year_min}–${info.catalog.year_max}`;
+      } else {
+        badge.dataset.state = "bad";
+        badge.textContent = "Catalog unavailable — mount work drive";
+        badge.title = "No htmc.sqlite found under the work directory. Mount the drive and reload.";
+        $("catalog-banner").hidden = false;
+      }
+      const stSel = $("sel-state");
+      (info.states || []).forEach(s => { const o = document.createElement("option"); o.value = s; o.textContent = s; stSel.appendChild(o); });
+      if (!(info.states || []).length) {
+        const o = document.createElement("option");
+        o.textContent = "No states (catalog unavailable)";
+        o.value = "";
+        stSel.appendChild(o);
+        stSel.disabled = true;
+        $("btn-load-state").disabled = true;
+      }
+      const svSel = $("sel-saved");
+      (info.saved_regions || []).forEach(r => { const o = document.createElement("option"); o.value = r; o.textContent = r; svSel.appendChild(o); });
+      if (!(info.saved_regions || []).length) {
+        const o = document.createElement("option");
+        o.textContent = "No saved regions";
+        o.value = "";
+        svSel.appendChild(o);
+        svSel.disabled = true;
+        $("btn-load-saved").disabled = true;
+      }
       refreshQuery();
       refreshOutputs();
     })();
