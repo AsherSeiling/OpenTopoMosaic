@@ -59,9 +59,21 @@ pub struct CogSource {
     pub gy: i64,
     pub w: usize,
     pub h: usize,
+    /// Colour harmonisation field applied to the pixels read from this source (its digest is part
+    /// of `id`, so tiles are rebuilt when it changes).
+    pub harm: Option<std::sync::Arc<crate::harmonize::Field>>,
 }
 
 impl CogSource {
+    /// Attach a harmonisation field (identity fields are ignored).
+    pub fn with_field(mut self, f: Option<std::sync::Arc<crate::harmonize::Field>>) -> Self {
+        if let Some(f) = f.filter(|f| !f.is_identity()) {
+            self.id = format!("{}+h{}", self.id, f.digest());
+            self.harm = Some(f);
+        }
+        self
+    }
+
     /// `extent` = `[minx, miny, maxx, maxy]` in EPSG:3857; must sit on the zoom's pixel grid.
     pub fn new(path: PathBuf, id: String, kind: SourceKind, extent: [f64; 4], w: usize, h: usize, zoom: u8) -> Result<Self> {
         let res = zoom_res(zoom);
@@ -71,7 +83,7 @@ impl CogSource {
         ensure!((fx - gx).abs() < 0.02 && (fy - gy).abs() < 0.02, "{} is not aligned to the z{zoom} pixel grid", path.display());
         let (ew, eh) = ((extent[2] - extent[0]) / res, (extent[3] - extent[1]) / res);
         ensure!((ew - w as f64).abs() < 0.05 && (eh - h as f64).abs() < 0.05, "{} pixel size differs from the z{zoom} resolution", path.display());
-        Ok(CogSource { path, id, kind, gx: gx as i64, gy: gy as i64, w, h })
+        Ok(CogSource { path, id, kind, gx: gx as i64, gy: gy as i64, w, h, harm: None })
     }
 }
 
@@ -424,6 +436,10 @@ impl Writer<'_> {
                     SourceKind::JpegCog => crate::cog::read_rgba_window(&s.path, sx as i64, sy as i64, cw, ch),
                 }
                 .with_context(|| format!("reading {}", s.path.display()))?;
+                let mut sub = sub;
+                if let Some(f) = &s.harm {
+                    f.apply_bsq(&mut sub, sx, sy, cw, ch, s.w, s.h);
+                }
                 Ok(Some((si, x0, y0, cw, ch, sub)))
             })
             .collect::<Result<_>>()?;

@@ -80,3 +80,48 @@ fn last_sync_roundtrip() {
     assert_eq!(l.rows_inserted, 17);
     assert_eq!(l.synced_at, r.synced_at);
 }
+
+const UNREG_CSV: &str = "scan_id,map_name,primary_state,westbc,eastbc,northbc,southbc,date_on_map,imprint_year,datum,projection,print_releases,publishers,map_scale,grid_size,geotiff_url,variations,product_url\n\
+349533,Mahukona,Hawaii,-156.0,-155.875,20.3083333,20.1833333,1957,1976,Old Hawaiian,Polyconic,Standard,USGS,24000,7.5 X 7.5 Minute,Unregistered,Woodland,https://x.invalid/HI_Mahukona_349533_1957_24000_geo.pdf\n\
+349534,Other,Hawaii,-156.0,-155.875,20.3083333,20.1833333,1957,1976,Old Hawaiian,Polyconic,Standard,USGS,24000,7.5 X 7.5 Minute,https://x.invalid/HI_Other_349534_1957_24000_geo.tif,Woodland,https://x.invalid/HI_Other_349534_1957_24000_geo.pdf\n\
+349535,NoPdf,Hawaii,-156.0,-155.875,20.3083333,20.1833333,1957,1976,Old Hawaiian,Polyconic,Standard,USGS,24000,7.5 X 7.5 Minute,Unregistered,Woodland,\n";
+
+#[test]
+fn unregistered_rows_expose_the_geopdf_as_their_raster() {
+    let (_d, mut c) = fresh();
+    c.ingest_csv(UNREG_CSV.as_bytes(), "t").unwrap();
+    let m = c.get(349533).unwrap().unwrap();
+    assert!(m.is_geopdf(), "{}", m.geotiff_url);
+    assert!(m.geotiff_url.ends_with("HI_Mahukona_349533_1957_24000_geo.pdf"));
+    // a published GeoTIFF keeps `geotiff_url` semantics even when a GeoPDF link exists
+    let o = c.get(349534).unwrap().unwrap();
+    assert!(!o.is_geopdf() && o.geotiff_url.ends_with(".tif"));
+    // Unregistered without a GeoPDF link stays unusable
+    let n = c.get(349535).unwrap().unwrap();
+    assert_eq!(n.geotiff_url, "Unregistered");
+    assert!(!n.is_geopdf());
+}
+
+#[test]
+fn v2_database_gains_product_url_and_needs_reingest() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("old.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&p).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sheets(scan_id INTEGER PRIMARY KEY, map_name TEXT, state TEXT, scale INTEGER, west REAL, south REAL, east REAL, north REAL,
+               date_on_map INTEGER NULL, imprint_year INTEGER NULL, datum TEXT, projection TEXT, print_release TEXT, publishers TEXT, grid_size TEXT,
+               geotiff_url TEXT, source TEXT, variations TEXT NOT NULL DEFAULT '');
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+             INSERT INTO meta VALUES('schema_version','2');
+             INSERT INTO sheets VALUES(1,'A','Hawaii',24000,-156,20.1,-155.9,20.2,1957,NULL,'NAD27','Polyconic','Standard','USGS','7.5 X 7.5 Minute','Unregistered','bulk','');",
+        )
+        .unwrap();
+    }
+    let mut c = Catalog::open(&p).unwrap();
+    assert_eq!(c.schema_version().unwrap(), 2, "still flagged for re-ingest");
+    assert_eq!(c.get(1).unwrap().unwrap().geotiff_url, "Unregistered", "old row readable, no GeoPDF yet");
+    c.ingest_csv(UNREG_CSV.as_bytes(), "t").unwrap();
+    assert_eq!(c.schema_version().unwrap(), 3);
+    assert!(c.get(349533).unwrap().unwrap().is_geopdf());
+}

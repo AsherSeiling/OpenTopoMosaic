@@ -10,6 +10,9 @@ the log says `finished:` (or the pid is gone); with --open it then opens the com
 """
 import argparse, glob, os, re, subprocess, sys, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from progress_model import STAGES, STAGE_W, parse_blocks_log  # shared with the planner GUI
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--name", required=True)
 ap.add_argument("--work", default="~/histopo-work")
@@ -21,8 +24,6 @@ work = os.path.expanduser(a.work)
 log_new = os.path.join(work, "blocks", a.name, "logs", "blocks.log")
 log_old = os.path.join(work, f"{a.name}_blocks.log")
 log_path = log_new if os.path.exists(log_new) or not os.path.exists(log_old) else log_old
-STAGES = ["plan", "fetch", "clip", "qa", "mosaic", "publish"]
-STAGE_W = {"plan": 0.03, "fetch": 0.05, "clip": 0.62, "qa": 0.1, "mosaic": 0.17, "publish": 0.03}
 
 
 def fmt(s):
@@ -43,37 +44,7 @@ def alive(pid):
 
 
 def parse():
-    st = {"total": None, "cells_total": 0, "blocks": [], "current": None, "cur_cells": 0, "t0": None,
-          "combine": False, "finished": None, "stop": None, "failures": [], "this_run": 0}
-    if not os.path.exists(log_path):
-        return st
-    lines = open(log_path).read().splitlines()
-    # only the last run of blocks.py in this log
-    starts = [i for i, l in enumerate(lines) if re.search(r" \w+: \d+ cells$", l)]
-    if starts:
-        lines = lines[starts[-1]:]
-    for l in lines:
-        ts = l[:19]
-        if m := re.search(r": (\d+) cells$", l):
-            st["cells_total"] = int(m.group(1))
-            st["t0"] = time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M:%S"))
-        elif m := re.search(r"block (\d+)/(\d+) (\S+): (\d+) cells", l):
-            st["total"] = int(m.group(2))
-            st["current"] = (int(m.group(1)), m.group(3), int(m.group(4)), time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M:%S")))
-        elif m := re.search(r"exit (\d+) in (\d+)s", l):
-            if st["current"]:
-                n, aoi, cells, _ = st["current"]
-                st["blocks"].append((n, aoi, cells, int(m.group(2)), int(m.group(1))))
-                st["current"] = None
-        elif "HARD FAILURE" in l:
-            st["failures"].append(l[20:])
-        elif "combining" in l:
-            st["combine"] = time.mktime(time.strptime(ts, "%Y-%m-%d %H:%M:%S"))
-        elif "finished:" in l:
-            st["finished"] = l[20:]
-        elif " STOP " in l:
-            st["stop"] = l[20:]
-    return st
+    return parse_blocks_log(log_path)
 
 
 def block_detail(aoi, cells):

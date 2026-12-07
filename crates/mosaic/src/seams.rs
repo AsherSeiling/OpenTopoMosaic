@@ -272,7 +272,8 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
 /// Compose `[xoff..xoff+xs, yoff..yoff+ys]` directly from plain GeoTIFF inputs via `tiff` window
 /// decoding when every input overlapping the window is a north-up `-tap`-aligned RGBA TIFF, or (with
 /// `cog`) a mosaic GoogleMapsCompatible JPEG COG decoded by `crate::cog::read_rgba_window`.
-fn read_window_direct(sources: &[(PathBuf, [f64; 4])], cog: bool, gt: [f64; 6], xoff: i64, yoff: i64, xs: i64, ys: i64) -> Option<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+fn read_window_direct(sources: &[(PathBuf, [f64; 4])], fields: &[Option<std::sync::Arc<crate::harmonize::Field>>], cog: bool, gt: [f64; 6], xoff: i64, yoff: i64, xs: i64, ys: i64) -> Option<Vec<u8>> {
     if sources.is_empty() || gt[1] <= 0.0 || gt[5] >= 0.0 || xs <= 0 || ys <= 0 {
         return None;
     }
@@ -287,7 +288,7 @@ fn read_window_direct(sources: &[(PathBuf, [f64; 4])], cog: bool, gt: [f64; 6], 
 
     let mut out = vec![0u8; 4 * n];
     let mut hits = 0usize;
-    for (src, ext) in sources {
+    for (si_idx, (src, ext)) in sources.iter().enumerate() {
         let ix0 = wx0.max(ext[0]);
         let ix1 = wx1.min(ext[2]);
         let iy0 = wy0.max(ext[1]);
@@ -313,6 +314,10 @@ fn read_window_direct(sources: &[(PathBuf, [f64; 4])], cog: bool, gt: [f64; 6], 
         } else {
             histopo_core::raster::read_rgba_window_bsq(src, sx0 as usize, sy0 as usize, cw, ch).ok()?
         };
+        let mut sub = sub;
+        if let Some(Some(f)) = fields.get(si_idx) {
+            f.apply_bsq(&mut sub, sx0 as usize, sy0 as usize, cw, ch, ((ext[2] - ext[0]) / rx).round() as usize, ((ext[3] - ext[1]) / ry).round() as usize);
+        }
         let sn = cw * ch;
         for yy in 0..ch {
             for xx in 0..cw {
@@ -360,7 +365,25 @@ pub fn process_with_sources(
     dir: &Path,
     internal_mask: bool,
 ) -> Result<Seam> {
-    process_inner(gdal, vrt, sources, false, size, gt, seam, fix_px, dir, internal_mask)
+    process_inner(gdal, vrt, sources, &[], false, size, gt, seam, fix_px, dir, internal_mask)
+}
+
+/// As `process_with_sources`, with a colour harmonisation field per source (parallel to `sources`):
+/// the seam is measured and repaired on the harmonised pixels, so the patch matches the
+/// harmonised sheets it is composited over. `sources` must be non-empty (direct path only).
+#[allow(clippy::too_many_arguments)]
+pub fn process_with_sources_harm(
+    gdal: &Gdal,
+    vrt: &Path,
+    sources: &[(PathBuf, [f64; 4])],
+    fields: &[Option<std::sync::Arc<crate::harmonize::Field>>],
+    size: (i64, i64),
+    gt: [f64; 6],
+    seam: SeamGeom,
+    fix_px: i64,
+    dir: &Path,
+) -> Result<Seam> {
+    process_inner(gdal, vrt, sources, fields, false, size, gt, seam, fix_px, dir, false)
 }
 
 /// Like `process_with_sources`, but `sources` are mosaic block COGs (GoogleMapsCompatible JPEG +
@@ -379,7 +402,7 @@ pub fn process_with_cog_sources(
     fix_px: i64,
     dir: &Path,
 ) -> Result<Seam> {
-    process_inner(gdal, vrt, cogs, true, size, gt, seam, fix_px, dir, true)
+    process_inner(gdal, vrt, cogs, &[], true, size, gt, seam, fix_px, dir, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +410,7 @@ fn process_inner(
     gdal: &Gdal,
     vrt: &Path,
     sources: &[(PathBuf, [f64; 4])],
+    fields: &[Option<std::sync::Arc<crate::harmonize::Field>>],
     cog_sources: bool,
     size: (i64, i64),
     gt: [f64; 6],
@@ -411,9 +435,10 @@ fn process_inner(
     std::fs::create_dir_all(dir)?;
     let stem = dir.join(format!("seam_{a}_{b}"));
     let bin = stem.with_extension("bin");
-    let raw = if let Some(buf) = read_window_direct(sources, cog_sources, gt, xoff, yoff, xs, ys) {
+    let raw = if let Some(buf) = read_window_direct(sources, fields, cog_sources, gt, xoff, yoff, xs, ys) {
         buf
     } else {
+        anyhow::ensure!(fields.iter().all(Option::is_none), "seam {a}/{b}: harmonised sources cannot be read directly (the VRT would be uncorrected)");
         let srcwin: Vec<String> = [xoff, yoff, xs, ys].iter().map(|v| v.to_string()).collect();
         let mut args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-b", "1", "-b", "2", "-b", "3", "-b", "4", "-srcwin"].iter().map(Into::into).collect();
         args.extend(srcwin.iter().map(Into::into));

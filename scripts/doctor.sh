@@ -75,6 +75,19 @@ if [[ -n "$GDAL_BIN" && -x "$GDAL_BIN/gdaltransform" ]]; then
   fi
 fi
 
+# 3b. libjpeg-turbo (TurboJPEG): required, decodes raw JPEG-in-TIFF scans and COG tiles bit-exactly like GDAL
+TJ_FOUND=""
+for d in "${HISTOPO_TURBOJPEG_DIR:-}" /opt/homebrew/opt/jpeg-turbo /usr/local/opt/jpeg-turbo; do
+  [[ -n "$d" ]] && ls "$d"/lib/libturbojpeg.* >/dev/null 2>&1 && TJ_FOUND="$d" && break
+done
+if [[ -n "$TJ_FOUND" ]]; then
+  ok "libjpeg-turbo (libturbojpeg) at $TJ_FOUND"
+elif command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libturbojpeg 2>/dev/null; then
+  ok "libjpeg-turbo (libturbojpeg) $(pkg-config --modversion libturbojpeg) via pkg-config"
+else
+  fail "libjpeg-turbo (libturbojpeg) not found — macOS: brew install jpeg-turbo; Ubuntu: sudo apt install libturbojpeg0-dev"
+fi
+
 # 4. Python & optional tools
 if command -v python3 >/dev/null 2>&1; then
   ok "python3 $(python3 --version | awk '{print $2}') (GUI, blocks.py, years.py, bench_compare.py ready)"

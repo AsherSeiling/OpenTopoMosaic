@@ -50,6 +50,7 @@ pub fn combine_layer_with(
     use rayon::prelude::*;
     let mut cogs = Vec::new();
     let mut block_of: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut fillers: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let mut meta: BTreeMap<u64, Sheet> = BTreeMap::new();
     let mut bytes = 0;
     for (i, (layout, plan)) in blocks.iter().enumerate() {
@@ -67,6 +68,9 @@ pub fn combine_layer_with(
         cogs.push(cog);
         for id in &layer.sheets {
             block_of.insert(*id, i);
+            if plan.fill_regions.contains_key(id) {
+                fillers.insert(*id);
+            }
             if let Some(s) = plan.sheets.get(id) {
                 meta.insert(*id, s.clone());
             }
@@ -81,7 +85,8 @@ pub fn combine_layer_with(
     buildvrt(gdal, &list, &cogs, &vrt)?;
 
     // seams between sheets of different blocks
-    let ids: Vec<u64> = block_of.keys().copied().collect();
+    // Gap-fill sheets (cut to a fill region) have no real neatline edge to repair.
+    let ids: Vec<u64> = block_of.keys().copied().filter(|id| !fillers.contains(id)).collect();
     let cross: Vec<seams::SeamGeom> = seams::locate(gdal, &meta, &ids)?.into_iter().filter(|s| block_of.get(&s.0) != block_of.get(&s.1)).collect();
     let (size, gt) = match crate::vrt_size_and_gt(&vrt) {
         Ok(parsed) => parsed,

@@ -368,7 +368,7 @@ mod tests {
         );
         let mut sheet_band = BTreeMap::new();
         sheet_band.insert(101, "24k".into());
-        let plan = Plan {
+        let plan = Plan { fill_regions: Default::default(),
             aoi_name: "webtest".into(),
             created: "2026-12-01T00:00:00Z".into(),
             sheets,

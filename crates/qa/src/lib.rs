@@ -4,13 +4,34 @@
 use anyhow::{anyhow, bail, Context, Result};
 use histopo_core::geom::densified_ring;
 use histopo_core::report::{read_json, write_report};
-use histopo_core::{ClippedSheet, Config, Gdal, Layout, Overrides, Plan, Quarantine, Sheet};
+use histopo_core::{ClippedSheet, Config, Gdal, Layout, Overrides, Plan, Quarantine, Sheet, TrueFootprint, TrueFootprints};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const EDGE_NAMES: [&str; 4] = ["N", "E", "S", "W"];
+
+/// Bump when QA semantics change (part of the cache hash, so `--resume` re-checks).
+/// 2: seam window searches +-`SEAM_SEARCH_M` across the edge (was +-4 px, which capped any gap/overlap
+///    at 8 px), and gaps bridged by gap-filler sheets are reported separately.
+///    3: seams between sheets of different datums are judged against the offset expected from their true
+///    footprints (`core::footprint`): overlap is residual vs the expected overlap, gaps must be covered by
+///    a filler, and lines where only one sheet reaches (the datum-shifted ends of an edge) are skipped.
+///    4: a gap pixel counts as bridged when ANY other sheet of the layer (primary or filler) covers it, and
+///    a measured overlap smaller than the expected one is not a failure (only excess overlap counts).
+pub const QA_VERSION: u32 = 4;
+
+/// A seam whose true footprints are expected to be offset by at least this many px is judged in
+/// cross-datum mode; below it the plain same-datum rule applies.
+pub const CROSS_DATUM_MIN_PX: f64 = 1.5;
+/// Extra residual tolerance (px, ~20 m at z16) in cross-datum mode: the mean datum shift of a quad
+/// differs by metres along its edge, and fillers leave sub-noise (<`MIN_SLIVER_WIDTH_DEG`) strips.
+pub const CROSS_DATUM_TOL_PX: u32 = 8;
+
+/// Seams are searched this far (metres) to each side of the shared neatline edge, enough to measure the
+/// 100-300 m gaps/overlaps between quads of different datums.
+pub const SEAM_SEARCH_M: f64 = 500.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SheetQa {
@@ -36,6 +57,13 @@ pub struct SeamQa {
     pub edge: String,
     pub max_gap_px: u32,
     pub max_overlap_px: u32,
+    /// Largest gap (px) that is closed by gap-filler sheets of the layer (not counted in `max_gap_px`).
+    #[serde(default)]
+    pub max_bridged_px: u32,
+    /// Offset expected from the sheets' true footprints, px (gap positive, overlap negative); 0 for
+    /// same-datum seams. When it is non-zero `max_overlap_px` is the residual overlap vs this value.
+    #[serde(default)]
+    pub expected_offset_px: f64,
     pub samples: usize,
     pub passed: bool,
 }
@@ -179,8 +207,12 @@ fn check_sheet_with(
     };
 
     let mut failures = Vec::new();
+    // A gap-fill sheet is cut to its fill region: its alpha edge is a region boundary, not the
+    // neatline, so collar residue / footprint offset / valid fraction against the full neatline
+    // do not apply. It still needs valid pixels and a consistent CRS.
+    let gap_fill = clipped.fill_region.as_ref();
     for i in 0..4 {
-        if st.collar_px[i] > cfg.qa.collar_max_px {
+        if gap_fill.is_none() && st.collar_px[i] > cfg.qa.collar_max_px {
             failures.push(format!("collar {} {}px", EDGE_NAMES[i], st.collar_px[i]));
         }
     }
@@ -188,7 +220,20 @@ fn check_sheet_with(
     let crs_ok = clipped.file_datum == sheet.catalog_datum();
     let epsg = sheet.catalog_datum().geographic_epsg().or_else(|| clipped.file_datum.geographic_epsg());
     let (mut offset_px, mut valid_fraction) = (0.0, 0.0);
-    if let (Some(epsg), Some(vb)) = (epsg, st.valid_bbox) {
+    if let (Some(region), Some(_)) = (gap_fill, st.valid_bbox) {
+        // Informational only: valid pixels vs the region's area (spherical mercator; datum shift ignored).
+        let merc = |lon: f64, lat: f64| (6378137.0 * lon.to_radians(), 6378137.0 * (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln());
+        let expected: f64 = region
+            .rects
+            .iter()
+            .map(|r| {
+                let (x0, y0) = merc(r[0], r[1]);
+                let (x1, y1) = merc(r[2], r[3]);
+                (x1 - x0) * (y1 - y0) / (clipped.res * clipped.res)
+            })
+            .sum();
+        valid_fraction = if expected > 0.0 { (st.valid_count as f64 / expected).min(1.0) } else { 0.0 };
+    } else if let (Some(epsg), Some(vb)) = (epsg, st.valid_bbox) {
         let owned;
         let t = match projected_ring {
             Some(r) => r,
@@ -249,11 +294,27 @@ fn pool(cfg: &Config) -> Result<rayon::ThreadPool> {
 }
 
 struct SeamJob<'a> {
+    /// Index into the per-layer filler list.
+    layer: usize,
     epoch: &'a str,
     band: &'a str,
     a: &'a Sheet,
     b: &'a Sheet,
     ew: bool,
+    /// Expected gap (+) / overlap (-) in EPSG:3857 metres from the true footprints.
+    expected_m: f64,
+}
+
+/// Expected gap (positive) or overlap (negative) in EPSG:3857 metres across a shared neatline edge,
+/// from the two sheets' true (NAD83) footprints. `a` is the west (EW) or south (NS) sheet. Mercator x is
+/// 111319.49 m/deg; y is stretched by 1/cos(lat).
+pub fn expected_seam_offset_m(fa: &TrueFootprint, fb: &TrueFootprint, ew: bool, lat: f64) -> f64 {
+    const M_PER_DEG: f64 = 111_319.490_793;
+    if ew {
+        (fb.shift[0] - fa.shift[0]) * M_PER_DEG
+    } else {
+        (fb.shift[1] - fa.shift[1]) * M_PER_DEG / lat.to_radians().cos()
+    }
 }
 
 /// Extract the alpha band of `clipped` for a window; returns (cols, rows, bytes).
@@ -288,7 +349,7 @@ fn read_alpha(gdal: &Gdal, scratch_dir: &Path, tag: &str, clipped: &ClippedSheet
     Ok((c, r, bytes))
 }
 
-fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJob, proj_pts: Option<[[f64; 2]; 2]>) -> Result<Option<SeamQa>> {
+fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJob, fillers: &[ClippedSheet], proj_pts: Option<[[f64; 2]; 2]>) -> Result<Option<SeamQa>> {
     let (Some(ca), Some(cb)) = (load_sidecar(layout, plan, job.a.scan_id), load_sidecar(layout, plan, job.b.scan_id)) else {
         return Ok(None);
     };
@@ -299,6 +360,7 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
         return Ok(None);
     };
     let res = ca.res;
+    let expected_px = job.expected_m / res;
     let (ab, bb) = (job.a.bounds, job.b.bounds);
     let mut sq = SeamQa {
         epoch: job.epoch.into(),
@@ -308,9 +370,14 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
         edge: if job.ew { "EW" } else { "NS" }.into(),
         max_gap_px: 0,
         max_overlap_px: 0,
+        max_bridged_px: 0,
+        expected_offset_px: expected_px,
         samples: 0,
         passed: true,
     };
+    let cross = expected_px.abs() >= CROSS_DATUM_MIN_PX;
+    let exp_ov = (-expected_px).max(0.0).round() as u32;
+    let half = ((SEAM_SEARCH_M / res).ceil() as i64).max(4);
     // window in grid indices: [x_left, x_right, y_top, y_bottom) snapped to the -tap grid
     let (xl, xr, yt, yb);
     if job.ew {
@@ -322,8 +389,8 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
             }
         };
         let cbd = ((t[0][0] + t[1][0]) / 2.0 / res).round() as i64;
-        xl = cbd - 4;
-        xr = cbd + 4;
+        xl = cbd - half;
+        xr = cbd + half;
         yt = (t[0][1].max(t[1][1]) / res).floor() as i64 - 3;
         yb = (t[0][1].min(t[1][1]) / res).ceil() as i64 + 3;
     } else {
@@ -335,8 +402,8 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
             }
         };
         let rb = ((t[0][1] + t[1][1]) / 2.0 / res).round() as i64;
-        yt = rb + 4;
-        yb = rb - 4;
+        yt = rb + half;
+        yb = rb - half;
         xl = (t[0][0].min(t[1][0]) / res).ceil() as i64 + 3;
         xr = (t[0][0].max(t[1][0]) / res).floor() as i64 - 3;
     }
@@ -351,6 +418,21 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
     if (c1, r1) != (c2, r2) {
         bail!("seam window mismatch between {} and {}", job.a.scan_id, job.b.scan_id);
     }
+    // Any other sheet of the layer (fillers and third primaries) that reaches the window closes gaps
+    // between the two sheets; only sheets whose extent intersects the window are read.
+    let mut dfill = vec![0u8; c1 * r1];
+    for (k, f) in fillers.iter().enumerate() {
+        if f.scan_id == job.a.scan_id || f.scan_id == job.b.scan_id || f.res <= 0.0 || (f.res - res).abs() > 1e-9 || f.extent[0] >= win[2] || f.extent[2] <= win[0] || f.extent[1] >= win[1] || f.extent[3] <= win[3] {
+            continue;
+        }
+        if let Ok((fc, fr, d)) = read_alpha(gdal, &dir, &format!("{tag}_f{k}"), f, win) {
+            if (fc, fr) == (c1, r1) {
+                for (o, v) in dfill.iter_mut().zip(d) {
+                    *o |= v;
+                }
+            }
+        }
+    }
     // lines run across the boundary: `first` is the west (EW) or north (NS) sheet.
     let line = |d: &[u8], k: usize| -> Vec<u8> {
         if job.ew {
@@ -361,35 +443,54 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
     };
     let nlines = if job.ew { r1 } else { c1 };
     for k in 0..nlines {
-        let (la, lb) = (line(&da, k), line(&db, k));
+        let (la, lb, lf) = (line(&da, k), line(&db, k), line(&dfill, k));
         let (first, second) = if job.ew { (&la, &lb) } else { (&lb, &la) };
         let a_last = first.iter().rposition(|&v| v > 0);
         let b_first = second.iter().position(|&v| v > 0);
         if a_last.is_none() && b_first.is_none() {
             continue;
         }
+        // Cross-datum: lines reached by only one sheet are the datum-shifted ends of the edge, not a seam.
+        if cross && (a_last.is_none() || b_first.is_none()) {
+            continue;
+        }
         sq.samples += 1;
         let start = a_last.map_or(0, |i| i + 1);
         let end = b_first.unwrap_or(first.len());
-        let gap = end.saturating_sub(start) as u32;
+        let raw_gap = end.saturating_sub(start) as u32;
+        // Pixels of the gap that a filler sheet covers are bridged, not missing.
+        let gap = if start < end { lf[start..end].iter().filter(|&&v| v == 0).count() as u32 } else { 0 };
+        sq.max_bridged_px = sq.max_bridged_px.max(raw_gap - gap);
         let overlap = first.iter().zip(second.iter()).filter(|(x, y)| **x > 0 && **y > 0).count() as u32;
         sq.max_gap_px = sq.max_gap_px.max(gap);
-        sq.max_overlap_px = sq.max_overlap_px.max(overlap);
+        // Cross-datum overlap is expected (the top sheet paints over): only the excess counts. A smaller
+        // overlap leaves a strip that shows up (and is judged) as gap unless another sheet covers it.
+        let ov = if cross && exp_ov > 0 { overlap.saturating_sub(exp_ov) } else { overlap };
+        sq.max_overlap_px = sq.max_overlap_px.max(ov);
     }
-    sq.passed = sq.max_gap_px <= cfg.qa.seam_max_px && sq.max_overlap_px <= cfg.qa.seam_max_px;
+    let tol = cfg.qa.seam_max_px + if cross { CROSS_DATUM_TOL_PX } else { 0 };
+    sq.passed = sq.max_gap_px <= tol && sq.max_overlap_px <= tol;
     Ok(Some(sq))
 }
 
 pub fn check_seams(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan) -> Result<Vec<SeamQa>> {
-    let mut unused = 0usize;
-    check_seams_cached(gdal, cfg, layout, plan, None, &Default::default(), &mut unused)
+    let sheets: Vec<Sheet> = plan.sheets.values().cloned().collect();
+    check_seams_with(gdal, cfg, layout, plan, &TrueFootprints::compute(gdal, &sheets))
 }
 
+/// `check_seams` with explicit true footprints (tests inject translated ones).
+pub fn check_seams_with(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, fps: &TrueFootprints) -> Result<Vec<SeamQa>> {
+    let mut unused = 0usize;
+    check_seams_cached(gdal, cfg, layout, plan, fps, None, &Default::default(), &mut unused)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_seams_cached(
     gdal: &Gdal,
     cfg: &Config,
     layout: &Layout,
     plan: &Plan,
+    fps: &TrueFootprints,
     previous: Option<&QaReport>,
     reused_ids: &std::collections::BTreeSet<u64>,
     carried: &mut usize,
@@ -397,15 +498,24 @@ fn check_seams_cached(
     let quarantine = Quarantine::load(layout);
     let mut jobs = Vec::new();
     let mut out = Vec::new();
+    let mut layer_fillers: Vec<Vec<ClippedSheet>> = Vec::new();
     for layer in plan.layers.iter().filter(|l| l.publish) {
         let mut ids: Vec<u64> = layer.sheets.clone();
         ids.sort_unstable();
         ids.dedup();
+        layer_fillers.push(
+            ids.iter()
+                .filter(|id| !quarantine.contains(**id))
+                .filter_map(|id| load_sidecar(layout, plan, *id))
+                .collect(),
+        );
+        let layer_idx = layer_fillers.len() - 1;
         let usable: Vec<&Sheet> = ids
             .iter()
             .filter(|id| !quarantine.contains(**id))
             .filter_map(|id| plan.sheets.get(id))
-            .filter(|sh| load_sidecar(layout, plan, sh.scan_id).is_some())
+            // Gap-fill sheets (cut to a fill region) have no real neatline edge to measure.
+            .filter(|sh| load_sidecar(layout, plan, sh.scan_id).is_some_and(|c| c.fill_region.is_none()))
             .collect();
         for x in &usable {
             for y in &usable {
@@ -432,7 +542,8 @@ fn check_seams_cached(
                             continue;
                         }
                     }
-                    jobs.push(SeamJob { epoch: &layer.epoch, band: &layer.band, a: x, b: y, ew });
+                    let expected_m = expected_seam_offset_m(&fps.get(x), &fps.get(y), ew, (xb.south + xb.north) / 2.0);
+                    jobs.push(SeamJob { layer: layer_idx, epoch: &layer.epoch, band: &layer.band, a: x, b: y, ew, expected_m });
                 }
             }
         }
@@ -471,7 +582,7 @@ fn check_seams_cached(
     let results: Vec<Result<Option<SeamQa>>> = pool(cfg)?.install(|| {
         jobs.par_iter()
             .enumerate()
-            .map(|(i, j)| seam_one(gdal, cfg, layout, plan, j, preprojected[i]))
+            .map(|(i, j)| seam_one(gdal, cfg, layout, plan, j, &layer_fillers[j.layer], preprojected[i]))
             .collect()
     });
     for r in results {
@@ -504,7 +615,7 @@ fn thumbnail(gdal: &Gdal, layout: &Layout, clipped: &ClippedSheet) -> Result<()>
 pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Overrides) -> Result<QaReport> {
     let t0 = Instant::now();
     let previous: Option<QaReport> = read_json(&layout.report("qa")).ok();
-    let qa_hash = histopo_core::hash::hash_json(&(cfg.qa.white_threshold, cfg.qa.collar_max_px, cfg.qa.offset_max_px, cfg.qa.seam_max_px));
+    let qa_hash = histopo_core::hash::hash_json(&(cfg.qa.white_threshold, cfg.qa.collar_max_px, cfg.qa.offset_max_px, cfg.qa.seam_max_px, QA_VERSION));
     let cache_valid = previous.as_ref().is_some_and(|p| p.qa_hash == qa_hash);
     let prev_sheets: std::collections::BTreeMap<u64, SheetQa> = if cache_valid {
         previous.as_ref().map(|p| p.sheets.iter().map(|s| (s.scan_id, s.clone())).collect()).unwrap_or_default()
@@ -608,7 +719,8 @@ pub fn run_qa(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrides
         sheets.push(q);
     }
     quarantine.save(layout)?;
-    let mut seams = check_seams_cached(gdal, cfg, layout, plan, if cache_valid { previous.as_ref() } else { None }, &reused_ids, &mut carried)?;
+    let fps = TrueFootprints::compute(gdal, &plan.sheets.values().cloned().collect::<Vec<_>>());
+    let mut seams = check_seams_cached(gdal, cfg, layout, plan, &fps, if cache_valid { previous.as_ref() } else { None }, &reused_ids, &mut carried)?;
     // Pruned sheets: carry their previous results forward.
     let pruned: std::collections::BTreeSet<u64> = plan
         .sheet_band

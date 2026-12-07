@@ -29,6 +29,16 @@ pub struct Overrides {
     pub shift: Vec<Shift>,
     #[serde(default)]
     pub force_datum: Vec<ForceDatum>,
+    /// Runtime only (never read from or written to overrides.toml): datum classes `select` must
+    /// not pick, because this machine has no grid transform for them (`Gdal::unsupported_datums`
+    /// plus every catalog datum that `Datum::from_catalog` cannot classify) or because `clip`
+    /// quarantined a scan of that class for its CRS in this run.
+    #[serde(skip)]
+    pub unsupported_datums: Vec<Datum>,
+    /// Runtime only: `true` also excludes every `Datum::Other` (catalog values this build does
+    /// not know, e.g. "Astronomical", "Regional"). Set whenever a datum filter is installed.
+    #[serde(skip)]
+    pub exclude_other_datums: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +91,29 @@ impl Overrides {
     pub fn datum_for(&self, id: u64) -> Option<Datum> {
         self.force_datum.iter().find(|d| d.scan_id == id).map(|d| Datum::from_catalog(&d.datum))
     }
+    /// Install the runtime datum filter from a GDAL preflight: datums without a verified grid
+    /// transform, and unknown (`Other`) catalog datums, are never selected.
+    pub fn set_datum_filter(&mut self, unsupported: Vec<Datum>) {
+        for d in unsupported {
+            if !self.unsupported_datums.contains(&d) {
+                self.unsupported_datums.push(d);
+            }
+        }
+        self.exclude_other_datums = true;
+    }
+    /// Why a sheet with catalog datum string `datum` cannot be planned, if it cannot.
+    /// A forced datum override rescues the sheet.
+    pub fn datum_excluded(&self, scan_id: u64, datum: &str) -> Option<String> {
+        if self.datum_for(scan_id).is_some() {
+            return None;
+        }
+        let d = Datum::from_catalog(datum);
+        let bad = match &d {
+            Datum::Other(_) => self.exclude_other_datums || self.unsupported_datums.contains(&d),
+            _ => self.unsupported_datums.contains(&d),
+        };
+        bad.then(|| format!("unsupported datum '{}'", datum.trim()))
+    }
     pub fn forced_for_epoch(&self, epoch: &str) -> Vec<u64> {
         self.force_edition.iter().filter(|f| f.epoch == epoch).map(|f| f.scan_id).collect()
     }
@@ -101,6 +134,18 @@ mod tests {
         assert_eq!(o.forced_for_epoch("latest"), vec![2]);
         assert_eq!(o.shift_for(3).unwrap().dy, -2.0);
         assert_eq!(o.datum_for(4), Some(Datum::Nad27));
+    }
+    #[test]
+    fn datum_filter_excludes_unsupported_unless_forced() {
+        let mut o = Overrides::default();
+        assert!(o.datum_excluded(1, "Old Hawaiian").is_none());
+        o.set_datum_filter(vec![Datum::OldHawaiian]);
+        assert!(o.datum_excluded(1, "Old Hawaiian").is_some());
+        assert!(o.datum_excluded(1, "NAD27").is_none() && o.datum_excluded(1, "Unstated").is_none());
+        assert!(o.datum_excluded(1, "Astronomical").is_some());
+        assert!(o.datum_excluded(1, "Puerto Rico").is_none());
+        o.force_datum.push(ForceDatum { scan_id: 1, datum: "NAD27".into() });
+        assert!(o.datum_excluded(1, "Old Hawaiian").is_none());
     }
     #[test]
     fn init_writes_template() {

@@ -9,7 +9,7 @@ use histopo_core::{color, distortion, geom};
 use histopo_core::hash::hash_json;
 use histopo_core::overrides::Shift;
 use histopo_core::report::{read_json, write_json};
-use histopo_core::{ClippedSheet, Config, Datum, Gdal, Layout, Overrides, Plan, Quarantine, Sheet};
+use histopo_core::{ClippedSheet, Config, Datum, FillRegion, Gdal, Layout, Overrides, Plan, Quarantine, Sheet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Bump when the clip algorithm changes in a way that invalidates earlier outputs.
-pub const CLIP_VERSION: u32 = 2;
+pub const CLIP_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BandRes {
@@ -42,7 +42,20 @@ pub struct SheetClipRecord {
     /// Engine that produced a "done" sheet: "gdal", "rust", or "gdal (rust fallback)".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warper: Option<String>,
+    /// `"self"` for a scan without a published GeoTIFF: its GeoPDF was rasterised and georeferenced
+    /// by us (PDF registration refined by the neatline fit). Set for every status of such a sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub georef: Option<String>,
 }
+
+/// Bump when the GeoPDF self-georeferencing gate or rasterisation changes (hashed for GeoPDF scans only).
+pub const GEOPDF_VERSION: u32 = 1;
+/// A GeoPDF scan is only accepted when the neatline fit finds at least this many edges (both axes
+/// among them) and no fitted neatline point sits further than `GEOPDF_MAX_DEV_PX` from where the
+/// PDF's own registration puts it (source px, ~1 m at the default 600 DPI). Otherwise the
+/// georeferencing is not trusted and the sheet is quarantined (`georef`).
+pub const GEOPDF_MIN_EDGES: usize = 3;
+pub const GEOPDF_MAX_DEV_PX: f64 = 20.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipReport {
@@ -71,12 +84,24 @@ fn probe_inner(gdal: &Gdal, src: &Path, sheet: &Sheet) -> Result<Probe> {
 /// Header-only probe of a sheet's GeoTIFF at its URL (GDAL /vsicurl/ range reads, a few KB),
 /// used to pick the band zoom before downloads finish. Non-http URLs are read as local paths.
 fn probe_url(gdal: &Gdal, url: &str, sheet: &Sheet) -> Result<Probe> {
+    if sheet.is_geopdf() {
+        bail!("GeoPDF scans cannot be probed remotely (their raster is rendered by fetch)");
+    }
     let path = if url.starts_with("http://") || url.starts_with("https://") { format!("/vsicurl/{url}") } else { url.to_string() };
     let out = gdal.run(
         "gdalinfo",
         &["--config", "GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR", "--config", "GDAL_HTTP_USERAGENT", "histopo/0.1", "-json", &path],
     )?;
     probe_from_info(serde_json::from_str(&out)?, sheet)
+}
+
+/// Probe a sheet: its verified cached download when present (local read), else its URL
+/// (/vsicurl/ header read).
+fn probe_sheet_source(gdal: &Gdal, layout: &Layout, sheet: &Sheet) -> Result<Probe> {
+    match layout.verified_download_path(sheet.scan_id) {
+        Some(p) => probe_inner(gdal, &p, sheet),
+        None => probe_url(gdal, &sheet.geotiff_url, sheet),
+    }
 }
 
 fn probe_from_info(info: serde_json::Value, sheet: &Sheet) -> Result<Probe> {
@@ -123,6 +148,11 @@ pub fn probe_native_res(gdal: &Gdal, src: &Path, sheet: &Sheet) -> Result<(f64, 
 
 /// Hash of everything that determines the output except the zoom.
 pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>, force_datum: Option<&Datum>) -> String {
+    input_hash_fill(sheet, band, cfg, shift, force_datum, None)
+}
+
+/// As `input_hash`; a gap-fill sheet's `Plan::fill_regions` entry is part of its output, so part of the hash.
+pub fn input_hash_fill(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>, force_datum: Option<&Datum>, fill: Option<&FillRegion>) -> String {
     let c = &cfg.clip;
     let color = cfg.mosaic.color.enabled.then(|| {
         (
@@ -134,7 +164,15 @@ pub fn input_hash(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Shift>,
     });
     let dist = (c.distortion && shift.is_none()).then_some(distortion::DISTORTION_VERSION);
     let grid = cfg.mosaic.remove_grid.then_some((histopo_core::grid::GRID_VERSION, cfg.mosaic.remove_red_grid));
-    let base = hash_json(&(CLIP_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist, grid));
+    let mut base = hash_json(&(CLIP_VERSION, histopo_core::edge::EDGE_VERSION, sheet.scan_id, band, sheet.bounds, &sheet.datum, c.densify, &c.resampling, shift, force_datum, color, dist, grid));
+    if sheet.is_geopdf() {
+        // Self-georeferenced GeoPDF: the rasterisation DPI and the acceptance gate shape the output.
+        // (Registered GeoTIFF sheets keep their hashes.)
+        base = hash_json(&(base, "geopdf", GEOPDF_VERSION, cfg.fetch.pdf_dpi, shift.is_none().then_some(distortion::DISTORTION_VERSION)));
+    }
+    if let Some(f) = fill {
+        base = hash_json(&(base, "fill", &f.rects));
+    }
     if c.warper == "rust" {
         // Default ("gdal") hashes stay exactly as before; switching engine re-clips.
         hash_json(&(base, "rust", rustwarp::RUST_WARP_VERSION))
@@ -147,14 +185,19 @@ fn read_sidecar(layout: &Layout, band: &str, id: u64) -> Option<ClippedSheet> {
     read_json::<ClippedSheet>(&layout.clipped_meta(band, id)).ok()
 }
 
-fn sidecar_reusable(layout: &Layout, sheet: &Sheet, band: &str, cfg: &Config, ov: &Overrides, zoom: Option<u8>) -> Option<ClippedSheet> {
+fn sidecar_reusable(layout: &Layout, sheet: &Sheet, band: &str, cfg: &Config, ov: &Overrides, fill: Option<&FillRegion>, zoom: Option<u8>) -> Option<ClippedSheet> {
     let sc = read_sidecar(layout, band, sheet.scan_id)?;
-    let hash = input_hash(sheet, band, cfg, ov.shift_for(sheet.scan_id), ov.datum_for(sheet.scan_id).as_ref());
+    let hash = input_hash_fill(sheet, band, cfg, ov.shift_for(sheet.scan_id), ov.datum_for(sheet.scan_id).as_ref(), fill);
     if sc.hash != hash || !(sc.pruned || layout.clipped_path(band, sheet.scan_id).exists()) {
         return None;
     }
     let z = zoom.unwrap_or_else(|| geom::pick_zoom(sc.native_res_3857, cfg.clip.upsample_tolerance));
     (sc.zoom == z).then_some(sc)
+}
+
+/// Band zoom pinned in the config (`[[bands]] zoom = N`): used as is, no probes.
+fn pinned_zoom(cfg: &Config, band: &str) -> Option<u8> {
+    cfg.band(band).and_then(|b| b.zoom)
 }
 
 /// Sheets in the plan that need their raw GeoTIFF (no reusable clipped output).
@@ -169,7 +212,7 @@ pub fn needs_source(cfg: &Config, layout: &Layout, plan: &Plan, overrides: &Over
         if q.entries.iter().any(|e| e.scan_id == id && e.stage != "clip") {
             continue;
         }
-        if resume && sidecar_reusable(layout, sheet, band, cfg, overrides, band_res.get(band).map(|b| b.zoom)).is_some() {
+        if resume && sidecar_reusable(layout, sheet, band, cfg, overrides, plan.fill_regions.get(&id), pinned_zoom(cfg, band).or_else(|| band_res.get(band).map(|b| b.zoom))).is_some() {
             continue;
         }
         out.push(id);
@@ -188,11 +231,7 @@ fn median(v: &mut [f64]) -> f64 {
 }
 
 fn datum_name(d: &Datum) -> String {
-    match d {
-        Datum::Nad27 => "NAD27".into(),
-        Datum::Nad83 => "NAD83".into(),
-        Datum::Other(s) => s.clone(),
-    }
+    d.name()
 }
 
 fn mb(bytes: u64) -> f64 {
@@ -211,6 +250,8 @@ struct Ctx<'a> {
     cfg: &'a Config,
     layout: &'a Layout,
     overrides: &'a Overrides,
+    /// `Plan::fill_regions`: gap-fill sheets are cut to their region.
+    fills: &'a BTreeMap<u64, FillRegion>,
     resume: bool,
 }
 
@@ -228,6 +269,7 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
         raw_mb: 0.0,
         out_mb: 0.0,
         warper: None,
+        georef: sheet.is_geopdf().then(|| "self".to_string()),
     };
     let has_src = src.exists();
     let mut quarantine = None;
@@ -236,7 +278,7 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
     let res = (|| -> Result<()> {
         if ctx.resume {
             if let Some(z) = zoom {
-                if let Some(sc) = sidecar_reusable(ctx.layout, sheet, band, ctx.cfg, ctx.overrides, Some(z)) {
+                if let Some(sc) = sidecar_reusable(ctx.layout, sheet, band, ctx.cfg, ctx.overrides, ctx.fills.get(&id), Some(z)) {
                     rec.status = "reused".into();
                     native = Some(sc.native_res_3857).filter(|n| *n > 0.0);
                     if has_src {
@@ -261,6 +303,8 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
         native = probe.native;
 
         // CRS checks (respecting explicit `[[force_datum]]` overrides when present).
+        // A datum is usable when this GDAL/PROJ can transform it through a grid
+        // (`Gdal::supports`): NAD27/NAD83 and the regional datums with an installed NADCON5 grid.
         let cat = sheet.catalog_datum();
         let mut return_datum: Option<Datum> = None;
         let file_datum = match &probe.datum {
@@ -270,21 +314,31 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
             }
             Some(d) => {
                 if let Some(forced) = ctx.overrides.datum_for(id) {
-                    if matches!(forced, Datum::Other(_)) {
-                        quarantine = Some(("crs".to_string(), format!("forced datum {:?} is not NAD27/NAD83", forced)));
+                    if !ctx.gdal.supports(&forced) {
+                        quarantine = Some(("crs".to_string(), format!("forced datum {} is not supported (not NAD27/NAD83 and no grid transform)", forced.name())));
                     } else {
                         tracing::info!(sheet = id, ?forced, "using forced datum override");
                         return_datum = Some(forced);
                     }
                 } else {
                     let wgs84 = matches!(d, Datum::Other(w) if w.to_ascii_uppercase().contains("WGS"));
-                    if matches!(cat, Datum::Other(_)) {
-                        quarantine = Some(("crs".to_string(), format!("catalog datum '{}' is not NAD27/NAD83", sheet.datum)));
+                    if !ctx.gdal.supports(&cat) {
+                        quarantine = Some((
+                            "crs".to_string(),
+                            format!("catalog datum '{}' is not supported (not NAD27/NAD83 and no NADCON5 grid transform on this machine)", sheet.datum),
+                        ));
                     } else if wgs84 {
                         // Some HTMC files are re-georeferenced in WGS 84. The neatline stays in the
-                        // map datum (cutline in EPSG:4267/4269, reprojected by gdalwarp with the
+                        // map datum (cutline in its geographic CRS, reprojected by gdalwarp with the
                         // NADCON5 grid); QA's footprint-offset check verifies the result.
                         tracing::warn!(sheet = id, "file georeferenced in WGS 84; cutline from catalog datum {}", datum_name(&cat));
+                        return_datum = Some(cat.clone());
+                    } else if cat.is_regional() && *d == Datum::Nad27 {
+                        // USGS tags the regional-datum scans (Old Hawaiian, Puerto Rico, Guam,
+                        // American Samoa) with the generic NAD27 CRS although the printed neatline
+                        // coordinates are on the map datum: `warp_sheet` re-labels the base
+                        // datum so the NADCON5 grid of the map datum is applied.
+                        tracing::info!(sheet = id, "file CRS says NAD27, catalog datum {}: coordinates re-labelled to the map datum", datum_name(&cat));
                         return_datum = Some(cat.clone());
                     } else if *d != cat {
                         quarantine = Some((
@@ -319,9 +373,13 @@ fn clip_one(ctx: &Ctx, sheet: &Sheet, band: &str, probe: Option<Probe>, zoom: Op
                 rec.out_mb = mb(out_bytes);
                 finish_src(ctx, &src);
             }
-            Err(WarpError::Warp(e)) => {
+            Err(e @ (WarpError::Warp(_) | WarpError::Georef(_))) => {
                 let _ = std::fs::remove_file(ctx.layout.clipped_dir(band).join(format!("{id}.tmp.tif")));
-                quarantine = Some(("warp".to_string(), e.to_string()));
+                quarantine = Some(match e {
+                    WarpError::Georef(e) => ("georef".to_string(), format!("{e:#}")),
+                    WarpError::Warp(e) => ("warp".to_string(), e.to_string()),
+                    WarpError::Other(_) => unreachable!(),
+                });
                 write_thumbnail(ctx, &src, &probe.info, id);
                 finish_src(ctx, &src);
                 rec.status = "quarantined".into();
@@ -348,6 +406,15 @@ fn finish_src(ctx: &Ctx, src: &Path) {
         let _ = std::fs::remove_file(src);
         if let (Some(parent), Some(name)) = (src.parent(), src.file_name().and_then(|s| s.to_str())) {
             let _ = std::fs::remove_file(parent.join(".verified").join(format!("{name}.len")));
+            // GeoPDF scans: the rasterisation marker and the downloaded PDF go with the raster.
+            let _ = std::fs::remove_file(parent.join(".verified").join(format!("{name}.src")));
+            let pdf = src.with_extension("pdf");
+            if pdf.exists() {
+                let _ = std::fs::remove_file(&pdf);
+                if let Some(pn) = pdf.file_name().and_then(|s| s.to_str()) {
+                    let _ = std::fs::remove_file(parent.join(".verified").join(format!("{pn}.len")));
+                }
+            }
         }
     }
 }
@@ -379,8 +446,26 @@ fn is_paletted(info: &serde_json::Value) -> bool {
     info.pointer("/bands/0/colorInterpretation").and_then(|v| v.as_str()) == Some("Palette") || info.pointer("/bands/0/colorTable").is_some()
 }
 
+/// Accept a GeoPDF's georeferencing only when the neatline fit confirms it (see `GEOPDF_MAX_DEV_PX`).
+pub fn geopdf_gate(rec: &distortion::Correction) -> Result<()> {
+    let edges = rec.edges_found.iter().filter(|f| **f).count();
+    let both_axes = (rec.edges_found[0] || rec.edges_found[2]) && (rec.edges_found[1] || rec.edges_found[3]);
+    if edges < GEOPDF_MIN_EDGES || !both_axes {
+        bail!("self-georeferencing not confident: neatline found on {edges}/4 edges ({:?})", rec.edges_found);
+    }
+    if rec.max_px > GEOPDF_MAX_DEV_PX {
+        bail!(
+            "self-georeferencing not confident: neatline {:.1} px (max) from the GeoPDF registration, limit {GEOPDF_MAX_DEV_PX} px",
+            rec.max_px
+        );
+    }
+    Ok(())
+}
+
 enum WarpError {
     Warp(anyhow::Error),
+    /// A GeoPDF scan whose own georeferencing could not be confirmed by the neatline fit.
+    Georef(anyhow::Error),
     Other(anyhow::Error),
 }
 
@@ -401,7 +486,12 @@ fn warp_sheet(
 ) -> std::result::Result<(u64, &'static str), WarpError> {
     let id = sheet.scan_id;
     let other = WarpError::Other;
-    let cut = geom::cutline_geojson(&sheet.bounds, datum, ctx.cfg.clip.densify).ok_or_else(|| other(anyhow!("no geographic CRS for datum")))?;
+    let fill = ctx.fills.get(&id);
+    let cut = match fill {
+        Some(f) => geom::cutline_geojson_region(f, datum, ctx.cfg.clip.densify),
+        None => geom::cutline_geojson(&sheet.bounds, datum, ctx.cfg.clip.densify),
+    }
+    .ok_or_else(|| other(anyhow!("no geographic CRS for datum")))?;
     std::fs::write(cut_path, cut).map_err(|e| other(e.into()))?;
 
     let scratch = ctx.layout.scratch_dir();
@@ -415,6 +505,34 @@ fn warp_sheet(
         input = vrt;
     }
     let src_rgb = input.clone();
+    // Regional datum on a NAD27-labelled scan: re-label the base datum (VRT with `-a_srs`) so every
+    // later step (distortion fit, gdaltransform, gdalwarp) reads the coordinates as the map datum.
+    let relabelled_info;
+    let mut info = info;
+    {
+        let file_wkt = info.pointer("/coordinateSystem/wkt").and_then(|v| v.as_str()).unwrap_or("");
+        if datum.is_regional() && Datum::from_wkt(file_wkt) == Datum::Nad27 {
+            let srs = if file_wkt.trim_start().starts_with("GEOG") {
+                format!("EPSG:{}", datum.geographic_epsg().unwrap_or_default())
+            } else {
+                datum
+                    .relabel_projected_wkt(file_wkt)
+                    .ok_or_else(|| WarpError::Warp(anyhow!("cannot re-label the CRS of a NAD27-tagged scan to {}", datum.name())))?
+            };
+            let vrt = scratch.join(format!("{id}_datum.vrt"));
+            scratch_files.push(vrt.clone());
+            ctx.gdal
+                .run("gdal_translate", &[os("-q"), os("-of"), os("VRT"), os("-a_srs"), os(&srs), input.as_os_str().into(), vrt.as_os_str().into()])
+                .map_err(|e| other(e.context("datum re-label")))?;
+            let mut patched = info.clone();
+            if let Some(w) = patched.pointer_mut("/coordinateSystem/wkt") {
+                *w = serde_json::Value::String(srs);
+            }
+            relabelled_info = patched;
+            info = &relabelled_info;
+            input = vrt;
+        }
+    }
     if let Some(sh) = ctx.overrides.shift_for(id) {
         let gt: Vec<f64> = info.get("geoTransform").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
         let size: Vec<f64> = info.get("size").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
@@ -451,17 +569,24 @@ fn warp_sheet(
     // a manual shift override is set).
     let mut order = 0u8;
     let mut dist_rec = None;
-    if ctx.cfg.clip.distortion && ctx.overrides.shift_for(id).is_none() {
+    // A GeoPDF scan (no published GeoTIFF) is georeferenced by the PDF's own registration; the
+    // neatline fit is its verification and is therefore run even when `clip.distortion` is off.
+    let geopdf = sheet.is_geopdf() && ctx.overrides.shift_for(id).is_none();
+    if (ctx.cfg.clip.distortion || geopdf) && ctx.overrides.shift_for(id).is_none() {
         let vrt = scratch.join(format!("{id}_gcp.vrt"));
         scratch_files.push(vrt.clone());
         match distortion::correct(ctx.gdal, &input, info, &sheet.bounds, datum, &vrt) {
             Ok((rec, path)) => {
+                if geopdf {
+                    geopdf_gate(&rec).map_err(WarpError::Georef)?;
+                }
                 if let Some(p) = path {
                     order = rec.order;
                     input = p;
                 }
                 dist_rec = Some(rec);
             }
+            Err(e) if geopdf => return Err(WarpError::Georef(e.context("neatline fit failed"))),
             Err(e) => tracing::warn!(sheet = id, "distortion check failed, georeferencing kept: {e:#}"),
         }
     }
@@ -526,7 +651,8 @@ fn warp_sheet(
     let zoom_m = geom::zoom_res(zoom);
     let r = format!("{:.12}", zoom_m);
     let has_lut = color_corr.is_some() || color_plane.is_some();
-    let use_raw = has_lut || ctx.cfg.mosaic.remove_grid;
+    // Always raw: the in-memory pass (neatline fringe scrub) runs on every sheet.
+    let use_raw = true;
     let resampling = resampling_for(&ctx.cfg.clip.resampling, native, zoom_m);
 
     // Optional in-process warp. Any unsupported case or error falls back to gdalwarp below.
@@ -534,7 +660,7 @@ fn warp_sheet(
     let mut rust_buf: Option<(usize, usize, [f64; 4], Vec<u8>)> = None;
     if ctx.cfg.clip.warper == "rust" {
         engine = "gdal (rust fallback)";
-        match rust_warp(ctx, sheet, info, datum, &resampling, zoom_m, &input, src, order) {
+        match rust_warp(ctx, sheet, fill, info, datum, &resampling, zoom_m, &input, src, order) {
             Ok(wd) => {
                 tracing::info!(
                     sheet = id,
@@ -650,6 +776,10 @@ fn warp_sheet(
                     }
                 }
             }
+            let edge_rep = histopo_core::edge::scrub_neatline_fringe(&mut bsq, bw, bh);
+            if edge_rep.pixels > 0 {
+                tracing::debug!(sheet = id, sides = ?edge_rep.sides, pixels = edge_rep.pixels, "scrubbed neatline fringe");
+            }
             qa_stats = Some(histopo_core::model::analyze_rgba_bsq(&bsq, bw, bh, ctx.cfg.qa.white_threshold));
             let mut grid_changed = false;
             if ctx.cfg.mosaic.remove_grid {
@@ -668,7 +798,7 @@ fn warp_sheet(
             if histopo_core::raster::write_rgba_bsq_tiled_zstd_geotiff(&tmp, bw, bh, &bsq, ext).is_ok() {
                 wrote_zstd_directly = true;
                 known_bounds = Some((bw as u64, bh as u64, ext));
-            } else if has_lut || grid_changed || from_rust {
+            } else if has_lut || grid_changed || from_rust || edge_rep.pixels > 0 {
                 histopo_core::raster::write_rgba_bsq_geotiff_compressed(&warp_target, bw, bh, &bsq, ext, false)
                     .map_err(|e| other(e.context("writing calibrated/cleaned raster")))?;
             }
@@ -729,7 +859,7 @@ fn warp_sheet(
         scan_id: id,
         band: band.to_string(),
         path: abs.to_string_lossy().into_owned(),
-        hash: input_hash(sheet, band, ctx.cfg, ctx.overrides.shift_for(id), ctx.overrides.datum_for(id).as_ref()),
+        hash: input_hash_fill(sheet, band, ctx.cfg, ctx.overrides.shift_for(id), ctx.overrides.datum_for(id).as_ref(), fill),
         zoom,
         res: geom::zoom_res(zoom),
         native_res_3857: native,
@@ -744,6 +874,8 @@ fn warp_sheet(
         distortion: dist_rec,
         qa_stats,
         grid: grid_rec,
+        fill_region: fill.cloned(),
+        georef: sheet.is_geopdf().then(|| "self".to_string()),
     };
     write_json(&ctx.layout.clipped_meta(band, id), &sidecar).map_err(other)?;
     Ok((out_bytes, engine))
@@ -754,6 +886,7 @@ fn warp_sheet(
 fn rust_warp(
     ctx: &Ctx,
     sheet: &Sheet,
+    fill: Option<&FillRegion>,
     info: &serde_json::Value,
     datum: &Datum,
     resampling: &str,
@@ -793,6 +926,7 @@ fn rust_warp(
         pixel_src,
         order,
         bounds: &sheet.bounds,
+        fill,
         datum,
         densify: ctx.cfg.clip.densify,
         res,
@@ -884,7 +1018,7 @@ pub fn run_clip_streaming(
     // Probe sources already on disk (expected ones may still be replaced by the download).
     let mut probes: BTreeMap<u64, Probe> = pool.install(|| {
         work.par_iter()
-            .filter(|(s, _)| !expected.contains(&s.scan_id) && layout.existing_download_path(s.scan_id).exists())
+            .filter(|(s, b)| !expected.contains(&s.scan_id) && pinned_zoom(cfg, b).is_none() && layout.existing_download_path(s.scan_id).exists())
             .filter_map(|(s, _)| match probe_inner(gdal, &layout.existing_download_path(s.scan_id), s) {
                 Ok(p) => Some((s.scan_id, p)),
                 Err(e) => {
@@ -904,6 +1038,11 @@ pub fn run_clip_streaming(
     bands.dedup();
     let mut zooms: BTreeMap<String, u8> = BTreeMap::new();
     for band in bands {
+        if let Some(z) = pinned_zoom(cfg, band) {
+            tracing::info!(band = %band, zoom = z, "band zoom pinned by config: probes skipped");
+            zooms.insert(band.clone(), z);
+            continue;
+        }
         let primary_scales: &[u32] = cfg.band(band).map(|bc| bc.scales.as_slice()).unwrap_or(&[]);
         let mut samples = Vec::new();
         for &prefer_primary in &[true, false] {
@@ -934,7 +1073,7 @@ pub fn run_clip_streaming(
             samples = pool.install(|| {
                 picks
                     .par_iter()
-                    .filter_map(|s| match probe_url(gdal, &s.geotiff_url, s) {
+                    .filter_map(|s| match probe_sheet_source(gdal, layout, s) {
                         Ok(p) => p.native,
                         Err(e) => {
                             tracing::warn!("remote probe of {} failed: {e:#}", s.scan_id);
@@ -952,7 +1091,7 @@ pub fn run_clip_streaming(
     }
 
     // Per-sheet phase.
-    let ctx = Ctx { gdal, cfg, layout, overrides, resume };
+    let ctx = Ctx { gdal, cfg, layout, overrides, fills: &plan.fill_regions, resume };
     let outcomes: std::sync::Mutex<Vec<Outcome>> = std::sync::Mutex::new(Vec::new());
     let push = |o: Outcome| outcomes.lock().expect("outcomes lock").push(o);
     let mut deferred: Vec<(&Sheet, &String)> = Vec::new();
@@ -1028,7 +1167,7 @@ pub fn run_clip_streaming(
         let mut v: Vec<f64> = outcomes.iter().filter(|o| &o.rec.band == band).filter_map(|o| o.native).collect();
         match band_res_from(&mut v, cfg) {
             Some(mut br) => {
-                if br.zoom != zoom {
+                if br.zoom != zoom && pinned_zoom(cfg, band).is_none() {
                     tracing::warn!(band = %band, used = zoom, full_median = br.zoom, "band zoom from early sample differs from the full median");
                 }
                 br.zoom = zoom;

@@ -15,6 +15,20 @@ pub struct FetchJob {
     pub scan_id: u64,
     pub url: String,
     pub dest: PathBuf,
+    /// Set for scans without a published GeoTIFF: `url` is their GeoPDF, downloaded next to
+    /// `dest` (`<id>.pdf`, size-checked like any download) and rasterised to the GeoTIFF `dest`.
+    pub geopdf: Option<GeoPdf>,
+}
+
+/// How a GeoPDF job becomes a GeoTIFF.
+#[derive(Debug, Clone)]
+pub struct GeoPdf {
+    pub gdal: histopo_core::Gdal,
+    /// Rasterisation DPI (`fetch.pdf_dpi`).
+    pub dpi: u32,
+    /// Catalog neatline bounds and map datum: only used to georeference a PDF that carries no
+    /// registration of its own (`histopo_core::selfgeoref`). None = such a PDF fails.
+    pub bounds: Option<(histopo_core::Bounds, histopo_core::Datum)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,10 +204,19 @@ fn is_tiff_magic(b: &[u8]) -> bool {
     matches!(b, b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+")
 }
 
+fn is_pdf_path(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+/// TIFF magic, or `%PDF` for a `.pdf` path.
 async fn has_tiff_magic(path: &Path) -> bool {
+    has_magic(path, is_pdf_path(path)).await
+}
+
+async fn has_magic(path: &Path, pdf: bool) -> bool {
     let Ok(mut f) = tokio::fs::File::open(path).await else { return false };
     let mut buf = [0u8; 4];
-    f.read_exact(&mut buf).await.is_ok() && is_tiff_magic(&buf)
+    f.read_exact(&mut buf).await.is_ok() && if pdf { &buf == b"%PDF" } else { is_tiff_magic(&buf) }
 }
 
 async fn head_len(client: &Client, url: &str) -> Option<u64> {
@@ -264,7 +287,113 @@ async fn check_existing(client: &Client, job: &FetchJob) -> Option<u64> {
     }
 }
 
+/// GeoPDF-only scan: download the PDF (resumable, size-checked, `.verified` marker), then rasterise
+/// it to the GeoTIFF `job.dest`. The raster carries the PDF's own georeferencing; `clip` refines it
+/// with the neatline fit. A raster made at another DPI is rebuilt from the cached PDF.
+async fn run_geopdf_job(client: &Client, job: &FetchJob, g: &GeoPdf, retries: u32, base: Duration) -> FetchOutcome {
+    let start = Instant::now();
+    let src_tag = format!("geopdf@{}", g.dpi);
+    if let Some(size) = verified_tif(&job.dest, &src_tag).await {
+        return FetchOutcome { scan_id: job.scan_id, url: job.url.clone(), ok: true, skipped: true, resumed: false, bytes: size, seconds: start.elapsed().as_secs_f64(), attempts: 0, error: None };
+    }
+    let pdf_job = FetchJob { scan_id: job.scan_id, url: job.url.clone(), dest: job.dest.with_extension("pdf"), geopdf: None };
+    let mut out = run_job_plain(client, &pdf_job, retries, base).await;
+    if !out.ok {
+        return out;
+    }
+    let (pdf, tif, gdal, dpi, bounds) = (pdf_job.dest.clone(), job.dest.clone(), g.gdal.clone(), g.dpi, g.bounds.clone());
+    let conv = tokio::task::spawn_blocking(move || rasterize_geopdf(&gdal, &pdf, &tif, dpi, bounds.as_ref().map(|(b, d)| (b, d)))).await;
+    match conv {
+        Ok(Ok(size)) => {
+            out.skipped = false; // rasterised now, even when the PDF itself was cached
+            write_verified_len(&job.dest, size).await;
+            if let Some(vp) = verified_path(&job.dest) {
+                let _ = tokio::fs::write(vp.with_extension("src"), &src_tag).await;
+            }
+        }
+        Ok(Err(e)) => {
+            out.ok = false;
+            out.error = Some(format!("GeoPDF rasterisation failed: {e:#}"));
+        }
+        Err(e) => {
+            out.ok = false;
+            out.error = Some(format!("GeoPDF rasterisation task failed: {e}"));
+        }
+    }
+    out.seconds = start.elapsed().as_secs_f64();
+    if !out.ok {
+        remove_verified_marker(&job.dest);
+        let _ = tokio::fs::remove_file(&job.dest).await;
+    }
+    out
+}
+
+/// Size of `dest` when it is a complete raster made from `src_tag` (marker `<name>.src`).
+async fn verified_tif(dest: &Path, src_tag: &str) -> Option<u64> {
+    let size = tokio::fs::metadata(dest).await.ok().filter(|m| m.is_file())?.len();
+    let vp = verified_path(dest)?;
+    let tag = tokio::fs::read_to_string(vp.with_extension("src")).await.ok()?;
+    (tag.trim() == src_tag && has_tiff_magic(dest).await && has_verified_len(dest, size).await).then_some(size)
+}
+
+/// Rasterise a GeoPDF at `dpi` into a tiled lossless ZSTD GeoTIFF (georeferencing preserved);
+/// returns the size. Written to a `.part` file and renamed.
+pub fn rasterize_geopdf(gdal: &histopo_core::Gdal, pdf: &Path, dest: &Path, dpi: u32, fallback: Option<(&histopo_core::Bounds, &histopo_core::Datum)>) -> anyhow::Result<u64> {
+    let part = {
+        let mut s = dest.as_os_str().to_owned();
+        s.push(".part");
+        PathBuf::from(s)
+    };
+    let args: Vec<std::ffi::OsString> = [
+        "-q", "-of", "GTiff", "-oo", &format!("DPI={dpi}"), "-co", "TILED=YES", "-co", "BLOCKXSIZE=512", "-co", "BLOCKYSIZE=512", "-co", "COMPRESS=ZSTD",
+        "-co", "ZSTD_LEVEL=3", "-co", "PREDICTOR=2", "-co", "BIGTIFF=IF_SAFER",
+    ]
+    .iter()
+    .map(Into::into)
+    .chain([pdf.as_os_str().to_owned(), part.as_os_str().to_owned()])
+    .collect();
+    let res = gdal.run("gdal_translate", &args);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    // A PDF without registration: locate the printed neatline and georeference from the catalog
+    // bounds (clip's neatline fit then verifies it, quarantining the sheet when not confident).
+    let registered = gdal.info_json(&part).map(|i| i.pointer("/coordinateSystem/wkt").and_then(|w| w.as_str()).is_some_and(|w| !w.trim().is_empty())).unwrap_or(false);
+    if !registered {
+        let Some((b, d)) = fallback else {
+            let _ = std::fs::remove_file(&part);
+            anyhow::bail!("the GeoPDF carries no georeferencing");
+        };
+        let geo = {
+            let mut s = dest.as_os_str().to_owned();
+            s.push(".geo.part");
+            PathBuf::from(s)
+        };
+        let res = histopo_core::selfgeoref::self_georeference(gdal, &part, b, d, &geo);
+        let _ = std::fs::remove_file(&part);
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&geo);
+            return Err(e.context("the GeoPDF carries no georeferencing and the neatline could not be located"));
+        }
+        tracing::info!("GeoPDF without registration: georeferenced from the printed neatline");
+        let size = std::fs::metadata(&geo)?.len();
+        std::fs::rename(&geo, dest)?;
+        return Ok(size);
+    }
+    let size = std::fs::metadata(&part)?.len();
+    std::fs::rename(&part, dest)?;
+    Ok(size)
+}
+
 async fn run_job(client: &Client, job: &FetchJob, retries: u32, base: Duration) -> FetchOutcome {
+    match &job.geopdf {
+        Some(g) => run_geopdf_job(client, job, g, retries, base).await,
+        None => run_job_plain(client, job, retries, base).await,
+    }
+}
+
+async fn run_job_plain(client: &Client, job: &FetchJob, retries: u32, base: Duration) -> FetchOutcome {
     let start = Instant::now();
     let mut out = FetchOutcome {
         scan_id: job.scan_id,
@@ -340,10 +469,10 @@ fn parse_content_range(v: &str) -> Option<(u64, Option<u64>)> {
 }
 
 async fn finalize(part: &Path, dest: &Path) -> Result<u64, AttemptErr> {
-    if !has_tiff_magic(part).await {
+    if !has_magic(part, is_pdf_path(dest)).await {
         let _ = tokio::fs::remove_file(part).await;
         let _ = tokio::fs::remove_file(dest).await;
-        return Err(AttemptErr::fatal("not a TIFF"));
+        return Err(AttemptErr::fatal(if is_pdf_path(dest) { "not a PDF" } else { "not a TIFF" }));
     }
     let size = tokio::fs::metadata(part).await.map_err(|e| io_err("stat", e))?.len();
     tokio::fs::rename(part, dest).await.map_err(|e| io_err("rename", e))?;

@@ -84,6 +84,28 @@ pub fn cutline_geojson(b: &Bounds, datum: &Datum, n: usize) -> Option<String> {
     ))
 }
 
+/// Densified rings of a gap-fill region: one closed ring per (disjoint) rectangle.
+pub fn region_rings(region: &crate::model::FillRegion, n: usize) -> Vec<Vec<[f64; 2]>> {
+    region.rects.iter().map(|r| densified_ring(&Bounds { west: r[0], south: r[1], east: r[2], north: r[3] }, n)).collect()
+}
+
+/// As `cutline_geojson`, for the part of the neatline a gap-fill sheet is used for: a MultiPolygon
+/// of the region's disjoint rectangles (already clamped to the footprint by `select`).
+pub fn cutline_geojson_region(region: &crate::model::FillRegion, datum: &Datum, n: usize) -> Option<String> {
+    let epsg = datum.geographic_epsg()?;
+    let polys: Vec<String> = region_rings(region, n)
+        .iter()
+        .map(|ring| {
+            let coords: Vec<String> = ring.iter().map(|p| format!("[{:.9},{:.9}]", p[0], p[1])).collect();
+            format!("[[{}]]", coords.join(","))
+        })
+        .collect();
+    Some(format!(
+        r#"{{"type":"FeatureCollection","crs":{{"type":"name","properties":{{"name":"EPSG:{epsg}"}}}},"features":[{{"type":"Feature","properties":{{}},"geometry":{{"type":"MultiPolygon","coordinates":[{}]}}}}]}}"#,
+        polys.join(",")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

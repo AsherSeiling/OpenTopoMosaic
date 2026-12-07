@@ -65,8 +65,8 @@ for a mosaic:
 
 - **Collars:** every scan includes the white map border (collar) with legends, stamps and
   "FILE COPY" marks.
-- **Datums:** most sheets are on **NAD27**, and a naive reprojection is off by up to tens of
-  metres.
+- **Datums:** most sheets are on **NAD27** (Hawaii, Puerto Rico, Guam and American Samoa use their
+  own datums), and a naive reprojection is off by up to hundreds of metres.
 - **Paper:** paper shrinks, stretches and skews, so the printed neatline is not where the
   georeferencing says it is.
 - **Colour:** scans of different ages and scanners range from bleached white to deep yellow.
@@ -109,8 +109,9 @@ For full macOS/Linux setup instructions, troubleshooting, and storage guidance, 
 | Tool | Notes |
 |---|---|
 | **Rust** (stable, 2021 edition) | `cargo build --release` |
+| **libjpeg-turbo** (`libturbojpeg`, `brew install jpeg-turbo`) | Required. Raw JPEG-in-TIFF scans and COG tiles are decoded through it, bit-exact with GDAL. |
 | **GDAL ≥ 3.6** (CLI tools) | `gdalinfo`, `gdal_translate`, `gdalwarp`, `gdalbuildvrt`, `gdaladdo`, `ogr2ogr`. A **release build** is strongly recommended: on macOS Homebrew GDAL (`/opt/homebrew/bin`) is 5–13× faster than a MacPorts debug build for LUT/COG work. |
-| **PROJ with the NADCON5 grid** | `us_noaa_nadcon5_nad27_nad83_1986_conus.tif`. Get it with `projsync --all` (or download that one file into a PROJ data dir). The pipeline **refuses to run** if NAD27→NAD83 would not use this grid. |
+| **PROJ with the NADCON5 grids** | `us_noaa_nadcon5_nad27_nad83_1986_conus.tif`. Get it with `projsync --all` (or download that one file into a PROJ data dir). The pipeline **refuses to run** if NAD27→NAD83 would not use this grid. The regional grids (`us_noaa_nadcon5_ohd_nad83_1986_hawaii.tif`, `us_noaa_prvi.tif`, `us_noaa_nadcon5_gu63_nad83_1993_guamcnmi.tif`, `us_noaa_nadcon5_as62_nad83_1993_as.tif`) enable Old Hawaiian, Puerto Rico, Guam 1963 and American Samoa 1962 sheets; a datum whose grid is missing is unsupported (not planned, never a ballpark shift). The preflight result is cached in `<work>/cache/preflight.json`. |
 | **Python 3 + numpy (+ optional OpenCV)** | `numpy` (and optional `opencv-python` `cv2` for ~18× faster Gaussian blur + `matchTemplate` correlation, plus `--jobs`) is only needed for `scripts/align_check.py`. The Planner GUI (`scripts/gui.sh`), `blocks.py`, `years.py`, and `bench_compare.py` use the Python 3 standard library only. |
 | **QGIS** (optional) | To open the generated `.qgs` projects. |
 | Disk | About 13 MB per raw 24k scan (kept for rebuilds), about 80 MB per clipped sheet while a block is building (deleted after the mosaic if `prune_clipped`), and about 17 MB of final COG per quad. Tennessee: about 9 GB of downloads plus 12 GB of COGs. |
@@ -298,18 +299,25 @@ any region, so only `latest` is built. The engine still supports more epochs and
 `crates/clip`, one GDAL chain per sheet, `jobs` in parallel.
 
 1. **Read the file's CRS; never assume.** The catalog datum (NAD27 / "NAD" / unstated is
-   treated as NAD27, verified on samples) must match the file. A mismatch is quarantined.
+   treated as NAD27, verified on samples) must match the file. A mismatch is quarantined. Old
+   Hawaiian, Puerto Rico, Guam 1963 and American Samoa 1962 sheets are accepted when their NADCON5
+   grid is installed (USGS tags those scans with a NAD27 CRS; the base datum is re-labelled to the
+   map datum before warping); other datums are quarantined, and planning skips them.
 2. **Distortion correction** ([details](#distortion-correction-in-depth)): the printed neatline
    is detected on the full-resolution scan, and a GCP polynomial maps it onto the true neatline.
 3. **Colour calibration** ([details](#colour-correction-in-depth)): raw scan anchors + collar prior + 2D
    paper flat-field are applied in memory via a `33×33×33` tetrahedral 3D LUT over the warped BSQ
-   raster (`COLOR_VERSION = 22`).
+   raster (`COLOR_VERSION = 23`).
 4. **Neatline cutline:** the quad's exact bounds in the **map's own datum**, densified (default
    100 points per edge) so the curved edge in Web Mercator is right. The collar is gone.
-5. **gdalwarp** to EPSG:3857 at the band's zoom resolution, ZSTD + alpha:
+5. **Warp** to EPSG:3857 at the band's zoom resolution, ZSTD + alpha. The in-process Rust warp is the
+   default (`clip.warper = "rust"`: same grid and cutline as gdalwarp, exact coordinate transform, a
+   little faster); `warper = "gdal"` runs one `gdalwarp` per sheet, which is also the per-sheet
+   fallback:
    - **Zoom choice:** the finest Web-Mercator zoom not finer than native pixel size / (1 +
      `upsample_tolerance`). That is 24k → **z16** (2.39 m vs about 2.52 m native; or z15 when scans
-     are ~3 m/px).
+     are ~3 m/px). `[[bands]] zoom = 16` pins it and skips the probes (`scripts/blocks.py` writes it
+     for every block with `--pin-zoom`, now the default).
    - **Resampling `auto`:** bilinear near 1:1 (sharp, about cubic quality, 9× faster); average
      when downsampling by more than 1.2×.
 6. **Grid removal & QA stats (`qa_stats`):** while the uncompressed clipped BSQ buffer is hot in
@@ -352,7 +360,10 @@ valid edition. Passing/accepted QA results and pruned sheets carry forward keyed
   records `ClippedSheet.grid`, so `mosaic` (`MOSAIC_VERSION = 12`) reuses the clean rasters in
   ~0 ms without re-decoding ZSTD or writing grid patch TIFFs.
 - **Build:** `gdalbuildvrt` per (epoch, band) in preference order, then a **COG** (JPEG q85,
-  internal mask, GoogleMapsCompatible, overviews).
+  internal mask, GoogleMapsCompatible, overviews) written by the pure-Rust writer by default
+  (`mosaic.writer = "rust"`, about 3x faster than `gdal_translate`, ~60.9 dB PSNR vs the gdal COG,
+  incremental tile reuse; `"gdal"` stays selectable and is the automatic fallback). Layers built
+  by gdal before the default changed rebuild once.
 - **Pruning:** with `prune_clipped`, the clipped tifs are deleted after a clean mosaic (sidecars
   keep `pruned: true`). If a layer later needs rebuilding it reports `needs_restore`, and the
   CLI runs one restore pass (re-fetch → clip → qa → mosaic for just those sheets).
@@ -415,7 +426,7 @@ block boundaries, and a sheet looks the same whichever area it is built in.
 
 1. **Optional 2D flat-field:** removes smooth low-order spatial illumination / scanner shading
    gradients across the sheet using measured paper samples.
-2. **33×33×33 tetrahedral 3D LUT (`COLOR_VERSION = 22`):** simultaneously calibrates:
+2. **33×33×33 tetrahedral 3D LUT (`COLOR_VERSION = 23`):** simultaneously calibrates:
    - **White balance & curve:** paper → neutral standard white (`255`), dark neutral ink →
      standard black (`35, 31, 32`) with slope 1 at paper and fade protection on light scans;
    - **Woodland hue-cone & chroma:** maps the sheet's woodland tint smoothly to the standard
@@ -523,12 +534,13 @@ timeout_secs = 600
 max_pending = 32                     # fetch+clip backlog
 
 [clip]
-jobs = 4                             # parallel gdalwarp jobs
+jobs = 4                             # parallel clip jobs
 threads_per_job = 2
 resampling = "auto"                  # bilinear near 1:1, average when downsampling
 densify = 100                        # cutline points per edge
 upsample_tolerance = 0.10            # 24k -> z16
 # distortion = true                  # neatline GCP correction (default on)
+# warper = "rust"                    # "rust" (default, in-process) or "gdal" (one gdalwarp per sheet)
 
 [mosaic]
 jpeg_quality = 85

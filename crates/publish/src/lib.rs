@@ -93,7 +93,18 @@ pub fn write_footprints_with_extent(gdal: &Gdal, layout: &Layout, plan: &Plan) -
 
     let total: usize = groups.values().map(Vec::len).sum();
     // One gdaltransform per datum group (none for groups already in 3857), then ONE ogr2ogr.
-    let (features, extent) = reproject_groups(gdal, groups, 3857)?;
+    let (mut features, extent) = reproject_groups(gdal, groups, 3857)?;
+    // No features (e.g. every sheet unsupported / nothing planned): ogr2ogr cannot infer a schema
+    // from an empty collection ("scan_id" not recognised), so write one placeholder feature and
+    // filter it out with `WHERE scan_id >= 0`. The layer keeps the full schema with zero rows.
+    let empty = features.is_empty();
+    if empty {
+        features.push(serde_json::json!({
+            "type": "Feature",
+            "properties": { "scan_id": -1, "map_name": "", "edition": 0, "imprint": 0, "scale": 0, "band": "", "epochs": "", "quarantined": 0, "geotiff_url": "" },
+            "geometry": { "type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]] },
+        }));
+    }
     let fc = serde_json::json!({ "type": "FeatureCollection", "features": features });
     let src = scratch.join(format!("{FOOTPRINT_LAYER}.geojson"));
     std::fs::write(&src, serde_json::to_vec(&fc)?)?;
@@ -102,7 +113,8 @@ pub fn write_footprints_with_extent(gdal: &Gdal, layout: &Layout, plan: &Plan) -
          CAST(edition AS integer) AS edition, CAST(imprint AS integer) AS imprint, \
          CAST(scale AS integer) AS scale, CAST(band AS character(32)) AS band, \
          CAST(epochs AS character(254)) AS epochs, CAST(quarantined AS integer) AS quarantined, \
-         CAST(geotiff_url AS character(254)) AS geotiff_url FROM \"{FOOTPRINT_LAYER}\""
+         CAST(geotiff_url AS character(254)) AS geotiff_url FROM \"{FOOTPRINT_LAYER}\"{}",
+        if empty { " WHERE scan_id >= 0" } else { "" }
     );
     let mut args: Vec<String> = vec!["-f".into(), "GPKG".into()];
     args.extend(["-a_srs", "EPSG:3857", "-nln", FOOTPRINT_LAYER, "-dialect", "OGRSQL", "-sql", &sql].map(String::from));

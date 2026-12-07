@@ -89,6 +89,20 @@ pub struct BandConfig {
     /// Grid sizes accepted for `fallback_scales`; empty = any grid size.
     #[serde(default)]
     pub fallback_grid_sizes: Vec<String>,
+    /// Fill AOI gaps with sheets of this band's own `scales` whose `grid_size` is NOT in
+    /// `grid_sizes` (e.g. 7.5 X 15 Minute or "NA" 1:24,000 island sheets) before falling back to
+    /// the coarser `fallback_scales`. Default on; only has an effect when `grid_sizes` is set.
+    #[serde(default = "default_true")]
+    pub same_scale_fill: bool,
+    /// Pin the band's Web-Mercator zoom level (e.g. `zoom = 16`). When set, `clip` uses it as is
+    /// and skips the native-resolution probes (local gdalinfo / `/vsicurl/` header reads).
+    #[serde(default)]
+    pub zoom: Option<u8>,
+    /// Use scans whose catalog `geotiff_url` is "Unregistered" (no GeoTIFF published): `fetch`
+    /// downloads their GeoPDF and rasterises it (`fetch.pdf_dpi`), `clip` georeferences it from the
+    /// PDF registration plus the neatline fit. Ranks below a registered edition of the same date.
+    #[serde(default = "default_true")]
+    pub use_unregistered: bool,
 }
 
 const DEFAULT_24K_FALLBACK_SCALES: &[u32] = &[48000, 50000, 62500, 63360];
@@ -102,6 +116,15 @@ impl BandConfig {
             None if self.name == "24k" => DEFAULT_24K_FALLBACK_SCALES,
             None => &[],
         }
+    }
+
+    /// True when a sheet of `scale`/`grid_size` is a same-scale gap filler: its scale belongs to
+    /// this band but its grid is outside `grid_sizes`.
+    pub fn same_scale_fill_matches(&self, scale: u32, grid_size: &str) -> bool {
+        self.same_scale_fill
+            && !self.grid_sizes.is_empty()
+            && self.scales.contains(&scale)
+            && !self.grid_sizes.iter().any(|g| g.eq_ignore_ascii_case(grid_size.trim()))
     }
 
     /// Grid sizes required for `effective_fallback_scales` (`["15 X 15 Minute"]` by default for 24k).
@@ -180,13 +203,21 @@ pub struct FetchConfig {
     /// (bounds disk use; fetch pauses until clip catches up).
     #[serde(default = "default_max_pending")]
     pub max_pending: usize,
+    /// Rasterisation DPI for GeoPDF-only ("Unregistered") scans. The embedded scan tiles are
+    /// ~616-660 ppi (1.0 m/px at 1:24,000), so 600 keeps their detail; the clip warp then
+    /// area-averages down to the band zoom.
+    #[serde(default = "default_pdf_dpi")]
+    pub pdf_dpi: u32,
 }
 fn default_max_pending() -> usize {
     32
 }
+fn default_pdf_dpi() -> u32 {
+    600
+}
 impl Default for FetchConfig {
     fn default() -> Self {
-        Self { concurrency: 12, keep_downloads: false, retries: 4, timeout_secs: 600, max_pending: default_max_pending() }
+        Self { concurrency: 12, keep_downloads: false, retries: 4, timeout_secs: 600, max_pending: default_max_pending(), pdf_dpi: default_pdf_dpi() }
     }
 }
 
@@ -220,14 +251,14 @@ pub struct ClipConfig {
     /// Correct scan distortion from the printed neatline (GCP polynomial in the warp).
     #[serde(default = "default_true")]
     pub distortion: bool,
-    /// Warp engine: "gdal" (default, one `gdalwarp` per sheet) or "rust" (experimental
-    /// in-process bilinear/average warp driven by one `gdaltransform` call; falls back to
-    /// gdalwarp per sheet when it cannot reproduce the gdalwarp call). See docs/specs/clip.md.
+    /// Warp engine: "rust" (default: in-process bilinear/average warp driven by one
+    /// `gdaltransform` call; falls back to gdalwarp per sheet when it cannot reproduce the
+    /// gdalwarp call) or "gdal" (one `gdalwarp` per sheet). See docs/specs/clip.md.
     #[serde(default = "default_warper")]
     pub warper: String,
 }
 fn default_warper() -> String {
-    "gdal".into()
+    "rust".into()
 }
 impl ClipConfig {
     /// Effective concurrent clip jobs (explicit value, else auto).
@@ -295,13 +326,37 @@ pub struct MosaicConfig {
     /// so `combine` delegates zooms to the block COGs' internal overviews + overviewed seam patches.
     #[serde(default)]
     pub combine_external_overviews: bool,
-    /// COG writer: "gdal" (gdal_translate -of COG over the layer VRT) or "rust" (in-process
-    /// pure-Rust GoogleMapsCompatible writer with incremental tile reuse).
+    /// COG writer: "rust" (default; in-process pure-Rust GoogleMapsCompatible writer with
+    /// incremental tile reuse, falls back to gdal on error) or "gdal" (gdal_translate -of COG
+    /// over the layer VRT).
     #[serde(default = "default_writer")]
     pub writer: String,
+    /// Remove the remaining low-frequency paper-tone / tint differences between neighbouring
+    /// sheets with smooth per-sheet offset fields solved from the seams (needs the rust COG
+    /// writer; the fixed colour standard stays the anchor).
+    #[serde(default = "default_true")]
+    pub harmonize: bool,
+    /// Prior weight of the harmonisation solve: 1.0 default, larger = freer fields (capped at
+    /// +-6 levels), 0 = off.
+    #[serde(default = "default_harmonize_strength")]
+    pub harmonize_strength: f32,
+    /// Largest per-channel correction (levels) before the tone weight.
+    #[serde(default = "default_harmonize_max_offset")]
+    pub harmonize_max_offset: f32,
+    /// When blocks of a large area are combined (`histopo harmonize-blocks`, run by scripts/blocks.py before
+    /// `combine`), also remove the tone step across block boundaries with one smooth correction field per
+    /// block (re-composed from the lossless clipped sheets). Needs `harmonize`.
+    #[serde(default = "default_true")]
+    pub harmonize_blocks: bool,
+}
+fn default_harmonize_max_offset() -> f32 {
+    24.0
+}
+fn default_harmonize_strength() -> f32 {
+    1.0
 }
 fn default_writer() -> String {
-    "gdal".into()
+    "rust".into()
 }
 fn default_seam_fix_px() -> i64 {
     2
@@ -320,6 +375,10 @@ impl Default for MosaicConfig {
             remove_red_grid: false,
             combine_external_overviews: false,
             writer: default_writer(),
+            harmonize: true,
+            harmonize_strength: default_harmonize_strength(),
+            harmonize_max_offset: default_harmonize_max_offset(),
+            harmonize_blocks: true,
         }
     }
 }
@@ -472,6 +531,23 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn band_zoom_pin_parses_in_the_format_blocks_py_writes() {
+        // scripts/block_packing.py::pin_zoom_in_config puts `zoom = N` right after the band name.
+        let b: BandConfig = toml::from_str("name = \"24k\"\nzoom = 16\nscales = [24000]\ngrid_sizes = [\"7.5 X 7.5 Minute\"]").unwrap();
+        assert_eq!(b.zoom, Some(16));
+        let b: BandConfig = toml::from_str("name = \"24k\"\nscales = [24000]").unwrap();
+        assert_eq!(b.zoom, None);
+    }
+
+    #[test]
+    fn warp_engine_defaults_to_rust() {
+        let c: ClipConfig = toml::from_str("resampling = \"auto\"\ndensify = 100\nupsample_tolerance = 0.1").unwrap();
+        assert_eq!(c.warper, "rust");
+        let g: ClipConfig = toml::from_str("resampling = \"auto\"\ndensify = 100\nupsample_tolerance = 0.1\nwarper = \"gdal\"").unwrap();
+        assert_eq!(g.warper, "gdal");
+    }
 
     #[test]
     fn clip_explicit_values_are_untouched_and_unset_is_auto() {

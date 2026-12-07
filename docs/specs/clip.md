@@ -82,6 +82,7 @@ pub fn run_clip(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, overrid
      (R = geom::zoom_res(zoom)). Warp failure → quarantine check "warp" with stderr tail.
    - Read back with gdalinfo -json: size, geoTransform → extent [minx,miny,maxx,maxy].
    - Write sidecar `ClippedSheet` (core::model) JSON via core::report::write_json.
+     `georef: "self"` marks a GeoPDF scan georeferenced from the PDF's own registration (`Sheet::is_geopdf()`; also in clip.json's `SheetClipRecord`); the field is optional (`serde(default)`, omitted when absent), informational and not part of `input_hash`, so old sidecars load and no sheet is re-clipped. The report crate prefers the sidecar marker and falls back to the source URL for old sidecars.
    - Delete src if !keep_downloads (also for quarantined sheets, after writing a 512 px wide
      thumbnail PNG of the raw sheet to `layout.quarantine_dir()/<id>.png`).
    - Remove scratch files for the sheet.
@@ -145,17 +146,18 @@ and in the clip input hash (versions + standard).
   g-b + 25 (>= 0.5% of the sample) is used. Fixes vivid scattered woodland (Greeneville, Mosheim).
 
 ### Colour v22, single-pass in-memory post-warp, direct ZSTD & YCbCr reads
-- `COLOR_VERSION = 22`: raw scan sampling (1600 px interior window + margin collar strips for dark/forested sheets), USGS water anchor calibration, optional low-order 2D spatial paper flat-field, and a `33x33x33` tetrahedral 3D LUT.
+- `COLOR_VERSION = 25`: raw scan sampling (1600 px interior window + margin collar strips for dark/forested sheets), USGS water anchor calibration, optional low-order 2D spatial paper flat-field, and a `33x33x33` tetrahedral 3D LUT.
 - Raw YCbCr JPEG TIFF chunks (`ColorType::YCbCr(8)`) are decoded and converted in Rust inside `raster::{read_band_boxes_u8, sample_rgb_full_grid_u8, sample_rgb_window_u8}`, avoiding `gdal_translate -of ENVI` full-sheet decompressions for distortion and colour sampling.
 - Intermediate `_rgb.vrt` / `_shift.vrt` steps reuse source `info` metadata instead of spawning extra `gdalinfo` subprocesses.
 - For standard warps (`use_raw`), `clip` decodes `.raw.tmp.tif` once (`raster::read_rgba_bsq_and_bounds`), applies the 2D flat-field + `33x33x33` LUT, runs `grid::process_bsq_in_place` (`mosaic.remove_grid`, `GRID_VERSION = 3`), computes `QaPixelStats` (`core::model::analyze_rgba_bsq`), and writes the final 256×256 tiled ZSTD (`PREDICTOR=2`) EPSG:3857 RGBA GeoTIFF directly in parallel from RAM (`raster::write_rgba_bsq_tiled_zstd_geotiff`), bypassing both the intermediate uncompressed TIFF write and final `gdal_translate -co COMPRESS=ZSTD`.
 
-## Optional Rust warp (`clip.warper = "rust"`, default `"gdal"`)
-Experimental, off by default: replaces the one `gdalwarp` per sheet with an in-process warp
+## Rust warp (`clip.warper = "rust"`, the default; `"gdal"` selects per-sheet gdalwarp)
+The default engine replaces the one `gdalwarp` per sheet with an in-process warp
 (`crates/clip/src/rustwarp.rs`), feeding the RGBA BSQ buffer straight into the existing post-warp
 steps (flat-field, 3D LUT, QA stats, grid removal, tiled ZSTD) without writing/reading
 `.raw.tmp.tif`. Switching the engine changes the reuse hash (`input_hash` wraps the usual hash with
-`"rust"` + `RUST_WARP_VERSION`; the default `gdal` hash is unchanged). Each `SheetClipRecord`
+`"rust"` + `RUST_WARP_VERSION`; the `gdal` hash is the unwrapped one, so flipping the default re-clips
+once). Each `SheetClipRecord`
 gets `warper`: `"gdal"`, `"rust"` or `"gdal (rust fallback)"`.
 
 How it reproduces the gdalwarp call:
@@ -194,6 +196,117 @@ Parity (synthetic 3000-4000 px JPEG-YCbCr NAD27/NAD83 UTM scans, tests in
 <= 1 alpha pixel different, interior RGB mean |d| = 0.0000 (max 1). Default gdalwarp itself is off
 the exact transform by 0.4-0.8 mean |d| (its approximate transformer: one-signed chord error
 <= 0.125 px along each row), so default-vs-rust shows that floor; ZERO alpha mismatches occur away
-from the cutline edge. Remaining source-level difference: libjpeg vs `tiff`/zune YCbCr chroma
-upsampling (mean 0.12 per sample on the raw decode, max 5). Not adopted as default until compared on
-real HTMC scans.
+from the cutline edge. Raw scans are decoded with libjpeg-turbo (`core::turbojpeg`, FFI; abbreviated tile streams
+spliced with `JPEGTables`), bit-identical to GDAL's decode (max diff 0 on real scans, ignored test
+`crates/core/tests/jpeg_parity.rs`), so decoder differences no longer feed the colour LUT.
+Real data (31-quad Maine block, clipped sheets, `-et 0` gdalwarp vs Rust warp): mean 0.000,
+PSNR 75.8 dB, 11 alpha mismatches, 96 px > 40 (before the libjpeg-turbo decode: mean 0.52,
+42.7 dB, 127763 px > 40). Versus default gdalwarp the remaining gap (mean 0.38, 43.6 dB) is
+gdalwarp's own 0.125 px approximate transformer: the Rust warp is the more accurate one, and the
+31-quad clip drops from 41.1 s to 32.9 s, so it is the default (`clip.warper = "gdal"` still
+selects gdalwarp; any sheet the Rust warp cannot reproduce falls back to gdalwarp per sheet).
+`COLOR_VERSION` 25, `DISTORTION_VERSION` 2, `RUST_WARP_VERSION` 2 (the sampling/neatline-detection
+inputs changed slightly): all clips re-run once.
+
+## Datums beyond NAD27/NAD83, pinned zoom
+- `core::Datum` also knows Old Hawaiian (EPSG:4135), Puerto Rico (4139), Guam 1963 (4675) and
+  American Samoa 1962 (4169), mapped from the catalog strings "Old Hawaiian", "Puerto Rico",
+  "Guam 1963", "American Samoa 1962" (WKT names too). PROJ transforms them through
+  `us_noaa_nadcon5_ohd_nad83_1986_hawaii.tif`, `us_noaa_prvi.tif` (PR/VI),
+  `us_noaa_nadcon5_gu63_nad83_1993_guamcnmi.tif` and `us_noaa_nadcon5_as62_nad83_1993_as.tif`
+  (reference values checked against `cs2cs`; Guam/American Samoa have no direct EPSG operation to
+  NAD83 (4269), so they are verified to EPSG:4326, which is what the EPSG:3857 warp uses).
+- `Gdal::preflight` stays NAD27-mandatory; `Gdal::probe_regional` additionally checks every regional
+  datum with a reference point (shifted, within 2e-5 deg of the grid result). `Gdal::supports(d)` is
+  true for NAD27/NAD83 and for regional datums that passed; a datum whose grid is missing is
+  unsupported (never a ballpark shift; `PROJ_ONLY_BEST_DEFAULT=YES`). `Datum::Other` (e.g.
+  "Astronomical", "Regional") is always unsupported.
+- Clip: an unsupported catalog datum is quarantined (`crs`, "is not supported"). USGS tags the
+  regional-datum scans with a generic NAD27 CRS (checked on Hawaii scans: polyconic on "North
+  American Datum 1927") although the printed neatline coordinates are on the map datum. When the
+  catalog datum is regional and the file says NAD27, `warp_sheet` writes a `<id>_datum.vrt`
+  (`gdal_translate -of VRT -a_srs`) whose WKT has the base geographic CRS replaced by the map datum
+  (`Datum::relabel_projected_wkt`); the distortion fit, `gdaltransform` and gdalwarp then all read it.
+  The sidecar `file_datum` is the map datum, so QA's catalog-vs-file check passes; other
+  disagreements (file NAD83 vs catalog OHD...) are still quarantined. WGS 84 files keep the
+  cutline-in-map-datum path.
+- Select skips candidates whose datum is unsupported (`Overrides::set_datum_filter`, runtime-only
+  fields), so fallback editions are chosen at plan time; a `[[force_datum]]` override rescues a
+  scan. When clip quarantines a scan for `crs` during a `run`, the auto re-plan also drops every
+  candidate of that scan's datum class if it is not NAD27/NAD83.
+- `[[bands]] zoom = N` pins the band zoom: the local and `/vsicurl/` probes are skipped, reuse is
+  judged against N (`needs_source`, `sidecar_reusable` compare `sidecar.zoom`), the report keeps
+  N. It does not change the plan (selection ignores it). Remote probes of a sheet already in
+  `cache/downloads` with a valid `.verified` marker read the local file instead.
+- Neatline fringe scrub (`core::edge::scrub_neatline_fringe`, `EDGE_VERSION = 1`, `CLIP_VERSION = 3`):
+  half of the printed black neatline survives in the first 1-2 opaque rows/cols along the cutline.
+  In the in-memory BSQ pass (after LUT/flat-field, before QA stats and grid removal; clip now always
+  uses the raw/in-memory path for both warpers) each side of the alpha footprint is checked: if >= 50%
+  of its boundary positions have a pixel within 4 px of the boundary that is >60 luminance darker
+  than (and <160, vs.) a reference 6-8 px inside, the dark pixels are replaced by that reference
+  colour (one-sided extrapolation). Alpha is never changed, so interior seams stay gap-free; real
+  content touching an edge in a few places leaves the side untouched. Both versions feed the clip
+  input hash, so `--resume` re-clips and mosaic (hashed on sheet hashes) rebuilds.
+
+### Colour v24 (bounded woodland / consistent water)
+- Hue-anchor shifts were pure translations (`target - anchor`), so pixels more saturated than the
+  measured anchor kept their excess chroma (lime woodland on Kamuela/Maui/Oahu sheets) and faded water
+  below the cone/B-R floors stayed near-white. Now: per-anchor chroma gain `clamp(target/anchor chroma,
+  0.5..2.5)` on the deviation from the anchor; calibrated opponent chroma saturates (tanh) at
+  `target * 1.3 + 2` (woodland) / `target * 1.2 + 2` (water); pixel hue is also gated against the
+  TARGET hue (yellow/tan never dragged); a woodland anchor with hue cosine < 0.65 to the target is
+  rejected; water detection floors lowered (paper-normalized B-R > 10, G-R > 5.5, anchor chroma >= 6)
+  with weight ramping from opponent chroma 4 so paper stays neutral 255.
+
+### Colour v25 (lime / yellow-green woodland plates on yellowed 1950s sheets)
+- Root cause: the woodland step only acted on pixels inside a hue cone around the measured anchor
+  (and the v24 anchor-hue rejection / target-hue gate left everything else untouched). On several 1950s
+  Oahu sheets (Kaneohe 349371, Hauula 349263, Waianae 349773, Kahana 349324) the dominant woodland plate
+  is yellow-green (B depressed even after the paper white balance) while the anchor is a minority pale
+  mode (Kaneohe) or the yellow plate itself (Hauula, hue cos 0.69 to target): ~30-45 % of woodland pixels
+  sat outside the cone and kept their lime colour (Lab chroma ~40 vs target 10.5). Anchor, gates and
+  curve were already evaluated in stage-1 (white-balanced) space; the flat-field, curve and anchor
+  caps did not add chroma.
+- Fix: a "lime branch" for the tint anchor: woodland-family pixels (target-hue cosine ramp 0.4..0.65,
+  G >= R with a yellow-olive R-G tolerance only for G-B > 70, G-B ramp 8..18 so cyan water/blue-green is
+  excluded) that are outside the anchor cone get the fixed target colour, with the line-work darkness kept via
+  the (R+G)/2 plateau (236) so contours/hachures over the plate are not washed out. An anchor whose
+  stage-1 hue cosine to the target is < 0.8 (a yellow/lime plate, not target-like woodland) is replaced
+  by the target colour itself as the anchor (identity cone, `gain_k = 1`); anchors outside the woodland
+  family (khaki/tan: G < R - 8 or cos < 0.4) are still rejected. Water, paper, brown/red are unaffected.
+- Real Hawaii raw scans (1600 px sample, interior woodland pixels; target Lab chroma 10.5): lime
+  fraction (hue 70-110 deg, chroma > 1.3 x target) 29 % / 4.5 % / 44.6 % / 11 % -> ~0 for Kaneohe /
+  Waianae 1954 / Hauula / Kahana; mean woodland Lab chroma 41.4 / 23.8 / 31.0 / 24.6 -> 10.5 / 10.6 /
+  11.7 / 10.3. Good modern sheets (Waianae 1998) stay at chroma ~10.5-13.7. The diagnostic is the
+  ignored test `real_scan_woodland_report` (env `HISTOPO_COLOR_SCANS`).
+
+## Gap-fill regions (`CLIP_VERSION = 4`)
+`Plan::fill_regions[scan_id]` (disjoint lon/lat rectangles in the map datum, from select) turns the
+neatline cutline into a MultiPolygon of those rectangles (`geom::cutline_geojson_region` for
+`gdalwarp`; `geom::region_rings` -> `rustwarp::Params::fill`, one `SrcMask` span set per ring), so
+the output window shrinks to the region envelope and alpha is 0 elsewhere, with both warpers
+(rect edges on the footprint are exactly the neatline edges). `input_hash_fill` adds the rectangles to
+the hash (primary hashes are unchanged apart from the version bump), so `--resume` re-clips when the
+region changes; the sidecar stores `ClippedSheet.fill_region`. Downstream, from the sidecar: `qa`
+skips collar / footprint-offset / valid-fraction failures (valid fraction is informational against
+the region's area; valid pixels and CRS are still required) and no seams are measured to or from
+such a sheet (`qa` seam jobs, `mosaic::process_seams`, `combine` cross seams): a region edge is not a
+neatline. The neatline-fringe scrub still runs on the (cropped) buffer; it only touches
+confirmed dark edge fringes and the area is hidden under primaries anyway.
+
+## Self-georeferenced GeoPDF scans ("Unregistered"; `GEOPDF_VERSION = 1`)
+`fetch` hands `clip` a normal georeferenced GeoTIFF rendered from the GeoPDF (see fetch.md), so everything
+downstream is unchanged except:
+- **Gate**: for `Sheet::is_geopdf()` the neatline fit (`distortion::correct`) is run even when `clip.distortion`
+  is off, and `geopdf_gate` requires >= 3 edges (both axes) and max deviation <= `GEOPDF_MAX_DEV_PX` (20 source
+  px ~ 20 m) from the PDF's registration; otherwise the sheet is quarantined with check `georef` (the CLI then
+  re-plans to an earlier edition like for any clip quarantine). Skipped when a `[[shift]]` override exists.
+  Measured on Mahukona 349533: 4/4 edges, mean 0.9 px, max 2.8 px (GeoTIFF Kawaihae 349413: 1.3 / 2.6 px).
+- No remote probe for GeoPDF scans (`probe_url` bails); a pinned band `zoom` avoids needing one.
+- Hash: GeoPDF sheets add `("geopdf", GEOPDF_VERSION, fetch.pdf_dpi, DISTORTION_VERSION)`; registered sheets keep
+  their hashes. `CLIP_VERSION` unchanged.
+- `SheetClipRecord.georef = "self"` (clip.json, every status), shown in RUN_SUMMARY.md ("Self-georeferenced
+  sheets") and in the report (PDF quads table "(self-georef)", MD section, `summary.self_georeferenced` with the
+  fit numbers read from the sidecar `distortion`). The sidecar itself has no `georef` field.
+- `core::selfgeoref`: fallback for a PDF with no registration (none seen yet): neatline rectangle from row/column
+  dark-line projections, aspect-matched to the catalog bounds (1 %), `-a_ullr` in the map datum's geographic CRS.

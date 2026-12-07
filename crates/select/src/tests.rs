@@ -404,3 +404,337 @@ fn nearest_requires_valid_year_and_bias() {
     let ok: histopo_core::Config = toml::from_str(&format!("{base}[[epochs]]\nname = \"n\"\nrule = \"distribution\"\nyear = 1975\nbias = -0.4\n")).unwrap();
     ok.validate().unwrap();
 }
+
+#[test]
+fn unsupported_datum_candidates_are_skipped_so_fallback_editions_win() {
+    // Newest edition of cell 0 is on Old Hawaiian, cell 1's newest on an unknown datum.
+    let mut hi = sheet(1, 0, Some(1990));
+    hi.datum = "Old Hawaiian".into();
+    let lo = sheet(2, 0, Some(1950));
+    let mut odd = sheet(3, 1, Some(1990));
+    odd.datum = "Astronomical".into();
+    let ok = sheet(4, 1, Some(1960));
+    let all = [hi.clone(), lo.clone(), odd, ok];
+
+    // No filter: the newest wins.
+    let (p, _) = build_plan(&cfg("partial"), &aoi(), &all, &Overrides::default()).unwrap();
+    assert!(p.sheets.contains_key(&1) && p.sheets.contains_key(&3));
+
+    // Old Hawaiian unsupported (no grid): fall back directly, no clip/quarantine round trip.
+    let mut o = Overrides::default();
+    o.set_datum_filter(vec![histopo_core::Datum::OldHawaiian]);
+    let (p, rep) = build_plan(&cfg("partial"), &aoi(), &all, &o).unwrap();
+    assert!(!p.sheets.contains_key(&1) && !p.sheets.contains_key(&3), "{:?}", p.sheets.keys());
+    assert!(p.sheets.contains_key(&2) && p.sheets.contains_key(&4));
+    assert!(rep.excluded.iter().any(|e| e.scan_id == 1 && e.reason.contains("unsupported datum")));
+
+    // Supported (grid present): the Old Hawaiian edition is selected again.
+    let mut o = Overrides::default();
+    o.set_datum_filter(vec![]);
+    let (p, _) = build_plan(&cfg("partial"), &aoi(), &all, &o).unwrap();
+    assert!(p.sheets.contains_key(&1) && !p.sheets.contains_key(&3));
+}
+
+fn same_scale_cfg(fill: Option<bool>) -> Config {
+    let mut c = cfg("partial");
+    let mut band = serde_json::json!({
+        "name": "24k",
+        "scales": [24000],
+        "grid_sizes": ["7.5 X 7.5 Minute"],
+        "fallback_scales": [62500],
+        "fallback_grid_sizes": ["15 X 15 Minute"]
+    });
+    if let Some(f) = fill {
+        band["same_scale_fill"] = serde_json::json!(f);
+    }
+    c.bands = vec![serde_json::from_value(band).unwrap()];
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "latest", "rule": "latest"})).unwrap()];
+    c
+}
+
+fn fb15() -> Sheet {
+    let mut fb = sheet(99, 0, Some(1923));
+    fb.scale = 62500;
+    fb.grid_size = "15 X 15 Minute".into();
+    fb.bounds = Bounds { west: -85.0, south: 36.0, east: -84.9, north: 36.1 };
+    fb
+}
+
+fn primary(id: u64, c: usize) -> Sheet {
+    let mut s = sheet(id, c, Some(1980));
+    s.grid_size = "7.5 X 7.5 Minute".into();
+    s
+}
+
+/// A 7.5 x 15 minute 1:24k sheet covering cells 0 and 1 (the bottom row).
+fn wide(id: u64, grid: &str) -> Sheet {
+    let mut s = sheet(id, 0, Some(1984));
+    s.grid_size = grid.into();
+    s.bounds = Bounds { west: -85.0, south: 36.0, east: -84.9, north: 36.05 };
+    s
+}
+
+#[test]
+fn same_scale_gap_beats_coarser_fallback() {
+    // Whole AOI is gap: 7.5x15 (bottom row) + "NA" grid (top row) 1:24k vs one 15' 1:62.5k sheet.
+    let mut top = wide(11, "NA");
+    top.bounds = Bounds { west: -85.0, south: 36.05, east: -84.9, north: 36.1 };
+    let input = vec![wide(10, "7.5 X 15 Minute"), top, fb15()];
+    let (plan, _) = build_plan(&same_scale_cfg(None), &aoi(), &input, &Overrides::default()).unwrap();
+    let l = plan.layer("latest", "24k").unwrap();
+    assert!(l.sheets.contains(&10) && l.sheets.contains(&11));
+    assert!(!l.sheets.contains(&99));
+    assert!((l.aoi_coverage - 1.0).abs() < 1e-6);
+    assert!(l.missing_cells.is_empty());
+}
+
+#[test]
+fn partial_gap_orders_fallback_then_same_scale_then_primary() {
+    // Primary covers cell 3 (top-right); 7.5x15 covers the bottom row; 15' covers all (top-left remains).
+    let input = vec![primary(1, 3), wide(10, "7.5 X 15 Minute"), fb15()];
+    let (plan, _) = build_plan(&same_scale_cfg(None), &aoi(), &input, &Overrides::default()).unwrap();
+    assert_eq!(ids(&plan, "latest", "24k"), vec![99, 10, 1]);
+    assert!((plan.layer("latest", "24k").unwrap().aoi_coverage - 1.0).abs() < 1e-6);
+}
+
+#[test]
+fn same_scale_fill_disabled_keeps_old_behaviour() {
+    let input = vec![wide(10, "7.5 X 15 Minute"), fb15()];
+    let (plan, _) = build_plan(&same_scale_cfg(Some(false)), &aoi(), &input, &Overrides::default()).unwrap();
+    assert_eq!(ids(&plan, "latest", "24k"), vec![99]);
+}
+
+#[test]
+fn same_scale_fill_respects_filters() {
+    let mut ortho = wide(10, "7.5 X 15 Minute");
+    ortho.variations = "OrthophotoQuad".into();
+    let mut undated = wide(11, "NA");
+    undated.date_on_map = None;
+    let (plan, _) = build_plan(&same_scale_cfg(None), &aoi(), &[ortho, undated, fb15()], &Overrides::default()).unwrap();
+    assert_eq!(ids(&plan, "latest", "24k"), vec![99]);
+}
+
+#[test]
+fn filler_region_covers_only_won_corner_plus_margin() {
+    // Primaries cover cells 0,1,2; the 15' sheet (whole AOI) only wins the top-right cell 3.
+    let input = vec![primary(1, 0), primary(2, 1), primary(3, 2), fb15()];
+    let (plan, _) = build_plan(&same_scale_cfg(None), &aoi(), &input, &Overrides::default()).unwrap();
+    assert!(plan.fill_regions.keys().eq([99u64].iter()), "only the filler has a region: {:?}", plan.fill_regions.keys());
+    let r = &plan.fill_regions[&99];
+    let m = FILL_MARGIN_CELLS as f64 * LATTICE_STEP_DEG;
+    let env = r.envelope().unwrap();
+    let want = [-84.95 - m, 36.05 - m, -84.9, 36.1];
+    for k in 0..4 {
+        assert!((env[k] - want[k]).abs() < 1e-9, "envelope {env:?} vs {want:?}");
+    }
+    assert!(r.contains(-84.92, 36.08), "won corner");
+    assert!(r.contains(-84.952, 36.08), "margin underlap");
+    assert!(!r.contains(-84.99, 36.01), "far from the gap");
+    assert!(!r.contains(-84.97, 36.08), "beyond the margin");
+    // Disjoint rectangles (even-odd cutline).
+    for (i, a) in r.rects.iter().enumerate() {
+        for b in &r.rects[i + 1..] {
+            let ov = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+            assert!(ov < 1e-12, "overlap {a:?} {b:?}");
+        }
+    }
+}
+
+#[test]
+fn filler_winning_whole_footprint_has_no_region() {
+    let (plan, _) = build_plan(&same_scale_cfg(None), &aoi(), &[fb15()], &Overrides::default()).unwrap();
+    assert!(plan.fill_regions.is_empty());
+}
+
+#[test]
+fn region_merge_is_compact() {
+    // An L-shaped set of cells merges into 2 rectangles, not one per cell.
+    let cells: BTreeSet<Cell> = [(0, 0), (1, 0), (2, 0), (0, 1), (0, 2)].into_iter().collect();
+    let bb = Bounds { west: 0.0, south: 0.0, east: 1.0, north: 1.0 };
+    let r = fill_region_from_cells(&cells, 0, &bb, &bb).unwrap();
+    assert_eq!(r.rects.len(), 2);
+    assert!((r.area_deg2() - 5.0 * LATTICE_STEP_DEG * LATTICE_STEP_DEG).abs() < 1e-12);
+}
+
+// ---- true footprints + sliver fill ------------------------------------------------------------
+
+fn fps_for(shifts: &[(&Sheet, [f64; 2])]) -> TrueFootprints {
+    let mut f = TrueFootprints::identity();
+    for (s, sh) in shifts {
+        f.insert(s.scan_id, histopo_core::TrueFootprint::translated(&s.bounds, *sh));
+    }
+    f
+}
+
+fn plan_fp(sheets: &[Sheet], fps: &TrueFootprints) -> Plan {
+    let mut c = cfg("partial");
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "latest", "rule": "latest"})).unwrap()];
+    build_plan_fp(&c, &aoi(), sheets, &Overrides::default(), &HashMap::new(), fps).unwrap().0
+}
+
+/// Cell 0 (west) 1995 NAD83-like quad A, cell 1 (east) 1980 quad B whose datum puts it 0.001 deg
+/// (~110 m) east of where its bounds say: a 0.001 deg strip between A and B is covered by no primary
+/// and has no lattice point (step 0.0025). The 1957 edition of A (shifted 0.0015 east) covers it.
+fn sliver_inputs() -> (Vec<Sheet>, TrueFootprints) {
+    let a = sheet(1, 0, Some(1995));
+    let b = sheet(2, 1, Some(1980));
+    let old_a = sheet(3, 0, Some(1957));
+    let fps = fps_for(&[(&b, [0.001, 0.0]), (&old_a, [0.0015, 0.0])]);
+    (vec![a, b, old_a], fps)
+}
+
+#[test]
+fn datum_sliver_is_filled_by_another_edition_with_a_thin_region() {
+    let (sheets, fps) = sliver_inputs();
+    // Without true footprints nothing is missing (all bounds tile): control.
+    let p0 = plan_fp(&sheets, &TrueFootprints::identity());
+    assert_eq!(ids(&p0, "latest", "24k"), vec![2, 1]);
+    assert!(p0.fill_regions.is_empty());
+
+    let p = plan_fp(&sheets, &fps);
+    let l = ids(&p, "latest", "24k");
+    assert_eq!(l, vec![3, 2, 1], "filler is painted under both primaries");
+    assert_eq!(p.fill_regions.keys().copied().collect::<Vec<_>>(), vec![3], "only the filler is restricted");
+    let r = &p.fill_regions[&3];
+    // Region is in the filler's MAP datum: true strip x in (-84.95, -84.949) minus its 0.0015 shift.
+    assert!(r.contains(-84.9515, 36.025), "strip centre {r:?}");
+    assert!(r.contains(-84.9525, 36.025), "margin underlap");
+    assert!(!r.contains(-84.99, 36.025) && !r.contains(-84.9505, 36.07), "thin: far from the strip");
+    let env = r.envelope().unwrap();
+    assert!(env[2] <= -84.95 + 1e-9, "clamped to the sheet's neatline: {env:?}");
+    assert!(r.area_deg2() < 0.1 * 0.05 * 0.05, "region is a sliver, not the whole quad: {}", r.area_deg2());
+    for (i, a) in r.rects.iter().enumerate() {
+        for b in &r.rects[i + 1..] {
+            let ov = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0) * (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+            assert!(ov < 1e-14, "overlap {a:?} {b:?}");
+        }
+    }
+    // Primary sheets stay whole.
+    assert!(!p.fill_regions.contains_key(&1) && !p.fill_regions.contains_key(&2));
+}
+
+#[test]
+fn no_sliver_when_all_sheets_share_one_datum() {
+    let a = sheet(1, 0, Some(1995));
+    let b = sheet(2, 1, Some(1980));
+    let old_a = sheet(3, 0, Some(1957));
+    let old_b = sheet(4, 1, Some(1950));
+    // Same shift for everything: still tiles.
+    let s = [0.0013, -0.0011];
+    let fps = fps_for(&[(&a, s), (&b, s), (&old_a, s), (&old_b, s)]);
+    let p = plan_fp(&[a, b, old_a, old_b], &fps);
+    assert_eq!(ids(&p, "latest", "24k"), vec![2, 1]);
+    assert!(p.fill_regions.is_empty());
+}
+
+#[test]
+fn slivers_narrower_than_noise_threshold_are_ignored() {
+    let a = sheet(1, 0, Some(1995));
+    let b = sheet(2, 1, Some(1980));
+    let old_a = sheet(3, 0, Some(1957));
+    let fps = fps_for(&[(&b, [0.0001, 0.0]), (&old_a, [0.0015, 0.0])]);
+    let p = plan_fp(&[a, b, old_a], &fps);
+    assert_eq!(ids(&p, "latest", "24k"), vec![2, 1], "a 0.0001 deg (~11 m) seam is not filled");
+}
+
+#[test]
+fn true_footprint_drives_lattice_containment() {
+    // Sheet 1's catalog bounds cover cell 0 but its true footprint sits wholly 0.06 deg east (over
+    // cell 1): with the shift it must win cell 1's lattice points and not cell 0's.
+    let s1 = sheet(1, 0, Some(1990));
+    let s2 = sheet(2, 0, Some(1980));
+    let fps = fps_for(&[(&s1, [0.0, 0.0]), (&s2, [0.05, 0.0])]);
+    let p = plan_fp(&[s1.clone(), s2.clone()], &fps);
+    assert_eq!(ids(&p, "latest", "24k"), vec![2, 1], "both are needed: s1 over cell 0, s2 over cell 1");
+    let p = plan_fp(&[s1, s2], &TrueFootprints::identity());
+    assert_eq!(ids(&p, "latest", "24k"), vec![1], "identity footprints: s1 shadows s2");
+}
+
+#[test]
+fn aoi_edge_strip_from_datum_shift_is_not_filled() {
+    // Both primaries sit 0.001 deg WEST of their bounds, leaving a strip along the AOI's east edge
+    // with primaries on one side only. The 1957 edition of cell 1 (shifted east) could fill it, but
+    // the strip is not enclosed by primaries, so no filler is pulled in.
+    let a = sheet(1, 0, Some(1995));
+    let b = sheet(2, 1, Some(1995));
+    let old_b = sheet(3, 1, Some(1957));
+    let fps = fps_for(&[(&a, [-0.001, 0.0]), (&b, [-0.001, 0.0]), (&old_b, [0.0015, 0.0])]);
+    let p = plan_fp(&[a, b, old_b], &fps);
+    let mut l = ids(&p, "latest", "24k");
+    l.sort();
+    assert_eq!(l, vec![1, 2], "no filler for an AOI-edge strip");
+    assert!(p.fill_regions.is_empty());
+}
+
+#[test]
+fn fillshape_enclosure_requires_both_sides() {
+    use crate::fillshape::FillShape;
+    use geo::{LineString, Polygon};
+    let rect = |x0: f64, x1: f64| Polygon::new(LineString::from(vec![(x0, 0.0), (x1, 0.0), (x1, 0.01), (x0, 0.01), (x0, 0.0)]), vec![]);
+    let origin = (0.0, 0.0);
+    let mut solid = FillShape::from_polygon(&rect(0.0, 0.01), origin);
+    let strip = FillShape::from_polygon(&rect(0.01, 0.0115), origin);
+    assert!(strip.enclosed_by(&solid, 60).is_empty(), "primary on one side only");
+    solid.union(&FillShape::from_polygon(&rect(0.0115, 0.02), origin));
+    assert!(!strip.enclosed_by(&solid, 60).is_empty(), "primaries on both sides");
+}
+
+fn pdf_sheet(id: u64, c: usize, date: Option<i32>) -> Sheet {
+    let mut s = sheet(id, c, date);
+    s.geotiff_url = format!("http://x/{id}_geo.pdf");
+    s
+}
+
+fn latest_24k(use_unregistered: bool) -> Config {
+    let mut c = cfg("strict");
+    c.bands = vec![serde_json::from_value(serde_json::json!({
+        "name": "24k", "scales": [24000], "use_unregistered": use_unregistered
+    })).unwrap()];
+    c.epochs = vec![serde_json::from_value(serde_json::json!({"name": "latest", "rule": "latest"})).unwrap()];
+    c
+}
+
+#[test]
+fn geopdf_only_scans_are_eligible_by_default_and_flagged() {
+    // cell 0 has only a GeoPDF scan, cell 1 a normal GeoTIFF.
+    let input = vec![pdf_sheet(1, 0, Some(1957)), sheet(2, 1, Some(1957))];
+    let (plan, rep) = build_plan(&latest_24k(true), &aoi(), &input, &Overrides::default()).unwrap();
+    let l = plan.layer("latest", "24k").unwrap();
+    assert!(l.sheets.contains(&1) && l.sheets.contains(&2));
+    assert!(plan.sheets[&1].is_geopdf() && !plan.sheets[&2].is_geopdf());
+    assert_eq!(rep.self_georeferenced, vec![1]);
+
+    // flag off: the GeoPDF-only cell is a hole again
+    let (plan, rep) = build_plan(&latest_24k(false), &aoi(), &input, &Overrides::default()).unwrap();
+    assert!(!plan.layer("latest", "24k").unwrap().sheets.contains(&1));
+    assert!(rep.excluded.iter().any(|e| e.scan_id == 1 && e.reason.contains("use_unregistered")));
+    assert!(rep.self_georeferenced.is_empty());
+}
+
+#[test]
+fn registered_edition_beats_geopdf_of_equal_date_but_newer_geopdf_wins() {
+    // same cell, same date: the GeoTIFF wins even with a higher scan id / later print
+    let input = vec![sheet(1, 0, Some(1957)), pdf_sheet(2, 0, Some(1957))];
+    let (plan, _) = build_plan(&latest_24k(true), &aoi(), &input, &Overrides::default()).unwrap();
+    assert_eq!(ids(&plan, "latest", "24k"), vec![1]);
+    // a newer GeoPDF edition outranks an older GeoTIFF (the tie-break only applies at equal rank)
+    let input = vec![sheet(1, 0, Some(1957)), pdf_sheet(2, 0, Some(1982))];
+    let (plan, _) = build_plan(&latest_24k(true), &aoi(), &input, &Overrides::default()).unwrap();
+    assert_eq!(ids(&plan, "latest", "24k"), vec![2]);
+}
+
+#[test]
+fn unprobed_twins_fall_back_to_catalog_woodland_flag() {
+    // Two scans of one edition, neither probed (e.g. GeoPDF-only): the catalog "Woodland"
+    // variation decides, not the higher scan id.
+    let mut a = sheet(30, 0, Some(1957));
+    a.variations = "Woodland".into();
+    let mut b = sheet(31, 0, Some(1957));
+    b.variations = "None".into();
+    let (p, _) = build_plan(&cfg("partial"), &aoi(), &[a.clone(), b.clone()], &Overrides::default()).unwrap();
+    assert_eq!(ids(&p, "latest", "24k"), vec![30]);
+    // A measured share still overrides the catalog flag.
+    let measured: HashMap<u64, f64> = [(30, 0.0), (31, 0.5)].into_iter().collect();
+    let (p, _) = build_plan_with(&cfg("partial"), &aoi(), &[a, b], &Overrides::default(), &measured).unwrap();
+    assert_eq!(ids(&p, "latest", "24k"), vec![31]);
+}

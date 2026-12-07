@@ -8,7 +8,7 @@ mod summary;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use histopo_core::report::{read_json, write_json, write_report};
-use histopo_core::{Config, Gdal, Layout, Overrides, Plan, Quarantine};
+use histopo_core::{Config, Datum, Gdal, Layout, Overrides, Plan, Quarantine};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -70,6 +70,14 @@ enum Cmd {
     /// the block COGs, cross-block seams repaired, merged shapefiles, one QGIS project.
     Combine {
         /// Block config files (each already run).
+        #[arg(long, num_args = 1.., required = true)]
+        blocks: Vec<std::path::PathBuf>,
+    },
+    /// Remove the tone step across block boundaries before `combine`: measures the sheets that touch across
+    /// blocks, solves one smooth correction field per block (`mosaic.harmonize_blocks`) and re-composes the
+    /// affected block COGs from their lossless clipped sheets. Cheap when nothing changed.
+    HarmonizeBlocks {
+        /// Block config files (each already run, clipped sheets kept).
         #[arg(long, num_args = 1.., required = true)]
         blocks: Vec<std::path::PathBuf>,
     },
@@ -177,13 +185,17 @@ struct Ctx {
     gdal: Option<Gdal>,
     /// Scans quarantined by `clip` in this invocation, excluded during fallback re-plan.
     clip_excluded: Vec<u64>,
+    /// Non-mainstream datum classes (not NAD27/NAD83) of scans `clip` quarantined for their CRS
+    /// in this invocation: the re-plan skips every candidate of these classes.
+    clip_datum_excluded: Vec<Datum>,
 }
 
 impl Ctx {
     fn gdal(&mut self) -> Result<&Gdal> {
         if self.gdal.is_none() {
-            let g = Gdal::detect()?;
-            tracing::info!("preflight ok: NAD27->NAD83 via NADCON5 grid");
+            let g = Gdal::detect_cached(&self.cfg.work_dir())?;
+            let ds: Vec<String> = g.datum_report().iter().filter(|(_, ok)| *ok).map(|(d, _)| d.name()).collect();
+            tracing::info!("preflight ok: NAD27->NAD83 via NADCON5 grid; regional datums with grid: [{}]", ds.join(", "));
             self.gdal = Some(g);
         }
         Ok(self.gdal.as_ref().unwrap())
@@ -354,7 +366,7 @@ fn real_main(cli: Cli) -> Result<u8> {
     let cfg = Config::load(&cli.config)?;
     let layout = Layout::from_config(&cfg);
     std::fs::create_dir_all(layout.reports_dir())?;
-    let mut ctx = Ctx { cfg, layout, gdal: None, clip_excluded: Vec::new() };
+    let mut ctx = Ctx { cfg, layout, gdal: None, clip_excluded: Vec::new(), clip_datum_excluded: Vec::new() };
     match cli.cmd {
         Cmd::Catalog { cmd: CatalogCmd::Sync { force } } => {
             let bbox = histopo_select::aoi::load_or_fetch(&ctx.cfg, &ctx.layout).ok().map(|a| a.bbox);
@@ -397,6 +409,7 @@ fn real_main(cli: Cli) -> Result<u8> {
         Cmd::Qa => run_stages(&mut ctx, &[Stage::Qa], false, &cli.config),
         Cmd::Publish { target: Target::Qgis } => run_stages(&mut ctx, &[Stage::Publish], false, &cli.config),
         Cmd::Combine { blocks } => combine(&mut ctx, &blocks),
+        Cmd::HarmonizeBlocks { blocks } => harmonize_blocks(&mut ctx, &blocks),
         Cmd::Merge { states } => {
             let mut expanded = Vec::new();
             for st in &states {
@@ -517,6 +530,63 @@ fn real_main(cli: Cli) -> Result<u8> {
     }
 }
 
+fn harmonize_blocks(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
+    use histopo_mosaic::blockharm;
+    let t0 = Instant::now();
+    if !blockharm::blocks_enabled(&ctx.cfg) {
+        println!("[harmonize-blocks] off (mosaic.harmonize / harmonize_blocks disabled or writer != rust)");
+        return Ok(0);
+    }
+    let mut blocks: Vec<(Config, Layout, Plan)> = Vec::new();
+    for c in block_cfgs {
+        let cfg = Config::load(c)?;
+        let layout = Layout::from_config(&cfg);
+        match histopo_core::report::read_json::<Plan>(&layout.plan_json()) {
+            Ok(plan) => blocks.push((cfg, layout, plan)),
+            Err(e) => tracing::warn!(config = %c.display(), "block skipped (no plan): {e:#}"),
+        }
+    }
+    if blocks.len() < 2 {
+        println!("[harmonize-blocks] fewer than 2 blocks: nothing to do");
+        return Ok(0);
+    }
+    let mut keys: Vec<(String, String)> = blocks.iter().flat_map(|(_, _, p)| p.layers.iter().filter(|l| l.publish).map(|l| (l.epoch.clone(), l.band.clone()))).collect();
+    keys.sort();
+    keys.dedup();
+    let mut touched = vec![false; blocks.len()];
+    let mut rebuilt = 0usize;
+    for (epoch, band) in &keys {
+        let specs: Vec<blockharm::BlockSpec> = blocks.iter().filter_map(|(_, l, p)| blockharm::block_spec(l, p, epoch, band)).collect();
+        let r = blockharm::harmonize_blocks_layer(&ctx.cfg, &ctx.layout, epoch, band, &specs)?;
+        println!(
+            "[harmonize-blocks] {epoch}/{band}: {} ({} blocks, {} boundaries, {} samples; dE76 mean {:.2} -> {:.2}, p95 {:.2} -> {:.2}; measure {:.1}s)",
+            r.status, r.blocks.len(), r.boundaries, r.samples, r.before.de_mean, r.predicted_after.de_mean, r.before.de_p95, r.predicted_after.de_p95, r.measure_s
+        );
+        for o in r.blocks.iter().filter(|o| o.status == "free") {
+            if let Some(i) = blocks.iter().position(|(_, l, _)| l.aoi_name == o.name) {
+                touched[i] = true;
+            }
+        }
+    }
+    // Re-compose the blocks whose layer hash now differs (a valid block field appeared, changed or went away);
+    // up-to-date blocks are only hash-checked. Clipped sheets are the source, never the JPEG COG.
+    let gdal = ctx.gdal()?.clone();
+    for (i, (cfg, layout, plan)) in blocks.iter().enumerate() {
+        if !touched[i] {
+            continue;
+        }
+        let r = histopo_mosaic::run_mosaic(&gdal, cfg, layout, plan, true)?;
+        write_report(layout, "mosaic", &r)?;
+        for l in &r.needs_restore {
+            tracing::warn!(block = %layout.aoi_name, sheet = l, "block needs pruned sheets restored before its colour field can apply");
+        }
+        rebuilt += r.built;
+        println!("[harmonize-blocks] block {}: {} layer(s) rebuilt, {} reused ({:.1}s)", layout.aoi_name, r.built, r.reused, r.seconds);
+    }
+    println!("[harmonize-blocks] done: {} layer(s) re-composed ({:.1}s)", rebuilt, t0.elapsed().as_secs_f64());
+    Ok(0)
+}
+
 fn combine(ctx: &mut Ctx, block_cfgs: &[std::path::PathBuf]) -> Result<u8> {
     let t0 = Instant::now();
     let mut blocks: Vec<(Layout, Plan)> = Vec::new();
@@ -610,6 +680,13 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                     }
                 }
             }
+            // `run --resume`: keep plan.json when nothing it depends on changed (plan-blocks just wrote it).
+            if stage == Stage::Plan && resume && plan_is_current(ctx) {
+                println!("[{:>7}] ok   {:>7.1}s  skipped: plan.json is current (input hash matches)", "plan", 0.0);
+                runs.push(StageRun { stage, seconds: 0.0, ok: true, issues: 0, note: "skipped: plan.json current (input hash matches)".into(), gdal: Default::default() });
+                i += 1;
+                continue;
+            }
             // fetch + clip together: each sheet is clipped as soon as its download lands.
             if stage == Stage::Fetch && queue.get(i + 1) == Some(&Stage::Clip) {
                 let ts = Instant::now();
@@ -631,6 +708,19 @@ fn run_stages(ctx: &mut Ctx, stages: &[Stage], resume: bool, config_path: &std::
                                 .map(|e| e.scan_id)
                                 .collect();
                             if !bad.is_empty() {
+                                // CRS quarantines of a non-mainstream datum: skip that whole class
+                                // (the fallback edition would be on the same unusable datum).
+                                if let Ok(plan_now) = ctx.plan() {
+                                    for e in q_now.entries.iter().filter(|e| e.stage == "clip" && e.check == "crs" && bad.contains(&e.scan_id)) {
+                                        if let Some(sh) = plan_now.sheets.get(&e.scan_id) {
+                                            let d = sh.catalog_datum();
+                                            if !matches!(d, Datum::Nad27 | Datum::Nad83) && !ctx.clip_datum_excluded.contains(&d) {
+                                                tracing::info!(datum = %d.name(), "re-plan excludes the whole datum class");
+                                                ctx.clip_datum_excluded.push(d);
+                                            }
+                                        }
+                                    }
+                                }
                                 clip_replanned = true;
                                 resume = true;
                                 ctx.clip_excluded.extend(&bad);
@@ -846,6 +936,10 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
                 tracing::warn!("mosaic PDF report not written: {e:#}");
             }
             let n_pub = r.layers.iter().filter(|l| l.status == "built" || l.status == "reused").count();
+            if n_pub == 0 && r.layers.iter().all(|l| l.status == "empty" || l.status == "skipped_policy") {
+                // Every sheet was quarantined (unsupported datum, CRS, QA ...): nothing to mosaic.
+                return Ok((1, "no sheets built: every planned sheet was quarantined or unavailable (see quarantine.json)".into()));
+            }
             Ok((0, format!("layers={} built={} reused={}", n_pub, r.built, r.reused)))
         }
         Stage::Publish => {
@@ -857,7 +951,14 @@ fn run_stage(ctx: &mut Ctx, stage: Stage, resume: bool) -> Result<(usize, String
                 tracing::warn!("publish PDF report not written: {e:#}");
             }
             if r.layers.is_empty() {
-                bail!("publish: no COGs found — run the mosaic stage first");
+                let mosaic: Option<histopo_mosaic::MosaicReport> = read_json(&layout.report("mosaic")).ok();
+                let none_built = mosaic.is_some_and(|m| m.layers.iter().all(|l| l.status == "empty" || l.status == "skipped_policy"));
+                if !none_built {
+                    bail!("publish: no COGs found — run the mosaic stage first");
+                }
+                // Nothing was built (all sheets quarantined): footprints (empty, with schema) and
+                // the QGIS project are written; soft failure only.
+                return Ok((1, format!("no sheets built: 0 layers, {} footprints -> {}", r.footprint_features, r.qgs)));
             }
             Ok((r.missing.len(), format!("{} layers, {} footprints -> {}", r.layers.len(), r.footprint_features, r.qgs)))
         }
@@ -877,6 +978,7 @@ fn has_backup_candidate(
         candidates.iter().any(|c| {
             c.scan_id != id
                 && !ov.is_blacklisted(c.scan_id)
+                && ov.datum_excluded(c.scan_id, &c.datum).is_none()
                 && c.bounds.contains_point(cx, cy)
                 && (c.geotiff_url.starts_with("http://") || c.geotiff_url.starts_with("https://"))
                 && cfg.band(bname).is_some_and(|bc| {
@@ -887,7 +989,109 @@ fn has_backup_candidate(
     })
 }
 
+/// Dedicated pool for network-bound probes (woodland twins, title OCR): bounded, independent of
+/// the CPU count (`HISTOPO_REMOTE_THREADS`, default 16).
+fn remote_pool() -> Result<rayon::ThreadPool> {
+    let n = std::env::var("HISTOPO_REMOTE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(16);
+    rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("remote-{i}")).build().context("building remote I/O pool")
+}
+
+/// Datums `select` must not pick on this machine: the regional ones without a verified grid.
+/// Without a usable GDAL install (plan only) every regional datum is conservatively excluded.
+fn unsupported_datums(ctx: &mut Ctx) -> Vec<Datum> {
+    match ctx.gdal() {
+        Ok(g) => g.unsupported_datums(),
+        Err(e) => {
+            tracing::warn!("GDAL preflight unavailable for the datum filter, regional datums excluded: {e:#}");
+            Datum::REGIONAL.to_vec()
+        }
+    }
+}
+
+/// A GeoPDF-only scan whose rendered raster is not cached yet: remote probes (title OCR, header
+/// reads) cannot read it, so they wait until `fetch` has made it (the post-QA content check covers it).
+fn geopdf_unfetched(layout: &Layout, s: &histopo_core::Sheet) -> bool {
+    s.is_geopdf() && layout.verified_download_path(s.scan_id).is_none()
+}
+
+/// A source for a probe: the verified local download when cached, else the URL.
+fn probe_source(layout: &Layout, s: &histopo_core::Sheet) -> String {
+    match layout.verified_download_path(s.scan_id) {
+        Some(p) => p.display().to_string(),
+        None => s.geotiff_url.clone(),
+    }
+}
+
+const PLAN_HASH_VERSION: u32 = 1;
+
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+struct PlanInput {
+    hash: String,
+}
+
+/// Hash of everything `plan` (full mode) derives plan.json from: config bands/epochs/policy/AOI,
+/// AOI geometry, overrides.toml, catalog db identity, content-check exclusions, the datum filter,
+/// and the woodland / title measurements of the picked sheets. `histopo plan` and `plan-blocks`
+/// (full) store it next to plan.json; `run --resume` re-plans only when it changes.
+fn plan_input_hash(cfg: &Config, layout: &Layout, plan: &Plan, clip_excluded: &[u64], unsupported: &[Datum]) -> String {
+    let file_sig = |p: &std::path::Path| -> (u64, u128) {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0)))
+            .unwrap_or((0, 0))
+    };
+    let store = histopo_core::content::ContentStore::load_titles(layout);
+    let woodland: std::collections::HashMap<u64, f64> = read_json(&layout.catalog_dir().join("woodland.json")).unwrap_or_default();
+    let ids: Vec<u64> = plan.sheets.keys().copied().collect();
+    let picks: Vec<(u64, Option<String>, bool)> = ids
+        .iter()
+        .map(|id| (*id, woodland.get(id).map(|v| format!("{v:.6}")), store.title(*id).is_some()))
+        .collect();
+    let mut excluded: Vec<u64> = store.excluded.keys().copied().chain(clip_excluded.iter().copied()).collect();
+    excluded.sort_unstable();
+    excluded.dedup();
+    // The pinned band zoom does not influence which sheets are selected.
+    let bands: Vec<histopo_core::config::BandConfig> = cfg.bands.iter().cloned().map(|mut b| {
+        b.zoom = None;
+        b
+    }).collect();
+    let mut un: Vec<String> = unsupported.iter().map(Datum::name).collect();
+    un.sort();
+    histopo_core::hash::hash_json(&(
+        PLAN_HASH_VERSION,
+        histopo_select::SELECT_VERSION,
+        &bands,
+        &cfg.epochs,
+        &cfg.decade_policy,
+        &cfg.aoi,
+        cfg.qa.title_check,
+        histopo_core::hash::hash_file(&layout.aoi_geojson()).ok(),
+        std::fs::read_to_string(layout.overrides()).unwrap_or_default(),
+        file_sig(&layout.catalog_db()),
+        excluded,
+        un,
+        picks,
+    ))
+}
+
+fn write_plan_input(cfg: &Config, layout: &Layout, plan: &Plan, clip_excluded: &[u64], unsupported: &[Datum]) -> Result<()> {
+    write_json(&layout.report("plan_input"), &PlanInput { hash: plan_input_hash(cfg, layout, plan, clip_excluded, unsupported) })
+}
+
+/// True when plan.json exists and its stored input hash equals the current one (nothing the
+/// plan depends on changed), so `run --resume` can skip the Plan stage.
+fn plan_is_current(ctx: &mut Ctx) -> bool {
+    let Ok(plan) = read_json::<Plan>(&ctx.layout.plan_json()) else { return false };
+    let Ok(stored) = read_json::<PlanInput>(&ctx.layout.report("plan_input")) else { return false };
+    let mut unsupported = unsupported_datums(ctx);
+    unsupported.extend(ctx.clip_datum_excluded.iter().cloned());
+    plan_input_hash(&ctx.cfg, &ctx.layout, &plan, &ctx.clip_excluded, &unsupported) == stored.hash
+}
+
 fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize, String)> {
+    let mut unsupported = unsupported_datums(ctx);
+    unsupported.extend(ctx.clip_datum_excluded.iter().cloned());
     let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
     let (cfg, layout) = (&cfg, &layout);
     let aoi = histopo_select::aoi::load_or_fetch(cfg, layout).context("loading AOI")?;
@@ -899,6 +1103,7 @@ fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize,
     let candidates = cat.query_bbox(&aoi.bbox)?;
     let mut ov = Overrides::load_or_init(&layout.overrides())?;
     ov.blacklist.extend(&ctx.clip_excluded);
+    ov.set_datum_filter(unsupported.clone());
     // Scans found to be another quad (title / duplicate checks, shared by every AOI).
     let mut store = histopo_core::content::ContentStore::load_titles(layout);
     for (id, why) in &store.excluded {
@@ -911,7 +1116,10 @@ fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize,
     // once per scan (windowed remote read) and cached for every AOI.
     let cache_path = layout.catalog_dir().join("woodland.json");
     let mut woodland: std::collections::HashMap<u64, f64> = read_json(&cache_path).unwrap_or_default();
-    let (mut plan, mut cov) = histopo_select::build_plan_with(cfg, &aoi, &candidates, &ov, &woodland)?;
+    // Catalog bounds are on each sheet's own map datum: convert to NAD83 once (batched, cached) so
+    // quads of different datums are tested against the true ground footprints.
+    let fps = histopo_core::TrueFootprints::compute(ctx.gdal()?, &candidates);
+    let (mut plan, mut cov) = histopo_select::build_plan_fp(cfg, &aoi, &candidates, &ov, &woodland, &fps)?;
     let twins = histopo_select::edition_twins(&plan, &candidates);
     let todo: Vec<histopo_core::Sheet> = if fast {
         Vec::new()
@@ -925,14 +1133,11 @@ fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize,
         use rayon::prelude::*;
         let gdal = ctx.gdal()?.clone();
         let tmp = layout.reports_dir().join("tmp");
-        let measured: Vec<(u64, Result<f64>)> = todo
-            .par_iter()
-            .map(|s| {
-                let local = layout.existing_download_path(s.scan_id);
-                let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
-                (s.scan_id, histopo_clip::woodland_share(&gdal, &src, &tmp))
-            })
-            .collect();
+        let measured: Vec<(u64, Result<f64>)> = remote_pool()?.install(|| {
+            todo.par_iter()
+                .map(|s| (s.scan_id, histopo_clip::woodland_share(&gdal, &probe_source(layout, s), &tmp)))
+                .collect()
+        });
         for (id, r) in measured {
             match r {
                 Ok(v) => {
@@ -944,7 +1149,7 @@ fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize,
         }
         let _ = std::fs::remove_dir_all(&tmp);
         write_json(&cache_path, &woodland)?;
-        (plan, cov) = histopo_select::build_plan_with(cfg, &aoi, &candidates, &ov, &woodland)?;
+        (plan, cov) = histopo_select::build_plan_fp(cfg, &aoi, &candidates, &ov, &woodland, &fps)?;
     }
     for (sel, group) in &twins {
         let pick = group.iter().find(|s| plan.sheets.contains_key(&s.scan_id)).map(|s| s.scan_id).unwrap_or(*sel);
@@ -961,18 +1166,15 @@ fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize,
                 let mut tried = std::collections::HashSet::new();
                 let (mut read, mut mismatched) = (0usize, 0usize);
                 for _round in 0..5 {
-                    let todo: Vec<histopo_core::Sheet> = plan.sheets.values().filter(|s| store.title(s.scan_id).is_none() && !tried.contains(&s.scan_id)).cloned().collect();
+                    let todo: Vec<histopo_core::Sheet> = plan.sheets.values().filter(|s| store.title(s.scan_id).is_none() && !tried.contains(&s.scan_id) && !geopdf_unfetched(layout, s)).cloned().collect();
                     if todo.is_empty() {
                         break;
                     }
-                    let res: Vec<(u64, String, Result<histopo_core::content::TitleCheck>)> = todo
-                        .par_iter()
-                        .map(|s| {
-                            let local = layout.existing_download_path(s.scan_id);
-                            let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
-                            (s.scan_id, s.map_name.clone(), histopo_core::content::title_check(&gdal, &ocr, &src, &s.map_name, &tmp))
-                        })
-                        .collect();
+                    let res: Vec<(u64, String, Result<histopo_core::content::TitleCheck>)> = remote_pool()?.install(|| {
+                        todo.par_iter()
+                            .map(|s| (s.scan_id, s.map_name.clone(), histopo_core::content::title_check(&gdal, &ocr, &probe_source(layout, s), &s.map_name, &tmp)))
+                            .collect()
+                    });
                     let mut new_excl = 0;
                     for (id, name, r) in res {
                         tried.insert(id);
@@ -1000,7 +1202,7 @@ fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize,
                     if new_excl == 0 {
                         break;
                     }
-                    (plan, cov) = histopo_select::build_plan_with(cfg, &aoi, &candidates, &ov, &woodland)?;
+                    (plan, cov) = histopo_select::build_plan_fp(cfg, &aoi, &candidates, &ov, &woodland, &fps)?;
                 }
                 let _ = std::fs::remove_dir_all(&tmp);
                 title_note = format!("; titles: {read} read ({}), {mismatched} mismatched", ocr.name());
@@ -1009,6 +1211,12 @@ fn stage_plan_with(ctx: &mut Ctx, fast: bool, write_pdf: bool) -> Result<(usize,
         }
     }
     let published_count = write_plan_outputs(cfg, layout, &plan, &cov, &candidates, write_pdf)?;
+    if fast {
+        // A fast plan skipped the woodland / title probes: `run --resume` must plan again.
+        let _ = std::fs::remove_file(layout.report("plan_input"));
+    } else {
+        write_plan_input(cfg, layout, &plan, &ctx.clip_excluded, &unsupported)?;
+    }
     Ok((
         0,
         format!(
@@ -1101,7 +1309,19 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
     }
 
     let mut summaries: Vec<(usize, String)> = Vec::with_capacity(cfg_paths.len());
-    let gdal = if fast { None } else { Some(Gdal::detect()?) };
+    // Cached preflight (no spawns on a hit); also tells which datums have a grid transform.
+    let work = by_db.values().next().map(|v| v[0].cfg.work_dir()).unwrap_or_default();
+    let gdal_res = Gdal::detect_cached(&work);
+    let unsupported: Vec<Datum> = match &gdal_res {
+        Ok(g) => g.unsupported_datums(),
+        Err(e) => {
+            tracing::warn!("GDAL preflight unavailable for the datum filter, regional datums excluded: {e:#}");
+            Datum::REGIONAL.to_vec()
+        }
+    };
+    let fp_gdal: Option<Gdal> = gdal_res.as_ref().ok().cloned();
+    let gdal = if fast { None } else { Some(gdal_res?) };
+    let pool = remote_pool()?;
 
     for (_db_path, mut items) in by_db {
         let mut ub = items[0].aoi.bbox;
@@ -1116,6 +1336,8 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
         }
         let cat = histopo_catalog::Catalog::open(&ref_layout.catalog_db())?;
         let union_candidates = cat.query_bbox(&ub)?;
+        // True (NAD83) footprints of every candidate: one batched transform per map datum.
+        let fps = fp_gdal.as_ref().map(|g| histopo_core::TrueFootprints::compute(g, &union_candidates)).unwrap_or_default();
         let mut store = histopo_core::content::ContentStore::load_titles(&ref_layout);
         let cache_path = ref_layout.catalog_dir().join("woodland.json");
         let mut woodland: HashMap<u64, f64> = read_json(&cache_path).unwrap_or_default();
@@ -1127,6 +1349,7 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
             .collect();
 
         for (it, cands) in items.iter_mut().zip(per_block_cands.iter()) {
+            it.ov.set_datum_filter(unsupported.clone());
             for id in store.excluded.keys() {
                 if cands.iter().any(|c| c.scan_id == *id) {
                     it.ov.blacklist.push(*id);
@@ -1137,7 +1360,7 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
         let mut built: Vec<(Plan, histopo_select::CoverageReport)> = items
             .par_iter()
             .zip(per_block_cands.par_iter())
-            .map(|(it, cands)| histopo_select::build_plan_with(&it.cfg, &it.aoi, cands, &it.ov, &woodland))
+            .map(|(it, cands)| histopo_select::build_plan_fp(&it.cfg, &it.aoi, cands, &it.ov, &woodland, &fps))
             .collect::<Result<_>>()?;
 
         if let Some(gdal) = &gdal {
@@ -1154,14 +1377,9 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
             if !todo_map.is_empty() {
                 let todo: Vec<histopo_core::Sheet> = todo_map.into_values().collect();
                 let tmp = ref_layout.reports_dir().join("tmp_batch_woodland");
-                let measured: Vec<(u64, Result<f64>)> = todo
-                    .par_iter()
-                    .map(|s| {
-                        let local = ref_layout.existing_download_path(s.scan_id);
-                        let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
-                        (s.scan_id, histopo_clip::woodland_share(gdal, &src, &tmp))
-                    })
-                    .collect();
+                let measured: Vec<(u64, Result<f64>)> = pool.install(|| {
+                    todo.par_iter().map(|s| (s.scan_id, histopo_clip::woodland_share(gdal, &probe_source(&ref_layout, s), &tmp))).collect()
+                });
                 for (id, r) in measured {
                     if let Ok(v) = r {
                         woodland.insert(id, v);
@@ -1172,7 +1390,7 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
                 built = items
                     .par_iter()
                     .zip(per_block_cands.par_iter())
-                    .map(|(it, cands)| histopo_select::build_plan_with(&it.cfg, &it.aoi, cands, &it.ov, &woodland))
+                    .map(|(it, cands)| histopo_select::build_plan_fp(&it.cfg, &it.aoi, cands, &it.ov, &woodland, &fps))
                     .collect::<Result<_>>()?;
             }
 
@@ -1184,7 +1402,7 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
                         let mut todo_titles: BTreeMap<u64, histopo_core::Sheet> = BTreeMap::new();
                         for (plan, _) in &built {
                             for s in plan.sheets.values() {
-                                if store.title(s.scan_id).is_none() && !tried.contains(&s.scan_id) {
+                                if store.title(s.scan_id).is_none() && !tried.contains(&s.scan_id) && !geopdf_unfetched(&ref_layout, s) {
                                     todo_titles.entry(s.scan_id).or_insert_with(|| s.clone());
                                 }
                             }
@@ -1193,14 +1411,11 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
                             break;
                         }
                         let todo: Vec<histopo_core::Sheet> = todo_titles.into_values().collect();
-                        let res: Vec<(u64, String, Result<histopo_core::content::TitleCheck>)> = todo
-                            .par_iter()
-                            .map(|s| {
-                                let local = ref_layout.existing_download_path(s.scan_id);
-                                let src = if local.is_file() { local.display().to_string() } else { s.geotiff_url.clone() };
-                                (s.scan_id, s.map_name.clone(), histopo_core::content::title_check(gdal, &ocr, &src, &s.map_name, &tmp))
-                            })
-                            .collect();
+                        let res: Vec<(u64, String, Result<histopo_core::content::TitleCheck>)> = pool.install(|| {
+                            todo.par_iter()
+                                .map(|s| (s.scan_id, s.map_name.clone(), histopo_core::content::title_check(gdal, &ocr, &probe_source(&ref_layout, s), &s.map_name, &tmp)))
+                                .collect()
+                        });
                         let mut excluded_now: HashSet<u64> = HashSet::new();
                         for (id, name, r) in res {
                             tried.insert(id);
@@ -1228,7 +1443,7 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
                         built = items
                             .par_iter()
                             .zip(per_block_cands.par_iter())
-                            .map(|(it, cands)| histopo_select::build_plan_with(&it.cfg, &it.aoi, cands, &it.ov, &woodland))
+                            .map(|(it, cands)| histopo_select::build_plan_fp(&it.cfg, &it.aoi, cands, &it.ov, &woodland, &fps))
                             .collect::<Result<_>>()?;
                     }
                     let _ = std::fs::remove_dir_all(&tmp);
@@ -1242,6 +1457,11 @@ fn plan_blocks(blocks: &[PathBuf], blocks_file: Option<&std::path::Path>, fast: 
             .zip(built.par_iter())
             .map(|((it, cands), (plan, cov))| {
                 let pub_n = write_plan_outputs(&it.cfg, &it.layout, plan, cov, cands, pdf)?;
+                if fast {
+                    let _ = std::fs::remove_file(it.layout.report("plan_input"));
+                } else {
+                    write_plan_input(&it.cfg, &it.layout, plan, &[], &unsupported)?;
+                }
                 Ok((
                     it.idx,
                     format!(
@@ -1403,10 +1623,17 @@ fn duplicate_check(ctx: &mut Ctx) -> Result<DupReport> {
     Ok(rep)
 }
 
-fn fetch_jobs(layout: &Layout, plan: &Plan, need: &[u64]) -> Vec<histopo_fetch::FetchJob> {
+/// Download jobs for `need`. GeoPDF-only scans ("Unregistered") carry the GDAL handle and DPI that
+/// turn the PDF into the GeoTIFF clip reads.
+fn fetch_jobs(layout: &Layout, plan: &Plan, need: &[u64], pdf: Option<(&Gdal, u32)>) -> Vec<histopo_fetch::FetchJob> {
     need.iter()
         .filter_map(|id| plan.sheets.get(id))
-        .map(|s| histopo_fetch::FetchJob { scan_id: s.scan_id, url: s.geotiff_url.clone(), dest: layout.download_path(s.scan_id) })
+        .map(|s| histopo_fetch::FetchJob {
+            scan_id: s.scan_id,
+            url: s.geotiff_url.clone(),
+            dest: layout.download_path(s.scan_id),
+            geopdf: s.is_geopdf().then(|| pdf.map(|(g, dpi)| histopo_fetch::GeoPdf { gdal: g.clone(), dpi, bounds: Some((s.bounds, s.catalog_datum())) })).flatten(),
+        })
         .collect()
 }
 
@@ -1428,7 +1655,7 @@ fn stage_fetch_clip(ctx: &mut Ctx, resume: bool) -> Result<((usize, String, f64)
     let (cfg, layout) = (ctx.cfg.clone(), ctx.layout.clone());
     let gdal = ctx.gdal()?;
     let need = histopo_clip::needs_source(&cfg, &layout, &plan, &ov, resume);
-    let jobs = fetch_jobs(&layout, &plan, &need);
+    let jobs = fetch_jobs(&layout, &plan, &need, Some((gdal, cfg.fetch.pdf_dpi)));
     std::fs::create_dir_all(layout.downloads_dir())?;
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1465,11 +1692,13 @@ fn stage_fetch_clip(ctx: &mut Ctx, resume: bool) -> Result<((usize, String, f64)
 fn stage_fetch(ctx: &mut Ctx, resume: bool) -> Result<(usize, String)> {
     let plan = ctx.plan()?;
     let ov = ctx.overrides()?;
+    let need_pdf = histopo_clip::needs_source(&ctx.cfg, &ctx.layout, &plan, &ov, resume).iter().any(|id| plan.sheets.get(id).is_some_and(|s| s.is_geopdf()));
+    let gdal = if need_pdf { Some(ctx.gdal()?.clone()) } else { None };
     let (cfg, layout) = (&ctx.cfg, &ctx.layout);
     let mut q = Quarantine::load(layout);
     q.clear_stage("fetch");
     let need = histopo_clip::needs_source(cfg, layout, &plan, &ov, resume);
-    let jobs = fetch_jobs(layout, &plan, &need);
+    let jobs = fetch_jobs(layout, &plan, &need, gdal.as_ref().map(|g| (g, cfg.fetch.pdf_dpi)));
     std::fs::create_dir_all(layout.downloads_dir())?;
     let r = histopo_fetch::fetch_all(jobs, &cfg.fetch);
     for o in r.outcomes.iter().filter(|o| !o.ok) {
@@ -1481,4 +1710,103 @@ fn stage_fetch(ctx: &mut Ctx, resume: bool) -> Result<(usize, String)> {
         tracing::warn!("fetch PDF report not written: {e:#}");
     }
     Ok((0, fetch_note(&r))) // failures are counted via quarantine
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn cfg(work: &std::path::Path, zoom: Option<u8>) -> Config {
+        let mut band = serde_json::json!({"name": "24k", "scales": [24000]});
+        if let Some(z) = zoom {
+            band["zoom"] = z.into();
+        }
+        serde_json::from_value(serde_json::json!({
+            "work_dir": work.to_str().unwrap(),
+            "aoi": {"name": "t", "geoid": "1"},
+            "bands": [band],
+            "epochs": [{"name": "latest", "rule": "latest"}]
+        }))
+        .unwrap()
+    }
+
+    fn empty_plan() -> Plan {
+        Plan { fill_regions: Default::default(), aoi_name: "t".into(), created: String::new(), sheets: BTreeMap::new(), sheet_band: BTreeMap::new(), layers: vec![] }
+    }
+
+    #[test]
+    fn plan_hash_tracks_config_overrides_excludes_and_datum_filter() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path(), None);
+        let l = Layout::from_config(&c);
+        std::fs::create_dir_all(l.aoi_dir()).unwrap();
+        let p = empty_plan();
+        let base = plan_input_hash(&c, &l, &p, &[], &[]);
+        assert_eq!(base, plan_input_hash(&c, &l, &p, &[], &[]));
+        assert_eq!(base, plan_input_hash(&cfg(d.path(), Some(16)), &l, &p, &[], &[]), "a pinned zoom does not change the selection");
+        assert_ne!(base, plan_input_hash(&c, &l, &p, &[7], &[]), "clip exclusions");
+        assert_ne!(base, plan_input_hash(&c, &l, &p, &[], &[Datum::OldHawaiian]), "datum filter");
+        std::fs::write(l.overrides(), "blacklist = [5]\n").unwrap();
+        assert_ne!(base, plan_input_hash(&c, &l, &p, &[], &[]), "overrides.toml");
+    }
+
+    #[test]
+    fn run_resume_skips_a_current_plan_and_replans_after_any_input_change() {
+        let d = tempfile::tempdir().unwrap();
+        let c = cfg(d.path(), None);
+        let layout = Layout::from_config(&c);
+        std::fs::create_dir_all(layout.reports_dir()).unwrap();
+        let mut ctx = Ctx { cfg: c.clone(), layout: layout.clone(), gdal: Some(Gdal::with_proj_data(None)), clip_excluded: vec![], clip_datum_excluded: vec![] };
+        assert!(!plan_is_current(&mut ctx), "no plan yet");
+        let plan = empty_plan();
+        write_json(&layout.plan_json(), &plan).unwrap();
+        assert!(!plan_is_current(&mut ctx), "plan without a stored input hash (e.g. a fast plan)");
+        write_plan_input(&c, &layout, &plan, &[], &unsupported_datums(&mut ctx)).unwrap();
+        assert!(plan_is_current(&mut ctx));
+        ctx.clip_excluded.push(9);
+        assert!(!plan_is_current(&mut ctx), "a clip exclusion forces a re-plan");
+        ctx.clip_excluded.clear();
+        ctx.clip_datum_excluded.push(Datum::PuertoRico);
+        assert!(!plan_is_current(&mut ctx));
+        ctx.clip_datum_excluded.clear();
+        std::fs::write(layout.overrides(), "blacklist = [1]\n").unwrap();
+        assert!(!plan_is_current(&mut ctx), "overrides changed");
+    }
+
+    #[test]
+    fn probes_read_the_verified_local_copy_only() {
+        let d = tempfile::tempdir().unwrap();
+        let layout = Layout::new(d.path(), "t");
+        std::fs::create_dir_all(layout.downloads_dir().join(".verified")).unwrap();
+        let sheet = histopo_core::Sheet {
+            scan_id: 5,
+            map_name: "m".into(),
+            state: "HI".into(),
+            scale: 24000,
+            bounds: histopo_core::Bounds { west: 0.0, south: 0.0, east: 1.0, north: 1.0 },
+            date_on_map: Some(1950),
+            imprint_year: None,
+            datum: "NAD27".into(),
+            projection: String::new(),
+            print_release: String::new(),
+            publishers: String::new(),
+            grid_size: String::new(),
+            geotiff_url: "https://example.invalid/5.tif".into(),
+            variations: String::new(),
+        };
+        assert_eq!(probe_source(&layout, &sheet), sheet.geotiff_url, "not cached: remote");
+        std::fs::write(layout.download_path(5), b"II*\0abcd").unwrap();
+        assert_eq!(probe_source(&layout, &sheet), sheet.geotiff_url, "file without verified marker: still remote");
+        std::fs::write(layout.downloads_dir().join(".verified/5.tif.len"), "8").unwrap();
+        assert_eq!(probe_source(&layout, &sheet), layout.download_path(5).display().to_string());
+        std::fs::write(layout.downloads_dir().join(".verified/5.tif.len"), "9").unwrap();
+        assert_eq!(probe_source(&layout, &sheet), sheet.geotiff_url, "size mismatch: remote");
+    }
+
+    #[test]
+    fn remote_pool_is_bounded_independent_of_cpu_count() {
+        let p = remote_pool().unwrap();
+        assert_eq!(p.current_num_threads(), 16);
+    }
 }

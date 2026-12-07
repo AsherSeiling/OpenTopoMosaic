@@ -77,3 +77,15 @@ Use small backoff in tests: also expose
 sends one message per finished job. With a `Backlog(n)`, a job takes a slot before starting and the
 consumer calls `Backlog::release()` once per message, so at most n finished files wait on disk.
 Test: 7 jobs (1 404), backlog 2 → 7 messages, never >2 pending files.
+
+## GeoPDF jobs (`FetchJob.geopdf = Some(GeoPdf { gdal, dpi, bounds })`)
+Scans without a published GeoTIFF: `url` is the GeoPDF. The job downloads `<dest stem>.pdf` (resumable,
+`%PDF` magic, Content-Length check, `.verified/<id>.pdf.len`), then `rasterize_geopdf` runs
+`gdal_translate -oo DPI=<fetch.pdf_dpi, default 600> -co TILED COMPRESS=ZSTD PREDICTOR=2` into `dest`
+(`<id>.tif`, so `clip` reads it like any scan; 600 DPI = 1.016 m/px at 1:24,000, ~140 MB, ~8 s, ~1 GB RSS in
+clip). `.verified/<id>.tif.src` = `geopdf@<dpi>`: a raster of another DPI is rebuilt from the cached PDF; a
+matching one is skipped with no network. A PDF without registration is georeferenced from its printed neatline
+and the catalog bounds (`core::selfgeoref`; needs `bounds`, else the job fails). `clip` deletes the PDF with the
+raster unless `keep_downloads`.
+- Tests (`tests/geopdf.rs`, local server): download+rasterise keeps the georeferencing, skip/rebuild by DPI, non-PDF
+  rejected, unregistered PDF georeferenced within 1 px; `#[ignore]` network test for Mahukona 349533.

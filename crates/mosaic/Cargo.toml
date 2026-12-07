@@ -16,7 +16,6 @@ rusqlite.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 jpeg-encoder.workspace = true
-jpeg-decoder.workspace = true
 flate2.workspace = true
 zstd.workspace = true
 

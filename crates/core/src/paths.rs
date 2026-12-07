@@ -94,6 +94,16 @@ impl Layout {
         let legacy = self.legacy_downloads_dir().join(format!("{scan_id}.tif"));
         if legacy.exists() { legacy } else { shared }
     }
+    /// The cached raw scan when it is a complete, verified download (its `.verified/<id>.tif.len`
+    /// marker, written by `fetch`, matches the file size). Probes read these locally instead of
+    /// over /vsicurl/.
+    pub fn verified_download_path(&self, scan_id: u64) -> Option<PathBuf> {
+        let p = self.existing_download_path(scan_id);
+        let len = std::fs::metadata(&p).ok().filter(|m| m.is_file())?.len();
+        let marker = p.parent()?.join(".verified").join(format!("{}.len", p.file_name()?.to_str()?));
+        let v: u64 = std::fs::read_to_string(marker).ok()?.trim().parse().ok()?;
+        (v == len).then_some(p)
+    }
     pub fn clipped_dir(&self, band: &str) -> PathBuf {
         self.aoi_dir().join("clipped").join(band)
     }

@@ -11,8 +11,10 @@ This guide covers everything needed to install dependencies, compile **OpenTopoM
 Install [Homebrew](https://brew.sh), then install GDAL, PROJ, and optional OCR:
 
 ```bash
-brew install gdal proj tesseract
+brew install gdal proj jpeg-turbo tesseract
 ```
+
+`jpeg-turbo` (libjpeg-turbo with `libturbojpeg`) is a required build/runtime dependency: the pipeline decodes raw JPEG-in-TIFF scans and COG tiles through it so pixels are bit-identical to GDAL's decode. The core crate's `build.rs` links the Homebrew keg (`/opt/homebrew/opt/jpeg-turbo`, the same library GDAL uses), else `pkg-config libturbojpeg`; set `HISTOPO_TURBOJPEG_DIR=<prefix>` to override.
 
 Download the **NOAA NADCON5** datum-shift grids required for NAD27 → NAD83 accuracy:
 
@@ -27,7 +29,7 @@ projsync --all
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential pkg-config gdal-bin proj-bin proj-data python3 tesseract-ocr curl
+sudo apt-get install -y build-essential pkg-config libturbojpeg0-dev gdal-bin proj-bin proj-data python3 tesseract-ocr curl
 ```
 
 Fetch the NADCON5 grids (if not already packaged in `/usr/share/proj`):
