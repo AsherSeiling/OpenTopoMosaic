@@ -251,6 +251,53 @@
     #prog-bar { width: 0; height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s, background 0.2s; }
     #prog-bar.ok { background: var(--good); }
     #prog-bar.err { background: var(--bad); }
+    #prog-bar.warn { background: var(--warn); }
+    #prog-bar.cancel { background: var(--text-3); }
+    .progress.indet #prog-bar { width: 100% !important; background: repeating-linear-gradient(115deg, var(--accent) 0 10px, rgba(56, 189, 248, 0.35) 10px 20px); background-size: 28px 100%; animation: prog-slide 0.9s linear infinite; }
+    @keyframes prog-slide { to { background-position: 28px 0; } }
+    @keyframes prog-spin { to { transform: rotate(360deg); } }
+    .run-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); min-width: 0; }
+    .run-title { font-size: var(--fs-md); font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .run-state { flex: none; }
+    .run-state.ok { color: var(--good); border-color: rgba(52, 211, 153, 0.4); background: var(--good-bg); }
+    .run-state.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.4); background: var(--warn-bg); }
+    .run-state.bad { color: var(--bad); border-color: rgba(248, 113, 113, 0.4); background: var(--bad-bg); }
+    #prog-label { color: var(--text); }
+    .run-sub { color: var(--text-3); }
+    .stepper { display: flex; gap: 2px; list-style: none; margin: var(--s1) 0 0; padding: 0; }
+    .stepper li { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 2px; position: relative; text-align: center; font-size: 10px; line-height: 1.25; color: var(--text-3); }
+    .stepper li::before { content: ""; position: absolute; top: 9px; left: -50%; width: 100%; height: 2px; background: var(--line-strong); z-index: 0; }
+    .stepper li:first-child::before { display: none; }
+    .stepper li.done::before, .stepper li.active::before, .stepper li.failed::before { background: var(--good); }
+    .stepper li.skipped::before { background: var(--line-strong); }
+    .st-dot { position: relative; z-index: 1; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; background: var(--bg-0); border: 2px solid var(--line-strong); color: var(--text-3); box-sizing: border-box; }
+    .st-dot .ic { width: 11px; height: 11px; stroke-width: 2.4; }
+    .stepper li.done .st-dot { background: var(--good); border-color: var(--good); color: var(--bg-0); }
+    .stepper li.active .st-dot { border-color: var(--accent); border-top-color: transparent; animation: prog-spin 0.9s linear infinite; }
+    .stepper li.active { color: var(--text); font-weight: 600; }
+    .stepper li.failed .st-dot { background: var(--bad); border-color: var(--bad); color: var(--bg-0); }
+    .stepper li.failed { color: var(--bad); }
+    .stepper li.skipped .st-dot { border-style: dashed; }
+    .st-count { font-variant-numeric: tabular-nums; font-weight: 500; color: var(--accent); white-space: nowrap; }
+    .st-name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .run-blocks { display: flex; flex-direction: column; gap: var(--s1); padding: var(--s2); background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r2); font-size: var(--fs-xs); color: var(--text-2); font-variant-numeric: tabular-nums; }
+    .run-blocks .progress-track { height: 4px; }
+    #run-blocks-bar { height: 100%; width: 0; background: var(--accent); border-radius: 999px; transition: width 0.25s; }
+    .run-summary { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s2) var(--s3); font-size: var(--fs-sm); line-height: 1.45; color: var(--text-2); background: var(--bg-0); border: 1px solid var(--line); border-left-width: 3px; border-radius: var(--r2); }
+    .run-summary.ok { border-left-color: var(--good); }
+    .run-summary.warn { border-left-color: var(--warn); }
+    .run-summary.bad { border-left-color: var(--bad); }
+    .run-summary.cancel { border-left-color: var(--text-3); }
+    .run-summary strong { color: var(--text); }
+    .run-summary .row { display: flex; gap: var(--s2); flex-wrap: wrap; }
+    details.run-log summary { cursor: pointer; font-size: var(--fs-xs); color: var(--text-3); user-select: none; }
+    details.run-log[open] summary { margin-bottom: var(--s1); }
+    details.run-log .cli-pre { max-height: 160px; }
+    @media (prefers-reduced-motion: reduce) {
+      .progress.indet #prog-bar { animation: none; }
+      .stepper li.active .st-dot { animation: none; border-top-color: var(--accent); }
+      #prog-bar, #run-blocks-bar { transition: none; }
+    }
     #status-msg { min-height: 0; font-size: var(--fs-xs); color: var(--good); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #status-msg.err { color: var(--bad); }
     #status-msg:empty { display: none; }
@@ -744,10 +791,19 @@
         <div id="st-years">Select an area to inspect editions.</div>
         <div id="st-time-detail"></div>
       </div>
-      <div class="progress" id="prog-wrap" hidden>
+      <div class="progress" id="prog-wrap" hidden aria-live="off">
+        <div class="run-head"><span class="run-title" id="run-title">Job</span><span class="badge run-state" id="run-state">Running</span></div>
         <div class="progress-meta"><span id="prog-label">Starting…</span><span id="prog-pct">0%</span></div>
-        <div class="progress-track"><div id="prog-bar"></div></div>
-        <button id="btn-view-log" class="btn btn-ghost btn-sm" style="align-self:flex-start"><svg class="ic"><use href="#i-terminal"/></svg>View live log</button>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="prog-track"><div id="prog-bar"></div></div>
+        <div class="progress-meta run-sub"><span id="run-elapsed">Elapsed 0:00</span><span id="run-eta"></span></div>
+        <ol class="stepper" id="run-stepper" aria-label="Build steps"></ol>
+        <div class="run-blocks" id="run-blocks" hidden>
+          <div id="run-blocks-text"></div>
+          <div class="progress-track"><div id="run-blocks-bar"></div></div>
+        </div>
+        <div class="run-summary" id="run-summary" hidden></div>
+        <details class="run-log" id="run-log"><summary>Show log</summary><pre class="cli-pre" id="run-log-pre"></pre></details>
+        <button id="btn-view-log" class="btn btn-ghost btn-sm" style="align-self:flex-start"><svg class="ic"><use href="#i-terminal"/></svg>View full log</button>
       </div>
       <div id="status-msg" role="status"></div>
       <div class="actions">
@@ -1749,6 +1805,142 @@
       ["btn-plan", "btn-run", "btn-clean"].forEach(id => { $(id).disabled = on; });
     }
 
+    /* ---------- Run progress panel ---------- */
+    const fmtClock = (sec) => {
+      sec = Math.max(0, Math.round(sec || 0));
+      const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), r = sec % 60;
+      return h ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+    };
+    const fmtLeft = (sec) => {
+      if (sec == null) return "";
+      if (sec < 45) return "<1 min left";
+      const mins = Math.round(sec / 60);
+      if (mins < 60) return `~${mins} min left`;
+      const h = Math.floor(mins / 60), m = mins % 60;
+      return `~${h} h ${m} min left`;
+    };
+    const STATE_UI = {
+      running:   { text: "Running", cls: "" },
+      done:      { text: "Finished", cls: "ok" },
+      warning:   { text: "Finished with notes", cls: "warn" },
+      failed:    { text: "Failed", cls: "bad" },
+      cancelled: { text: "Cancelled", cls: "" },
+    };
+    function stepperIcon(st) {
+      if (st === "done") return '<svg class="ic"><use href="#i-check"/></svg>';
+      if (st === "failed") return '<svg class="ic"><use href="#i-x"/></svg>';
+      if (st === "skipped") return "";
+      return "";
+    }
+    function renderStepper(stages) {
+      const ol = $("run-stepper");
+      ol.hidden = !stages || stages.length < 2;
+      const sig = JSON.stringify(stages);
+      if (ol.dataset.sig === sig) return;
+      ol.dataset.sig = sig;
+      ol.innerHTML = (stages || []).map(e => {
+        const count = e.total ? `${e.done}/${e.total}` : "";
+        const aria = `${e.label}: ${e.state}${count ? ", " + count : ""}`;
+        return `<li class="${e.state}" aria-label="${aria}" title="${aria}"><span class="st-dot">${stepperIcon(e.state)}</span>` +
+          `<span class="st-name">${e.label}</span>${e.state === "active" && count ? `<span class="st-count">${count}</span>` : ""}</li>`;
+      }).join("");
+    }
+    function summaryHtml(p, st) {
+      const bl = p.blocks;
+      const scope = bl ? `${bl.done} of ${bl.total || "?"} blocks` : "";
+      if (p.state === "done") {
+        return { cls: "ok", html: `<div><strong>Finished cleanly.</strong> ${scope ? scope + " built. " : ""}Took ${fmtClock(p.elapsed_s)}.${p.warnings ? ` ${p.warnings} warning line(s) in the log.` : ""}</div>`, review: true };
+      }
+      if (p.state === "warning") {
+        return { cls: "warn", html: `<div><strong>Finished, with sheets that need a look.</strong> ${scope ? scope + " built. " : ""}Exit code 1 means the mosaic was built, but some scans were quarantined or failed quality checks. Open Review to see which ones and accept or exclude them.</div>`, review: true };
+      }
+      if (p.state === "cancelled") {
+        return { cls: "cancel", html: "<div><strong>Stopped.</strong> The job was cancelled. Finished work is kept, so a resumed build continues where it left off.</div>", review: false };
+      }
+      const last = (st.lines || []).filter(l => l.trim()).slice(-1)[0] || "";
+      return { cls: "bad", html: `<div><strong>The job failed</strong> (exit code ${st.exit_code}).${bl && bl.failed ? ` ${bl.failed} block(s) failed.` : ""} Check the log below for the cause.</div>${last ? `<div class="field-hint">${last.replace(/[<&]/g, c => ({ "<": "&lt;", "&": "&amp;" }[c])).slice(0, 200)}</div>` : ""}`, review: false };
+    }
+    function renderProgress(st) {
+      const p = st.progress;
+      const wrap = $("prog-wrap");
+      wrap.hidden = false;
+      const running = st.status === "running";
+      const ui = STATE_UI[p ? p.state : (running ? "running" : "done")] || STATE_UI.running;
+      const pct = p ? p.pct : (st.progress_pct || 0);
+      const indet = !!(p && p.indeterminate && running);
+      wrap.classList.toggle("indet", indet);
+      $("run-title").textContent = (p && p.title) || "Job";
+      const badge = $("run-state");
+      badge.textContent = ui.text;
+      badge.className = "badge run-state " + ui.cls;
+      $("prog-label").textContent = p ? (p.current_detail || (running ? "Working…" : ui.text)) : (st.progress_label || st.status);
+      $("prog-label").title = $("prog-label").textContent;
+      $("prog-pct").textContent = indet ? "" : `${Math.floor(pct)}%`;
+      $("prog-bar").style.width = `${pct}%`;
+      $("prog-track").setAttribute("aria-valuenow", String(Math.floor(pct)));
+      $("prog-bar").className = running ? "" : (p && p.state === "done" ? "ok" : p && p.state === "warning" ? "warn" : p && p.state === "cancelled" ? "cancel" : "err");
+      const started = st.started_at;
+      const elapsed = p ? p.elapsed_s : 0;
+      $("run-elapsed").textContent = `Elapsed ${fmtClock(running && started ? Date.now() / 1000 - started : elapsed)}`;
+      $("run-eta").textContent = running ? (p && p.eta_s != null ? fmtLeft(p.eta_s) : "estimating…") : "";
+      renderStepper(p ? p.stages : []);
+      const bl = p && p.blocks;
+      $("run-blocks").hidden = !bl;
+      if (bl) {
+        $("run-blocks-text").textContent = `Blocks ${bl.done} of ${bl.total || "?"} done` + (bl.cells_total ? ` · ${bl.cells_done} / ${bl.cells_total} quads` : "") + (bl.failed ? ` · ${bl.failed} failed` : "");
+        $("run-blocks-bar").style.width = bl.total ? `${Math.min(100, 100 * bl.done / bl.total)}%` : "0%";
+      }
+      const sum = $("run-summary");
+      if (!running && p) {
+        const r = summaryHtml(p, st);
+        sum.className = "run-summary " + r.cls;
+        sum.innerHTML = r.html + `<div class="row">${r.review ? '<button class="btn btn-sm btn-primary" id="run-go-review">Open Review</button>' : ""}<button class="btn btn-sm btn-ghost" id="run-dismiss">Dismiss</button></div>`;
+        sum.hidden = false;
+        if (r.review) $("run-go-review").onclick = () => goStep("review");
+        $("run-dismiss").onclick = () => { wrap.hidden = true; };
+        if (p.state === "failed") $("run-log").open = true;
+      } else {
+        sum.hidden = true;
+      }
+      const lines = st.lines || [];
+      const text = `[${st.status}] ${st.cmd}\n` + lines.slice(-40).join("\n");
+      const pre = $("cli-out");
+      pre.textContent = text;
+      pre.scrollTop = pre.scrollHeight;
+      if ($("run-log").open) {
+        const lp = $("run-log-pre");
+        const stick = lp.scrollTop + lp.clientHeight >= lp.scrollHeight - 24;
+        lp.textContent = lines.slice(-200).join("\n");
+        if (stick) lp.scrollTop = lp.scrollHeight;
+      }
+    }
+    $("run-log").addEventListener("toggle", () => { if ($("run-log").open && state.lastStatus) renderProgress(state.lastStatus); });
+
+    function startPolling() {
+      if (state.pollTimer) clearInterval(state.pollTimer);
+      let busy = false;
+      const tick = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const st = await api("/api/run/status");
+          if (!st || st.error || st.network) return;
+          state.lastStatus = st;
+          renderProgress(st);
+          if (st.status !== "running") {
+            clearInterval(state.pollTimer);
+            state.pollTimer = null;
+            setRunning(false);
+            const p = st.progress;
+            setStatus(p && p.state === "cancelled" ? "Job cancelled" : `Finished (${st.status}, exit ${st.exit_code})`, st.exit_code === 2);
+            refreshOutputs();
+          }
+        } finally { busy = false; }
+      };
+      state.pollTimer = setInterval(tick, 1000);
+      tick();
+    }
+
     async function launch(baseMode, saveFirst = true) {
       let mode = baseMode;
       if (baseMode === "plan" || baseMode === "run") {
@@ -1766,26 +1958,11 @@
       setStatus(`Started: ${res.message}`);
       setRunning(true);
       $("prog-wrap").hidden = false;
+      $("run-summary").hidden = true;
+      $("run-stepper").dataset.sig = "";
       $("prog-bar").className = "";
       showCli();
-      const pre = $("cli-out");
-      if (state.pollTimer) clearInterval(state.pollTimer);
-      state.pollTimer = setInterval(async () => {
-        const st = await api("/api/run/status");
-        if (!st || st.error || st.network) return;
-        $("prog-bar").style.width = `${st.progress_pct || 0}%`;
-        $("prog-pct").textContent = `${st.progress_pct || 0}%`;
-        $("prog-label").textContent = st.progress_label || st.status;
-        pre.textContent = `[${st.status}] ${st.cmd}\n` + (st.lines || []).slice(-40).join("\n");
-        pre.scrollTop = pre.scrollHeight;
-        if (st.status !== "running") {
-          clearInterval(state.pollTimer);
-          setRunning(false);
-          $("prog-bar").className = st.exit_code === 0 ? "ok" : (st.exit_code === 2 ? "err" : "");
-          setStatus(`Finished (${st.status}, exit ${st.exit_code})`, st.exit_code === 2);
-          refreshOutputs();
-        }
-      }, 1000);
+      startPolling();
     }
     $("btn-plan").onclick = () => launch("plan", true);
     $("btn-run").onclick = () => launch("run", true);
@@ -1803,6 +1980,9 @@
 
     /* ---------- Init ---------- */
     (async () => {
+      api("/api/run/status").then(st => {
+        if (st && st.status === "running") { setRunning(true); showCli(); startPolling(); }
+      });
       syncRulePanels();
       syncRunButtonLabels();
       syncBboxInputs();

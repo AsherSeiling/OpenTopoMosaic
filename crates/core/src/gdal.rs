@@ -3,9 +3,10 @@
 //! PROJ_ONLY_BEST_DEFAULT=YES so a missing grid is an error, never a silent
 //! ballpark NAD27->NAD83 transform.
 
+use crate::Datum;
 use anyhow::{anyhow, bail, Context, Result};
 use std::path::{Path, PathBuf};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -32,12 +33,68 @@ pub fn tool_stats_delta(before: &BTreeMap<String, (u64, f64)>, after: &BTreeMap<
 /// Grid needed for NAD27 -> NAD83 in CONUS (PROJ's preferred operation).
 pub const NADCON_GRID: &str = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
 
+/// One regional datum -> NAD83 check: a reference point transformed to EPSG:4326 through the
+/// grid PROJ selects for it (NADCON5 and friends), plus the grid files to fingerprint.
+struct RegionalCheck {
+    datum: Datum,
+    /// (lon, lat) in the datum itself.
+    input: (f64, f64),
+    /// Expected (lon, lat) in WGS 84 with the grid applied (verified against `projinfo`/`cs2cs`).
+    expect: (f64, f64),
+    grids: &'static [&'static str],
+}
+
+const REGIONAL_CHECKS: [RegionalCheck; 4] = [
+    RegionalCheck {
+        datum: Datum::OldHawaiian,
+        input: (-155.5, 19.7),
+        expect: (-155.4972149087, 19.6969653651663),
+        grids: &["us_noaa_nadcon5_ohd_nad83_1986_hawaii.tif"],
+    },
+    RegionalCheck {
+        datum: Datum::PuertoRico,
+        input: (-66.1, 18.2),
+        expect: (-66.0996135641066, 18.1980213672942),
+        grids: &["us_noaa_prvi.tif", "us_noaa_nadcon5_pr40_nad83_1986_prvi.tif"],
+    },
+    RegionalCheck {
+        datum: Datum::Guam1963,
+        input: (144.75, 13.45),
+        expect: (144.752421081906, 13.4514315826788),
+        grids: &["us_noaa_nadcon5_gu63_nad83_1993_guamcnmi.tif"],
+    },
+    RegionalCheck {
+        datum: Datum::AmericanSamoa1962,
+        input: (-170.7, -14.3),
+        expect: (-170.701216581522, -14.2950465187463),
+        grids: &["us_noaa_nadcon5_as62_nad83_1993_as.tif"],
+    },
+];
+
 #[derive(Debug, Clone)]
 pub struct Gdal {
     env: Vec<(String, String)>,
     /// Directory of the GDAL tools; None = resolve on PATH.
     bin: Option<PathBuf>,
+    /// Regional datums whose grid transform was verified by `probe_regional` (NAD27/NAD83 are
+    /// always required by `preflight`).
+    regional: BTreeSet<Datum>,
 }
+
+/// Cached preflight outcome (`<work>/cache/preflight.json`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct PreflightCache {
+    version: u32,
+    env_gdal_bin: Option<String>,
+    env_proj_data: Option<String>,
+    bin: Option<String>,
+    proj_data: Option<String>,
+    /// "<path>=<mtime>:<size>" of each tool binary and each PROJ grid file that matters.
+    fingerprint: Vec<String>,
+    regional: Vec<Datum>,
+}
+
+const PREFLIGHT_CACHE_VERSION: u32 = 1;
 
 impl Gdal {
     /// Pick the GDAL installation and PROJ_DATA under which NAD27->NAD83 uses the grid.
@@ -66,7 +123,8 @@ impl Gdal {
                 g.bin = bin.clone();
                 match g.preflight() {
                     Ok(()) => {
-                        tracing::info!(bin = ?g.bin, proj_data = ?c, "GDAL selected");
+                        g.regional = g.probe_regional();
+                        tracing::info!(bin = ?g.bin, proj_data = ?c, datums = ?g.regional, "GDAL selected");
                         return Ok(g);
                     }
                     Err(e) => last_err = Some(e),
@@ -84,6 +142,109 @@ impl Gdal {
         self.bin.as_deref()
     }
 
+    /// `detect`, but reuse the result of an earlier preflight stored in
+    /// `<work>/cache/preflight.json` while the GDAL tool binaries and the PROJ grid files are
+    /// unchanged (saves ~7 process spawns per invocation). Any mismatch re-runs the full detection.
+    pub fn detect_cached(work_dir: &Path) -> Result<Gdal> {
+        let path = work_dir.join("cache").join("preflight.json");
+        if let Some(c) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<PreflightCache>(&t).ok()) {
+            let env_bin = std::env::var("HISTOPO_GDAL_BIN").ok();
+            let env_proj = std::env::var("PROJ_DATA").ok();
+            let bin = c.bin.as_ref().map(PathBuf::from);
+            if c.version == PREFLIGHT_CACHE_VERSION
+                && c.env_gdal_bin == env_bin
+                && c.env_proj_data == env_proj
+                && c.fingerprint == fingerprint(bin.as_deref(), c.proj_data.as_deref())
+                && !c.fingerprint.is_empty()
+            {
+                let mut g = Gdal::with_proj_data(c.proj_data.as_deref());
+                g.bin = bin;
+                g.regional = c.regional.iter().cloned().collect();
+                tracing::info!(bin = ?g.bin, datums = ?g.regional, "preflight cache hit");
+                return Ok(g);
+            }
+        }
+        let g = Gdal::detect()?;
+        let proj_data = g.env.iter().find(|(k, _)| k == "PROJ_DATA").map(|(_, v)| v.clone());
+        let cache = PreflightCache {
+            version: PREFLIGHT_CACHE_VERSION,
+            env_gdal_bin: std::env::var("HISTOPO_GDAL_BIN").ok(),
+            env_proj_data: std::env::var("PROJ_DATA").ok(),
+            bin: g.bin.as_ref().map(|b| b.display().to_string()),
+            fingerprint: fingerprint(g.bin.as_deref(), proj_data.as_deref()),
+            proj_data,
+            regional: g.regional.iter().cloned().collect(),
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(t) = serde_json::to_string_pretty(&cache) {
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            if std::fs::write(&tmp, t).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+        Ok(g)
+    }
+
+    /// True when this installation can transform `d` to NAD83/WGS 84 through a grid: NAD27/NAD83
+    /// (required by `preflight`) and every regional datum whose grid check passed. Anything else
+    /// (including `Datum::Other`) is unsupported: scans on it are quarantined / not planned.
+    pub fn supports(&self, d: &Datum) -> bool {
+        match d {
+            Datum::Nad27 | Datum::Nad83 => true,
+            Datum::Other(_) => false,
+            r => self.regional.contains(r),
+        }
+    }
+
+    /// Each regional datum with whether its grid transform is available.
+    pub fn datum_report(&self) -> Vec<(Datum, bool)> {
+        Datum::REGIONAL.iter().map(|d| (d.clone(), self.regional.contains(d))).collect()
+    }
+
+    /// Regional datums unsupported on this machine (grid missing or off-reference).
+    pub fn unsupported_datums(&self) -> Vec<Datum> {
+        Datum::REGIONAL.iter().filter(|d| !self.regional.contains(d)).cloned().collect()
+    }
+
+    /// Verify each regional datum: a reference point must land on the grid-shifted position in
+    /// WGS 84 (PROJ_ONLY_BEST_DEFAULT=YES turns a missing grid into an error; an unshifted or
+    /// off-reference result is treated as missing too). Returns the datums that pass.
+    pub fn probe_regional(&self) -> BTreeSet<Datum> {
+        std::thread::scope(|sc| {
+            let hs: Vec<_> = REGIONAL_CHECKS
+                .iter()
+                .map(|chk| sc.spawn(move || self.check_regional(chk).map(|()| chk.datum.clone())))
+                .collect();
+            hs.into_iter()
+                .zip(REGIONAL_CHECKS.iter())
+                .filter_map(|(h, chk)| match h.join() {
+                    Ok(Ok(d)) => Some(d),
+                    Ok(Err(e)) => {
+                        tracing::warn!(datum = %chk.datum.name(), "datum grid unavailable, scans on this datum are unsupported: {e:#}");
+                        None
+                    }
+                    Err(_) => None,
+                })
+                .collect()
+        })
+    }
+
+    fn check_regional(&self, chk: &RegionalCheck) -> Result<()> {
+        let epsg = chk.datum.geographic_epsg().context("regional datum has an EPSG code")?;
+        let input = format!("{} {}\n", chk.input.0, chk.input.1);
+        let out = self.run_stdin("gdaltransform", &["-s_srs", &format!("EPSG:{epsg}"), "-t_srs", "EPSG:4326", "-output_xy"], Some(&input))?;
+        let (x, y) = parse_xy(&out).ok_or_else(|| anyhow!("transform failed: {}", out.trim()))?;
+        if (x - chk.input.0).abs() < 1e-6 && (y - chk.input.1).abs() < 1e-6 {
+            bail!("returned unshifted coordinates (ballpark transform)");
+        }
+        if (x - chk.expect.0).abs() > 2e-5 || (y - chk.expect.1).abs() > 2e-5 {
+            bail!("result {x},{y} differs from the grid reference {:?}", chk.expect);
+        }
+        Ok(())
+    }
+
     pub fn with_proj_data(proj_data: Option<&str>) -> Gdal {
         let mut env = vec![
             ("PROJ_ONLY_BEST_DEFAULT".to_string(), "YES".to_string()),
@@ -95,7 +256,7 @@ impl Gdal {
         if let Some(p) = proj_data {
             env.push(("PROJ_DATA".to_string(), p.to_string()));
         }
-        Gdal { env, bin: None }
+        Gdal { env, bin: None, regional: BTreeSet::new() }
     }
 
     pub fn env(&self) -> &[(String, String)] {
@@ -195,6 +356,42 @@ impl Gdal {
     }
 }
 
+fn stat_sig(p: &Path) -> Option<String> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}={}.{:09}:{}", p.display(), t.as_secs(), t.subsec_nanos(), m.len()))
+}
+
+/// Identity of everything a preflight result depends on: the tool binaries in use and the PROJ
+/// grid files (plus proj.db) of every PROJ_DATA directory.
+fn fingerprint(bin: Option<&Path>, proj_data: Option<&str>) -> Vec<String> {
+    let mut v = Vec::new();
+    for tool in ["gdalinfo", "gdalwarp", "gdalbuildvrt", "gdal_translate", "ogr2ogr", "gdaltransform"] {
+        let exe = match bin {
+            Some(b) => Some(b.join(tool)),
+            None => which(tool),
+        };
+        match exe.and_then(|e| stat_sig(&e)) {
+            Some(sig) => v.push(sig),
+            None => v.push(format!("{tool}=missing")),
+        }
+    }
+    let dirs: Vec<PathBuf> = match proj_data {
+        Some(p) => p.split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect(),
+        None => grid_dir_candidates(bin),
+    };
+    let mut names: Vec<&str> = vec![NADCON_GRID, "proj.db"];
+    names.extend(REGIONAL_CHECKS.iter().flat_map(|c| c.grids.iter().copied()));
+    for d in dirs {
+        for n in &names {
+            if let Some(sig) = stat_sig(&d.join(n)) {
+                v.push(sig);
+            }
+        }
+    }
+    v
+}
+
 fn parse_xy(s: &str) -> Option<(f64, f64)> {
     let mut it = s.split_whitespace();
     let x = it.next()?.parse().ok()?;
@@ -267,6 +464,15 @@ fn grid_dir_candidates(bin: Option<&Path>) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn datum_support_rules() {
+        let mut g = Gdal::with_proj_data(None);
+        assert!(g.supports(&Datum::Nad27) && g.supports(&Datum::Nad83));
+        assert!(!g.supports(&Datum::OldHawaiian) && !g.supports(&Datum::Other("ASTRONOMICAL".into())));
+        g.regional.insert(Datum::OldHawaiian);
+        assert!(g.supports(&Datum::OldHawaiian) && !g.supports(&Datum::PuertoRico));
+        assert_eq!(g.unsupported_datums().len(), 3);
+    }
     #[test]
     fn xy() {
         assert_eq!(parse_xy("-85.49 36.1\n"), Some((-85.49, 36.1)));

@@ -32,6 +32,64 @@ fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     ]
 }
 
+/// Raw JPEG-in-TIFF chunk reader decoding through libjpeg-turbo, bit-exact with GDAL/libtiff
+/// (which use the same library: ISLOW DCT, fancy upsampling, RGB output). The `tiff` crate's
+/// pure-Rust JPEG decoder differs on high-contrast edges, which the colour LUT amplifies.
+pub struct JpegChunks {
+    file: File,
+    tables: Vec<u8>,
+    offsets: Vec<u64>,
+    counts: Vec<u64>,
+}
+
+impl JpegChunks {
+    /// `Ok(None)` unless the file is new-style JPEG (compression 7) with 3 samples per pixel.
+    fn detect(dec: &mut Decoder<BufReader<File>>, path: &Path) -> Result<Option<JpegChunks>> {
+        if dec.get_tag_u32(Tag::Compression).ok() != Some(7) || dec.get_tag_u32(Tag::SamplesPerPixel).ok() != Some(3) {
+            return Ok(None);
+        }
+        let tiled = dec.get_tag_u64_vec(Tag::TileOffsets).is_ok();
+        let (ot, ct) = if tiled { (Tag::TileOffsets, Tag::TileByteCounts) } else { (Tag::StripOffsets, Tag::StripByteCounts) };
+        let (Ok(offsets), Ok(counts)) = (dec.get_tag_u64_vec(ot), dec.get_tag_u64_vec(ct)) else { return Ok(None) };
+        let tables = dec.get_tag_u8_vec(Tag::JPEGTables).unwrap_or_default();
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Ok(Some(JpegChunks { file, tables, offsets, counts }))
+    }
+
+    /// Decode chunk `idx` to interleaved RGB cropped to the data window `(dw, dh)` (edge tiles are
+    /// stored padded to the full tile size).
+    pub fn decode_cropped(&self, idx: usize, dw: usize, dh: usize) -> Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        anyhow::ensure!(idx < self.offsets.len() && idx < self.counts.len(), "chunk {idx} out of range");
+        let mut raw = vec![0u8; self.counts[idx] as usize];
+        self.file.read_exact_at(&mut raw, self.offsets[idx]).context("reading JPEG chunk")?;
+        let d = crate::turbojpeg::decode(&crate::turbojpeg::splice_tables(&self.tables, &raw))?;
+        anyhow::ensure!(d.channels == 3, "JPEG chunk is not 3-component");
+        let (w, h) = (d.width, d.height);
+        if (w, h) == (dw, dh) {
+            return Ok(d.data);
+        }
+        anyhow::ensure!(w >= dw && h >= dh, "JPEG chunk {w}x{h} smaller than expected {dw}x{dh}");
+        let mut out = Vec::with_capacity(dw * dh * 3);
+        for y in 0..dh {
+            out.extend_from_slice(&d.data[y * w * 3..(y * w + dw) * 3]);
+        }
+        Ok(out)
+    }
+}
+
+/// Read one chunk as raw samples (already RGB when `jpeg` is set).
+fn read_chunk_u8(dec: &mut Decoder<BufReader<File>>, jpeg: Option<&JpegChunks>, idx: u32) -> Result<Vec<u8>> {
+    if let Some(j) = jpeg {
+        let (dw, dh) = dec.chunk_data_dimensions(idx);
+        return j.decode_cropped(idx as usize, dw as usize, dh as usize);
+    }
+    match dec.read_chunk(idx)? {
+        DecodingResult::U8(v) => Ok(v),
+        _ => bail!("non-u8 chunk"),
+    }
+}
+
 fn check_chunky(dec: &mut Decoder<BufReader<File>>) -> Result<()> {
     if let Ok(pc) = dec.get_tag_u32(Tag::PlanarConfiguration) {
         if pc != 1 {
@@ -222,6 +280,10 @@ pub fn read_band_u8(path: &Path, band_1based: usize) -> Result<(usize, usize, Ve
     let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(band_1based >= 1 && band_1based <= spp, "band {band_1based} out of range {spp}");
     check_chunky(&mut dec)?;
+    if is_ycbcr && JpegChunks::detect(&mut dec, path)?.is_some() {
+        let (w, h, rgb) = read_rgb_u8_interleaved(path)?;
+        return Ok((w, h, rgb.as_chunks::<3>().0.iter().map(|p| p[band_1based - 1]).collect()));
+    }
     let (w, h) = (w as usize, h as usize);
     let n = w * h;
     let DecodingResult::U8(raw) = dec.read_image()? else {
@@ -256,20 +318,29 @@ pub fn read_rgb_u8_interleaved(path: &Path) -> Result<(usize, usize, Vec<u8>)> {
     let (cw, ch) = dec.chunk_dimensions();
     let (cw, ch) = (cw as usize, ch as usize);
     anyhow::ensure!(cw > 0 && ch > 0, "zero TIFF chunk size");
+    let jpeg = if is_ycbcr { JpegChunks::detect(&mut dec, path)? } else { None };
     drop(dec);
+    let is_ycbcr = is_ycbcr && jpeg.is_none();
     let tiles_x = w.div_ceil(cw);
     let mut out = vec![0u8; 3 * w * h];
     out.par_chunks_mut(3 * w * ch).enumerate().try_for_each(|(ty, band)| -> Result<()> {
-        let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-        let mut dec = Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?;
+        let mut dec = if jpeg.is_some() {
+            None
+        } else {
+            let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+            Some(Decoder::new(BufReader::new(f)).with_context(|| format!("TIFF header {}", path.display()))?)
+        };
         let rows = band.len() / (3 * w);
         for tx in 0..tiles_x {
             let idx = (ty * tiles_x + tx) as u32;
-            let (dw, dh) = dec.chunk_data_dimensions(idx);
-            let (dw, dh) = (dw as usize, (dh as usize).min(rows));
-            let DecodingResult::U8(chunk) = dec.read_chunk(idx)? else {
-                bail!("non-u8 chunk in {}", path.display());
+            let chunk = match (&jpeg, dec.as_mut()) {
+                (Some(j), _) => j.decode_cropped(idx as usize, cw.min(w - tx * cw), rows)?,
+                (None, Some(d)) => read_chunk_u8(d, None, idx)?,
+                (None, None) => unreachable!(),
             };
+            let dw = cw.min(w - tx * cw);
+            let dh = chunk.len() / (3 * dw);
+            let dh = dh.min(rows);
             anyhow::ensure!(chunk.len() >= dw * dh * 3, "short TIFF chunk");
             let x0 = tx * cw;
             for ly in 0..dh {
@@ -320,6 +391,8 @@ pub fn sample_rgb_window_u8(path: &Path, frac: f64, max_px: usize) -> Result<Vec
     let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(spp >= 3 && w > 0 && h > 0, "unsupported TIFF {}x{} ({spp} spp) for RGB sample", w, h);
     check_chunky(&mut dec)?;
+    let jpeg = if is_ycbcr { JpegChunks::detect(&mut dec, path)? } else { None };
+    let is_ycbcr = is_ycbcr && jpeg.is_none();
     let (w, h) = (w as usize, h as usize);
     let (ww, wh) = ((w as f64 * frac).round(), (h as f64 * frac).round());
     let (x0, y0) = (((w as f64 - ww) / 2.0).round(), ((h as f64 - wh) / 2.0).round());
@@ -349,9 +422,7 @@ pub fn sample_rgb_window_u8(path: &Path, frac: f64, max_px: usize) -> Result<Vec
             let chunk_idx = (ty * tiles_x + tx) as u32;
             let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
             let (dw, dh) = (dw as usize, dh as usize);
-            let DecodingResult::U8(chunk) = dec.read_chunk(chunk_idx)? else {
-                bail!("non-u8 chunk");
-            };
+            let chunk = read_chunk_u8(&mut dec, jpeg.as_ref(), chunk_idx)?;
             for &(dy, sy) in dys {
                 let ly = sy - cy;
                 if ly >= dh {
@@ -408,6 +479,8 @@ pub fn read_band_boxes_u8(path: &Path, band_1based: usize, boxes: &[(usize, usiz
     let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(band_1based >= 1 && band_1based <= spp, "band {band_1based} out of range {spp}");
     check_chunky(&mut dec)?;
+    let jpeg = if is_ycbcr { JpegChunks::detect(&mut dec, path)? } else { None };
+    let is_ycbcr = is_ycbcr && jpeg.is_none();
     let (w, h) = (w as usize, h as usize);
     let (cw, ch) = dec.chunk_dimensions();
     let (cw, ch) = (cw as usize, ch as usize);
@@ -441,9 +514,7 @@ pub fn read_band_boxes_u8(path: &Path, band_1based: usize, boxes: &[(usize, usiz
         let chunk_idx = (ty * tiles_x + tx) as u32;
         let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
         let (dw, dh) = (dw as usize, dh as usize);
-        let DecodingResult::U8(raw) = dec.read_chunk(chunk_idx)? else {
-            bail!("non-u8 chunk");
-        };
+        let raw = read_chunk_u8(&mut dec, jpeg.as_ref(), chunk_idx)?;
         let n = dw * dh;
         anyhow::ensure!(raw.len() >= n * spp, "short TIFF chunk");
         let band_px = if spp == 1 {
@@ -470,6 +541,8 @@ pub fn sample_rgb_full_grid_u8(path: &Path, max_px: usize) -> Result<(usize, usi
     let (spp, is_ycbcr) = samples_and_ycbcr(dec.colortype()?)?;
     anyhow::ensure!(spp >= 3 && w > 0 && h > 0, "unsupported TIFF {}x{} ({spp} spp) for grid sample", w, h);
     check_chunky(&mut dec)?;
+    let jpeg = if is_ycbcr { JpegChunks::detect(&mut dec, path)? } else { None };
+    let is_ycbcr = is_ycbcr && jpeg.is_none();
     let (w, h) = (w as usize, h as usize);
     let scale = (max_px as f64 / w.max(h) as f64).min(1.0);
     let (sw, sh) = (((w as f64 * scale).round() as usize).max(1), ((h as f64 * scale).round() as usize).max(1));
@@ -497,9 +570,7 @@ pub fn sample_rgb_full_grid_u8(path: &Path, max_px: usize) -> Result<(usize, usi
             let chunk_idx = (ty * tiles_x + tx) as u32;
             let (dw, dh) = dec.chunk_data_dimensions(chunk_idx);
             let (dw, dh) = (dw as usize, dh as usize);
-            let DecodingResult::U8(chunk) = dec.read_chunk(chunk_idx)? else {
-                bail!("non-u8 chunk");
-            };
+            let chunk = read_chunk_u8(&mut dec, jpeg.as_ref(), chunk_idx)?;
             for &(dy, sy) in dys {
                 let ly = sy - cy;
                 if ly >= dh {

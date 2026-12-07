@@ -29,28 +29,59 @@ impl Bounds {
 /// Geodetic datum class. Catalog values "NAD27", "NAD" (pre-1927 North American
 /// Datum, georeferenced by USGS on NAD27) and "Unstated" all map to Nad27 —
 /// verified on Putnam-area samples: every such GeoTIFF carries a NAD27 CRS.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The regional datums (Old Hawaiian, Puerto Rico, Guam 1963, American Samoa 1962) are
+/// transformed to NAD83 through NADCON5 grids exactly like NAD27; a datum whose grid is
+/// missing on this machine is unsupported (see `Gdal::supports`), never a ballpark shift.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Datum {
     Nad27,
     Nad83,
+    OldHawaiian,
+    PuertoRico,
+    Guam1963,
+    AmericanSamoa1962,
     Other(String),
 }
 
 impl Datum {
+    /// Datums handled through a regional NADCON5 grid (everything but NAD27/NAD83/Other).
+    pub const REGIONAL: [Datum; 4] = [Datum::OldHawaiian, Datum::PuertoRico, Datum::Guam1963, Datum::AmericanSamoa1962];
+
+    /// Regional datum that a generic NAD27 catalog label stands for in `state` (None elsewhere).
+    pub fn regional_for_state(state: &str) -> Option<Datum> {
+        match state.trim().to_ascii_uppercase().as_str() {
+            "HAWAII" | "HI" => Some(Datum::OldHawaiian),
+            _ => None,
+        }
+    }
+
     pub fn from_catalog(s: &str) -> Datum {
         match s.trim().to_ascii_uppercase().as_str() {
             "NAD27" | "NAD" | "UNSTATED" | "" => Datum::Nad27,
             "NAD83" => Datum::Nad83,
+            "OLD HAWAIIAN" => Datum::OldHawaiian,
+            "PUERTO RICO" => Datum::PuertoRico,
+            "GUAM 1963" => Datum::Guam1963,
+            "AMERICAN SAMOA 1962" => Datum::AmericanSamoa1962,
             other => Datum::Other(other.to_string()),
         }
     }
     /// Classify a GDAL WKT / datum name string, e.g. "North American Datum 1927".
     pub fn from_wkt(wkt: &str) -> Datum {
-        let u = wkt.to_ascii_uppercase();
-        if u.contains("NORTH AMERICAN DATUM 1927") || u.contains("NAD27") || u.contains("NAD_1927") {
+        let u = wkt.to_ascii_uppercase().replace('_', " ");
+        if u.contains("NORTH AMERICAN DATUM 1927") || u.contains("NAD27") || u.contains("NAD 1927") {
             Datum::Nad27
-        } else if u.contains("NORTH AMERICAN DATUM 1983") || u.contains("NAD83") || u.contains("NAD_1983") {
+        } else if u.contains("NORTH AMERICAN DATUM 1983") || u.contains("NAD83") || u.contains("NAD 1983") {
             Datum::Nad83
+        } else if u.contains("OLD HAWAIIAN") {
+            Datum::OldHawaiian
+        } else if u.contains("PUERTO RICO") {
+            Datum::PuertoRico
+        } else if u.contains("GUAM 1963") {
+            Datum::Guam1963
+        } else if u.contains("AMERICAN SAMOA 1962") {
+            Datum::AmericanSamoa1962
         } else {
             Datum::Other(wkt.chars().take(80).collect())
         }
@@ -60,8 +91,65 @@ impl Datum {
         match self {
             Datum::Nad27 => Some(4267),
             Datum::Nad83 => Some(4269),
+            Datum::OldHawaiian => Some(4135),
+            Datum::PuertoRico => Some(4139),
+            Datum::Guam1963 => Some(4675),
+            Datum::AmericanSamoa1962 => Some(4169),
             Datum::Other(_) => None,
         }
+    }
+    /// True for the datums transformed through a regional NADCON5 grid.
+    pub fn is_regional(&self) -> bool {
+        matches!(self, Datum::OldHawaiian | Datum::PuertoRico | Datum::Guam1963 | Datum::AmericanSamoa1962)
+    }
+    /// Short display / report name ("NAD27", "Old Hawaiian", ...).
+    pub fn name(&self) -> String {
+        match self {
+            Datum::Nad27 => "NAD27".into(),
+            Datum::Nad83 => "NAD83".into(),
+            Datum::OldHawaiian => "Old Hawaiian".into(),
+            Datum::PuertoRico => "Puerto Rico".into(),
+            Datum::Guam1963 => "Guam 1963".into(),
+            Datum::AmericanSamoa1962 => "American Samoa 1962".into(),
+            Datum::Other(s) => s.clone(),
+        }
+    }
+    /// WKT2 `BASEGEOGCRS[...]` for a regional datum (Clarke 1866 based, with its EPSG id), used to
+    /// re-label a USGS scan whose CRS says "NAD27" although its coordinates are on the map datum.
+    pub fn base_geogcrs_wkt(&self) -> Option<String> {
+        let (name, id) = match self {
+            Datum::OldHawaiian => ("Old Hawaiian", 4135),
+            Datum::PuertoRico => ("Puerto Rico", 4139),
+            Datum::Guam1963 => ("Guam 1963", 4675),
+            Datum::AmericanSamoa1962 => ("American Samoa 1962", 4169),
+            _ => return None,
+        };
+        Some(format!(
+            "BASEGEOGCRS[\"{name}\",DATUM[\"{name}\",ELLIPSOID[\"Clarke 1866\",6378206.4,294.978698213898,LENGTHUNIT[\"metre\",1]]],PRIMEM[\"Greenwich\",0,ANGLEUNIT[\"degree\",0.0174532925199433]],ID[\"EPSG\",{id}]]"
+        ))
+    }
+    /// Return `wkt` (a projected CRS in WKT2) with its base geographic CRS replaced by this
+    /// datum's. None when the datum is not regional or the WKT has no `BASEGEOGCRS` block.
+    pub fn relabel_projected_wkt(&self, wkt: &str) -> Option<String> {
+        let repl = self.base_geogcrs_wkt()?;
+        let start = wkt.find("BASEGEOGCRS[")?;
+        let mut depth = 0i32;
+        let mut in_str = false;
+        for (i, c) in wkt[start..].char_indices() {
+            match c {
+                '"' => in_str = !in_str,
+                '[' if !in_str => depth += 1,
+                ']' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = start + i + 1;
+                        return Some(format!("{}{}{}", &wkt[..start], repl, &wkt[end..]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 }
 
@@ -98,9 +186,31 @@ impl Sheet {
     pub fn has_variation(&self, names: &[String]) -> bool {
         self.variations.split(',').map(str::trim).any(|v| names.iter().any(|n| n.eq_ignore_ascii_case(v)))
     }
+    /// Map datum of the sheet. The generic labels ("NAD", "NAD27", "Unstated") of a Hawaii sheet
+    /// mean Old Hawaiian (every USGS Hawaii map before NAD83 sits on it; the catalog has no real
+    /// NAD27 Hawaii sheet), see `Datum::regional_for_state`. Without that, such a sheet would be
+    /// transformed NAD27 -> NAD83, which has no grid in Hawaii (identity), and land ~0.003 deg
+    /// (~300 m) off its Old Hawaiian neighbours.
     pub fn catalog_datum(&self) -> Datum {
-        Datum::from_catalog(&self.datum)
+        let d = Datum::from_catalog(&self.datum);
+        match d {
+            Datum::Nad27 => Datum::regional_for_state(&self.state).unwrap_or(d),
+            _ => d,
+        }
     }
+    /// True when `geotiff_url` is a GeoPDF (`.pdf`): the catalog row has no published GeoTIFF
+    /// ("Unregistered") and `catalog` substituted the GeoPDF `product_url`. `fetch` rasterises
+    /// such a scan to a GeoTIFF; `clip` georeferences it from the PDF's own registration,
+    /// refined by the neatline fit, and quarantines it unless that fit is confident.
+    pub fn is_geopdf(&self) -> bool {
+        is_geopdf_url(&self.geotiff_url)
+    }
+}
+
+/// See `Sheet::is_geopdf`: the URL path (query ignored) ends in `.pdf`.
+pub fn is_geopdf_url(url: &str) -> bool {
+    let u = url.trim();
+    u.split(['?', '#']).next().unwrap_or(u).to_ascii_lowercase().ends_with(".pdf")
 }
 
 /// Output of `plan`: what to fetch, clip and mosaic.
@@ -113,6 +223,40 @@ pub struct Plan {
     /// scan_id -> band name.
     pub sheet_band: BTreeMap<u64, String>,
     pub layers: Vec<PlannedLayer>,
+    /// Gap-fill sheets (same-scale / coarser fallback tiers) that are filler in every layer using
+    /// them: the part of the footprint they were selected for. Clip cuts them to this region.
+    /// Primary sheets (and sheets primary in any layer) have no entry.
+    #[serde(default)]
+    pub fill_regions: BTreeMap<u64, FillRegion>,
+}
+
+/// Region of a gap-fill sheet that is actually used: DISJOINT axis-aligned rectangles
+/// `[west, south, east, north]` in geographic degrees (the sheet's map datum; the margin that
+/// dilates the region is far larger than any datum shift), already clamped to the sheet footprint.
+/// Disjointness matters: the cutline is a MultiPolygon rasterised even-odd.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FillRegion {
+    pub rects: Vec<[f64; 4]>,
+}
+
+impl FillRegion {
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+    /// Total area in square degrees.
+    pub fn area_deg2(&self) -> f64 {
+        self.rects.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum()
+    }
+    /// Envelope `[west, south, east, north]`; None when empty.
+    pub fn envelope(&self) -> Option<[f64; 4]> {
+        let mut it = self.rects.iter();
+        let first = *it.next()?;
+        Some(it.fold(first, |e, r| [e[0].min(r[0]), e[1].min(r[1]), e[2].max(r[2]), e[3].max(r[3])]))
+    }
+    /// True when (lon, lat) lies inside one of the rectangles.
+    pub fn contains(&self, lon: f64, lat: f64) -> bool {
+        self.rects.iter().any(|r| lon >= r[0] && lon <= r[2] && lat >= r[1] && lat <= r[3])
+    }
 }
 
 /// One (epoch, band) mosaic.
@@ -176,6 +320,13 @@ pub struct ClippedSheet {
     /// Precomputed UTM/PLSS grid-removal result baked into the clipped raster during clip.
     #[serde(default)]
     pub grid: Option<ClippedGridRecord>,
+    /// Gap-fill region the sheet was clipped to (alpha = 0 outside); None for primary sheets.
+    #[serde(default)]
+    pub fill_region: Option<FillRegion>,
+    /// `Some("self")` for a GeoPDF scan georeferenced by clip from the PDF's own registration (confirmed by the
+    /// neatline fit); None for ordinary registered GeoTIFFs. Informational only: not part of the clip input hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub georef: Option<String>,
 }
 
 /// Grid removal metadata baked into a clipped sheet when `remove_grid` runs in `clip`.
@@ -274,5 +425,70 @@ pub fn analyze_rgba_bsq(rgba: &[u8], width: usize, height: usize, white: u8) -> 
         neatline_found: [n.1, e.1, s.1, west.1],
         valid_bbox,
         valid_count: count,
+    }
+}
+
+#[cfg(test)]
+mod datum_tests {
+    use super::*;
+
+    fn sheet_in(state: &str, datum: &str) -> Sheet {
+        Sheet {
+            scan_id: 1,
+            map_name: "x".into(),
+            state: state.into(),
+            scale: 62500,
+            bounds: Bounds { west: -155.75, south: 20.0, east: -155.5, north: 20.25 },
+            date_on_map: Some(1916),
+            imprint_year: None,
+            datum: datum.into(),
+            projection: String::new(),
+            print_release: String::new(),
+            publishers: String::new(),
+            grid_size: String::new(),
+            geotiff_url: String::new(),
+            variations: String::new(),
+        }
+    }
+
+    #[test]
+    fn generic_nad27_labels_in_hawaii_mean_old_hawaiian() {
+        for label in ["NAD", "NAD27", "Unstated", ""] {
+            assert_eq!(sheet_in("Hawaii", label).catalog_datum(), Datum::OldHawaiian, "{label}");
+            assert_eq!(sheet_in("Tennessee", label).catalog_datum(), Datum::Nad27, "{label}");
+        }
+        assert_eq!(sheet_in("Hawaii", "NAD83").catalog_datum(), Datum::Nad83);
+        assert_eq!(sheet_in("Hawaii", "Old Hawaiian").catalog_datum(), Datum::OldHawaiian);
+        assert_eq!(sheet_in("Hawaii", "Regional").catalog_datum(), Datum::Other("REGIONAL".into()));
+    }
+
+    #[test]
+    fn catalog_and_wkt_strings_map_to_regional_datums() {
+        assert_eq!(Datum::from_catalog("Old Hawaiian"), Datum::OldHawaiian);
+        assert_eq!(Datum::from_catalog("Puerto Rico"), Datum::PuertoRico);
+        assert_eq!(Datum::from_catalog("Guam 1963"), Datum::Guam1963);
+        assert_eq!(Datum::from_catalog("American Samoa 1962"), Datum::AmericanSamoa1962);
+        assert_eq!(Datum::from_catalog("Astronomical"), Datum::Other("ASTRONOMICAL".into()));
+        assert_eq!(Datum::from_catalog("Unstated"), Datum::Nad27);
+        assert_eq!(Datum::from_wkt("GEOGCRS[\"Old_Hawaiian\"]"), Datum::OldHawaiian);
+        assert_eq!(Datum::from_wkt("DATUM[\"American Samoa 1962\"]"), Datum::AmericanSamoa1962);
+        assert_eq!(Datum::OldHawaiian.geographic_epsg(), Some(4135));
+        assert_eq!(Datum::PuertoRico.geographic_epsg(), Some(4139));
+        assert_eq!(Datum::Guam1963.geographic_epsg(), Some(4675));
+        assert_eq!(Datum::AmericanSamoa1962.geographic_epsg(), Some(4169));
+        assert!(Datum::Other("x".into()).geographic_epsg().is_none());
+        assert!(Datum::REGIONAL.iter().all(|d| d.is_regional()));
+    }
+
+    #[test]
+    fn relabel_replaces_only_the_base_geographic_crs() {
+        let wkt = "PROJCRS[\"p\",BASEGEOGCRS[\"NAD27\",DATUM[\"North American Datum 1927\",ELLIPSOID[\"Clarke 1866\",6378206.4,294.9,LENGTHUNIT[\"metre\",1]]],PRIMEM[\"Greenwich\",0]],CONVERSION[\"poly\",METHOD[\"Polyconic\"],PARAMETER[\"x[0]\",1]],CS[Cartesian,2]]";
+        let out = Datum::OldHawaiian.relabel_projected_wkt(wkt).unwrap();
+        assert!(out.contains("BASEGEOGCRS[\"Old Hawaiian\""));
+        assert!(!out.contains("NAD27"));
+        assert!(out.contains("CONVERSION[\"poly\",METHOD[\"Polyconic\"],PARAMETER[\"x[0]\",1]],CS[Cartesian,2]]"));
+        assert_eq!(Datum::from_wkt(&out), Datum::OldHawaiian);
+        assert!(Datum::Nad27.relabel_projected_wkt(wkt).is_none());
+        assert!(Datum::OldHawaiian.relabel_projected_wkt("GEOGCRS[\"x\"]").is_none());
     }
 }

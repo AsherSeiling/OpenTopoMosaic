@@ -51,7 +51,7 @@ fn plan() -> Plan {
         sheets: s,
         missing_cells: vec![],
     };
-    Plan {
+    Plan { fill_regions: Default::default(),
         aoi_name: "t".into(),
         created: "now".into(),
         sheets,
@@ -139,6 +139,15 @@ fn all_snapshots(gdal: &Gdal) -> Value {
 }
 
 fn close(a: &Value, b: &Value, tol: f64, path: &str) {
+    // `built` is the build date (UTC, stamped when the shapefile is written): the stored fixture
+    // holds the day it was dumped, so only its YYYY-MM-DD shape is compared, never the day.
+    if path.ends_with(".built") {
+        for v in [a, b] {
+            let s = v.as_str().unwrap_or_default();
+            assert!(s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-', "{path}: not a YYYY-MM-DD date: {v}");
+        }
+        return;
+    }
     match (a, b) {
         (Value::Number(x), Value::Number(y)) if !(x.is_i64() && y.is_i64()) => {
             let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());

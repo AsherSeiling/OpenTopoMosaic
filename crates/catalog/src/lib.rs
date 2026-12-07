@@ -1,7 +1,7 @@
 //! histopo-catalog: USGS HTMC bulk metadata -> SQLite (+R*Tree), with TNM API fallback.
 
 use anyhow::{anyhow, bail, Context, Result};
-use histopo_core::{Bounds, Config, Layout, Sheet};
+use histopo_core::{is_geopdf_url, Bounds, Config, Layout, Sheet};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -41,20 +41,20 @@ CREATE TABLE IF NOT EXISTS sheets(
   west REAL, south REAL, east REAL, north REAL,
   date_on_map INTEGER NULL, imprint_year INTEGER NULL,
   datum TEXT, projection TEXT, print_release TEXT, publishers TEXT, grid_size TEXT,
-  geotiff_url TEXT, source TEXT, variations TEXT NOT NULL DEFAULT '');
+  geotiff_url TEXT, source TEXT, variations TEXT NOT NULL DEFAULT '', product_url TEXT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS sheets_rtree USING rtree(id, minx, maxx, miny, maxy);
 CREATE INDEX IF NOT EXISTS idx_sheets_state_scale ON sheets(state, scale);
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 ";
 
 const SELECT_COLS: &str = "scan_id, map_name, state, scale, west, south, east, north, date_on_map, \
-imprint_year, datum, projection, print_release, publishers, grid_size, geotiff_url, variations";
+imprint_year, datum, projection, print_release, publishers, grid_size, geotiff_url, variations, product_url";
 
 /// Catalog schema version; a database below it is re-ingested from the cached bulk zip.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn row_to_sheet(r: &rusqlite::Row) -> rusqlite::Result<Sheet> {
-    Ok(Sheet {
+    let mut sheet = Sheet {
         scan_id: r.get::<_, i64>(0)? as u64,
         map_name: r.get(1)?,
         state: r.get(2)?,
@@ -69,7 +69,21 @@ fn row_to_sheet(r: &rusqlite::Row) -> rusqlite::Result<Sheet> {
         grid_size: r.get(14)?,
         geotiff_url: r.get(15)?,
         variations: r.get::<_, Option<String>>(16)?.unwrap_or_default(),
-    })
+    };
+    // No published GeoTIFF ("Unregistered"): the GeoPDF is the only raster, so it takes the place of
+    // `geotiff_url` (`Sheet::is_geopdf`); `select`/`fetch`/`clip` handle it from there.
+    let product_url: Option<String> = r.get(17)?;
+    if !is_http(&sheet.geotiff_url) {
+        if let Some(p) = product_url.filter(|p| is_http(p) && is_geopdf_url(p)) {
+            sheet.geotiff_url = p;
+        }
+    }
+    Ok(sheet)
+}
+
+fn is_http(u: &str) -> bool {
+    let u = u.trim();
+    u.starts_with("http://") || u.starts_with("https://")
 }
 
 fn now_rfc3339() -> String {
@@ -125,10 +139,15 @@ impl Catalog {
         if !has_var {
             conn.execute_batch("ALTER TABLE sheets ADD COLUMN variations TEXT NOT NULL DEFAULT ''")?;
         }
+        // v2 databases lack `product_url` (GeoPDF link of Unregistered scans): add it (filled by the next ingest).
+        let has_pu = conn.prepare("SELECT 1 FROM pragma_table_info('sheets') WHERE name='product_url'")?.exists([])?;
+        if !has_pu {
+            conn.execute_batch("ALTER TABLE sheets ADD COLUMN product_url TEXT NULL")?;
+        }
         Ok(Catalog { conn })
     }
 
-    /// Schema version the stored rows were ingested with (1 = before `variations`).
+    /// Schema version the stored rows were ingested with (1 = before `variations`, 2 = before `product_url`).
     pub fn schema_version(&self) -> Result<i64> {
         let v: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
         Ok(v.and_then(|v| v.parse().ok()).unwrap_or(1))
@@ -159,6 +178,8 @@ impl Catalog {
         );
         // Optional: map type (Woodland, OrthophotoQuad, Planimetric, ...).
         let i_var = headers.iter().position(|h| h == "variations");
+        // Optional: GeoPDF link; the only raster of "Unregistered" scans.
+        let i_prod = headers.iter().position(|h| h == "product_url");
 
         let tx = self.conn.transaction()?;
         tx.execute_batch("DELETE FROM sheets; DELETE FROM sheets_rtree;")?;
@@ -169,8 +190,8 @@ impl Catalog {
             const PAD: f64 = 1e-5;
             let mut stmt_sheet = tx.prepare_cached(
                 "INSERT OR REPLACE INTO sheets(scan_id,map_name,state,scale,west,south,east,north,date_on_map,\
-                 imprint_year,datum,projection,print_release,publishers,grid_size,geotiff_url,source,variations) \
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 imprint_year,datum,projection,print_release,publishers,grid_size,geotiff_url,source,variations,product_url) \
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             )?;
             let mut stmt_rtree = tx.prepare_cached(
                 "INSERT OR REPLACE INTO sheets_rtree(id,minx,maxx,miny,maxy) VALUES(?,?,?,?,?)",
@@ -208,6 +229,7 @@ impl Catalog {
                 let date_on_map = parse_year(g(i_date));
                 let imprint_year = parse_year(g(i_imp));
                 let variations = i_var.map(g).unwrap_or("");
+                let product_url = i_prod.map(g).filter(|p| !p.is_empty());
                 stmt_sheet.execute(params![
                     scan_id as i64,
                     g(i_name),
@@ -227,6 +249,7 @@ impl Catalog {
                     url,
                     "bulk",
                     variations,
+                    product_url,
                 ])?;
                 stmt_rtree.execute(params![scan_id as i64, w - PAD, e + PAD, s - PAD, n + PAD])?;
                 inserted += 1;
@@ -546,13 +569,14 @@ fn tnm_fallback(cat: &mut Catalog, cfg: &Config, bb: &Bounds, reason: String) ->
     })
 }
 
+/// Re-sync when the catalog is missing, empty, below the current schema or older than `max_age_days`.
 pub fn ensure_fresh(cfg: &Config, layout: &Layout, fallback_bbox: Option<Bounds>) -> Result<Option<SyncReport>> {
     let db = layout.catalog_db();
     let stale = if !db.exists() {
         true
     } else {
         let cat = Catalog::open(&db)?;
-        if cat.count()? == 0 {
+        if cat.count()? == 0 || cat.schema_version()? < SCHEMA_VERSION {
             true
         } else {
             match cat.last_sync()? {
@@ -566,6 +590,24 @@ pub fn ensure_fresh(cfg: &Config, layout: &Layout, fallback_bbox: Option<Bounds>
             }
         }
     };
+    if stale && db.exists() {
+        // Schema upgrade only (e.g. v2 -> v3 `product_url`): re-ingest the cached bulk zip, no network.
+        let zip = layout.catalog_raw_dir().join("topomaps_all.zip");
+        let mut cat = Catalog::open(&db)?;
+        if cat.count()? > 0 && cat.schema_version()? < SCHEMA_VERSION && zip.exists() {
+            let prev = cat.last_sync()?;
+            if let Ok(mut r) = cat.ingest_bulk_zip(&zip, &cfg.catalog.bulk_url) {
+                tracing::info!("catalog schema upgraded; re-ingested cached bulk zip");
+                if let Some(p) = prev.filter(|p| p.source != "tnm") {
+                    r.etag = p.etag;
+                    r.last_modified = p.last_modified;
+                    r.synced_at = p.synced_at; // data age unchanged
+                }
+                cat.record_sync(&r)?;
+                return ensure_fresh(cfg, layout, fallback_bbox);
+            }
+        }
+    }
     if stale {
         Ok(Some(sync(cfg, layout, false, fallback_bbox)?))
     } else {

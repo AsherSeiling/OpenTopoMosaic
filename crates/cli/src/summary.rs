@@ -42,6 +42,11 @@ pub fn render(cfg: &Config, layout: &Layout, run: &Value, wall: f64) -> String {
         let _ = writeln!(s, "- **error:** {e}");
     }
 
+    let built = mosaic["layers"].as_array().map(|l| l.iter().filter(|x| matches!(x["status"].as_str(), Some("built" | "reused"))).count()).unwrap_or(0);
+    if built == 0 {
+        let _ = writeln!(s, "- **no sheets built:** no layer was mosaicked (every planned sheet was quarantined or unavailable, or nothing was planned)");
+    }
+
     let _ = writeln!(s, "\n## Stages (this invocation)\n\n| stage | ok | seconds | note |\n|---|---|---:|---|");
     for st in run["stages"].as_array().cloned().unwrap_or_default() {
         let _ = writeln!(
@@ -199,6 +204,17 @@ pub fn render(cfg: &Config, layout: &Layout, run: &Value, wall: f64) -> String {
                 seam["max_gap_px"],
                 seam["max_overlap_px"]
             );
+        }
+    }
+
+    // Scans without a published GeoTIFF: rasterised from the GeoPDF and georeferenced by clip.
+    let selfgeo: Vec<&Value> = clip["sheets"].as_array().map(|a| a.iter().filter(|r| r["georef"] == "self").collect()).unwrap_or_default();
+    if !selfgeo.is_empty() {
+        let _ = writeln!(s, "\n## Self-georeferenced sheets ({})\n", selfgeo.len());
+        let _ = writeln!(s, "GeoPDF-only (\"Unregistered\") scans: the PDF registration is confirmed by the neatline fit, else the sheet is quarantined (check `georef`).\n");
+        let _ = writeln!(s, "| scan_id | band | clip status | note |\n|---|---|---|---|");
+        for r in selfgeo {
+            let _ = writeln!(s, "| {} | {} | {} | {} |", r["scan_id"], r["band"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""), r["error"].as_str().unwrap_or("").replace('|', "/"));
         }
     }
 

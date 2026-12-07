@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when the measurement or LUT calibration recipe changes.
-pub const COLOR_VERSION: u32 = 22;
+pub const COLOR_VERSION: u32 = 25;
 
 /// Long side of the sample grid (px). Nearest-neighbour, so thin ink lines keep their colour.
 const SAMPLE_PX: u32 = 1600;
@@ -174,7 +174,7 @@ fn is_woodland_wb(wb: &Rgb) -> bool {
 /// Water pixel classifier in paper-normalized WB space (`paper = [255, 255, 255]`):
 /// invariant to yellowed scans where raw B-R is small.
 fn is_water_wb(wb: &Rgb) -> bool {
-    lum(wb) > 120.0 && wb[2] - wb[0] > 16.0 && wb[1] - wb[0] > 9.0 && wb[2] >= wb[1] - 12.0
+    lum(wb) > 120.0 && wb[2] - wb[0] > WATER_MIN_BR && wb[1] - wb[0] > WATER_MIN_GR && wb[2] >= wb[1] - 12.0
 }
 
 /// Mean-shift refine towards the local density peak over a candidate slice (strided above 100k px).
@@ -646,6 +646,35 @@ const STRETCH: (f64, f64) = (0.8, 2.0);
 const MIN_SPREAD: f64 = 60.0;
 /// Anchor closer than this in opponent chroma after Stage 1 is indistinguishable from paper noise.
 const MIN_ANCHOR_CHROMA: f64 = 8.0;
+/// Pale/faded printed water is still water: lower detection floors (paper-normalized B-R, G-R).
+/// Paper stays untouched because the LUT weight ramps from `PAPER_NOISE_CHROMA` upwards.
+const WATER_MIN_BR: f64 = 10.0;
+const WATER_MIN_GR: f64 = 5.5;
+/// Smallest opponent chroma of a water anchor (after Stage 1) that is still distinguishable.
+const MIN_WATER_ANCHOR_CHROMA: f64 = 6.0;
+/// Pixels below this opponent chroma (after Stage 1) are paper noise: zero hue-anchor weight.
+const PAPER_NOISE_CHROMA: f64 = 4.0;
+/// Per-sheet chroma-gain range applied to a pixel's deviation from the measured anchor
+/// (`target chroma / anchor chroma`, clamped): a saturated/misdetected anchor cannot keep excess
+/// plate chroma, a pale one cannot over-amplify.
+const CHROMA_GAIN: (f64, f64) = (0.5, 2.5);
+/// Calibrated opponent chroma saturates (tanh) at `target * factor + slack`: the fixed target
+/// colour is the anchor, never exceeded by more than this.
+const WOOD_CAP_FACTOR: f64 = 1.3;
+const WATER_CAP_FACTOR: f64 = 1.2;
+const CAP_SLACK: f64 = 2.0;
+/// Hue gate on pixels relative to the TARGET hue (cosine ramp lo..hi): yellow/tan never dragged.
+const WOOD_HUE_GATE: (f64, f64) = (0.6, 0.85);
+/// Woodland-family gate (cosine to the target hue, ramp lo..hi) for the "lime" branch: yellow-green
+/// plate pixels far from the sheet's measured anchor hue (1950s yellow-green woodland plates) are
+/// pulled to the target woodland colour instead of being left untouched.
+const WOOD_LIME_GATE: (f64, f64) = (0.4, 0.65);
+/// A measured woodland anchor further than this (cosine to target hue, in stage-1 space) is a
+/// lime/yellow plate, not target-like woodland: the sheet is calibrated from the target colour itself.
+const WOOD_ANCHOR_MIN_COS: f64 = 0.8;
+/// Brightness of the lime branch's (R+G)/2 plateau below which line-work darkening is kept.
+const LIME_RG_PLATEAU: f64 = 236.0;
+const WATER_HUE_GATE: (f64, f64) = (0.4, 0.65);
 
 /// Brightness curve on each (neutralized) channel: with deficit `d = lp - v` below paper,
 /// `out = white - (d + k*d^2)`. Slope 1 at paper, steeper towards ink -> standard black.
@@ -681,6 +710,13 @@ struct HueAnchor {
     chroma: f64,
     lum: f64,
     delta: Rgb,
+    /// Opponent-space unit hue and chroma of the fixed target colour.
+    tgt_unit: Rgb,
+    tgt_chroma: f64,
+    /// Chroma gain on a pixel's deviation from the anchor (`CHROMA_GAIN` clamped).
+    gain_k: f64,
+    /// Fixed target colour (the lime branch maps woodland-family pixels onto it).
+    target: Rgb,
 }
 
 /// High-precision 33x33x33 tetrahedral 3D colour lookup table storing unclamped/interpolated
@@ -790,11 +826,46 @@ impl Correction {
 
         let mut shift = [0.0; 3];
         let mut total_w = 0.0;
+        let (mut cap_num, mut tc_num) = (0.0, 0.0);
         let has_stretch = self.curve.is_some_and(|cv| cv.k > 0.0015);
         for a in &self.hue_anchors {
             let cos_th = u_hat[0] * a.unit[0] + u_hat[1] * a.unit[1] + u_hat[2] * a.unit[2];
             let mut ang = ((cos_th - 0.68) / 0.25).clamp(0.0, 1.0);
             ang = ang * ang * (3.0 - 2.0 * ang);
+            let cos_t = u_hat[0] * a.tgt_unit[0] + u_hat[1] * a.tgt_unit[1] + u_hat[2] * a.tgt_unit[2];
+            let gate = if a.is_tint { WOOD_HUE_GATE } else { WATER_HUE_GATE };
+            let mut hg = ((cos_t - gate.0) / (gate.1 - gate.0)).clamp(0.0, 1.0);
+            hg = hg * hg * (3.0 - 2.0 * hg);
+            ang *= hg;
+            if a.is_tint {
+                // Lime branch: woodland-family pixels outside the anchor cone (yellow-green plate on
+                // yellowed 1950s sheets) go to the target colour; (R+G)/2 sets the plateau so line
+                // work over the plate keeps its darkness.
+                let mut hl = ((cos_t - WOOD_LIME_GATE.0) / (WOOD_LIME_GATE.1 - WOOD_LIME_GATE.0)).clamp(0.0, 1.0);
+                hl = hl * hl * (3.0 - 2.0 * hl);
+                // Family: green >= red, with R-G tolerance growing only for a deep blue deficit (G-B > 70: yellow-olive
+                // plate) so tan/khaki and orange-brown contours are excluded and clearly above blue (cyan water and
+                // blue-greens excluded: G-B must exceed the cyan range, ramping in over 8..18).
+                let rg_allow = 8.0 + 14.0 * ((s1_c[1] - s1_c[2] - 70.0) / 40.0).clamp(0.0, 1.0);
+                let fam = ((s1_c[1] - s1_c[0] + rg_allow) / 8.0).clamp(0.0, 1.0) * ((s1_c[1] - s1_c[2] - 8.0) / 10.0).clamp(0.0, 1.0);
+                let outside = 1.0 - ang;
+                if hl > 0.0 && fam > 0.0 && outside > 0.0 {
+                    let mut c_w = ((norm - PAPER_NOISE_CHROMA) / (a.tgt_chroma.max(8.0) - PAPER_NOISE_CHROMA)).clamp(0.0, 1.0);
+                    c_w = c_w * c_w * (3.0 - 2.0 * c_w);
+                    let l_w = ((s1_lum - 45.0) / (0.65 * a.lum - 45.0).max(30.0)).clamp(0.0, 1.0);
+                    let w2 = hl * fam * outside * c_w * l_w;
+                    if w2 > 0.0 {
+                        let dev = (s1_c[0] + s1_c[1]) * 0.5 - LIME_RG_PLATEAU;
+                        let d_eff = if dev < 0.0 { dev * ((-dev - 6.0) / 24.0).clamp(0.0, 1.0) } else { 0.0 };
+                        for ch in 0..3 {
+                            shift[ch] += w2 * (a.target[ch] + d_eff - s1_c[ch]);
+                        }
+                        cap_num += w2 * (a.tgt_chroma * WOOD_CAP_FACTOR + CAP_SLACK);
+                        tc_num += w2 * a.tgt_chroma;
+                        total_w += w2;
+                    }
+                }
+            }
             if ang <= 0.0 {
                 continue;
             }
@@ -803,11 +874,15 @@ impl Correction {
                 ang *= ((s1_c[1] - s1_c[0] + 12.0) / 10.0).clamp(0.0, 1.0);
                 ang *= ((s1_c[1] - s1_c[2] + 6.0) / 10.0).clamp(0.0, 1.0);
             } else {
-                ang *= ((s1_c[2] - s1_c[0] - 4.0) / 12.0).clamp(0.0, 1.0);
-                ang *= ((s1_c[1] - s1_c[0] - 2.0) / 10.0).clamp(0.0, 1.0);
+                ang *= ((s1_c[2] - s1_c[0] - 3.0) / 7.0).clamp(0.0, 1.0);
+                ang *= ((s1_c[1] - s1_c[0] - 0.5) / 6.0).clamp(0.0, 1.0);
             }
             let ratio = norm / a.chroma.max(1e-6);
-            let c_w = ratio.min(1.0);
+            // Smooth ramp in absolute chroma: paper noise (< PAPER_NOISE_CHROMA) gets zero weight,
+            // full weight from 60% of the anchor chroma (pale anchors ramp over a few counts).
+            let full_at = (0.6 * a.chroma).max(PAPER_NOISE_CHROMA + 3.0);
+            let mut c_w = ((norm - PAPER_NOISE_CHROMA) / (full_at - PAPER_NOISE_CHROMA)).clamp(0.0, 1.0);
+            c_w = c_w * c_w * (3.0 - 2.0 * c_w);
             let denom_l = (0.65 * a.lum - 45.0).max(30.0);
             let l_w = ((s1_lum - 45.0) / denom_l).clamp(0.0, 1.0);
             let w = ang * c_w * l_w;
@@ -819,10 +894,15 @@ impl Correction {
                 } else {
                     0.0
                 };
+                let dev = [0, 1, 2].map(|ch| s1_c[ch] - a.s1[ch]);
+                let dev_mean = (dev[0] + dev[1] + dev[2]) / 3.0;
                 for ch in 0..3 {
-                    let s_ch = a.delta[ch] - damp * (s1_c[ch] - a.s1[ch]);
+                    let s_ch = a.delta[ch] - damp * dev[ch] + (a.gain_k - 1.0) * (dev[ch] - dev_mean);
                     shift[ch] += w * s_ch;
                 }
+                let f = if a.is_tint { WOOD_CAP_FACTOR } else { WATER_CAP_FACTOR };
+                cap_num += w * (a.tgt_chroma * f + CAP_SLACK);
+                tc_num += w * a.tgt_chroma;
                 total_w += w;
             }
         }
@@ -831,10 +911,21 @@ impl Correction {
         }
         let denom = total_w.max(1.0);
         let clamp_blend = total_w.min(1.0);
-        [0, 1, 2].map(|ch| {
+        let out: Rgb = [0, 1, 2].map(|ch| {
             let base = s1[ch] + (s1_c[ch] - s1[ch]) * clamp_blend;
             base + shift[ch] / denom
-        })
+        });
+        // Soft cap: calibrated chroma saturates just above the fixed target chroma (the target
+        // colour is the anchor), so saturated lime woodland / over-strong water cannot survive.
+        let (tc, cap) = (tc_num / total_w, cap_num / total_w);
+        let (ov, on) = opp_chroma(&out);
+        if on > tc && cap > tc + 1e-6 {
+            let new_n = tc + (cap - tc) * ((on - tc) / (cap - tc)).tanh();
+            let scale = 1.0 + (new_n / on - 1.0) * clamp_blend;
+            let mean = (out[0] + out[1] + out[2]) / 3.0;
+            return [0, 1, 2].map(|ch| mean + ov[ch] * scale);
+        }
+        out
     }
 
     pub fn apply(&self, c: &Rgb) -> Rgb {
@@ -924,14 +1015,37 @@ pub fn fix(a: &Anchors, std: &Standard, woodland: Option<Rgb>, water: Option<Rgb
     if let (Some(t), Some(wood)) = (a.tint, woodland) {
         let t1 = base.stage1_unclamped(&t).map(|v| v.clamp(0.0, 255.0));
         let (v, n) = opp_chroma(&t1);
-        if n >= MIN_ANCHOR_CHROMA && t1[1] - t1[2] > 6.0 {
+        let unit = v.map(|x| x / n.max(1e-9));
+        let (tv, tn) = opp_chroma(&wood);
+        let (tgt_unit, cos_tgt) = if tn >= 1.0 {
+            let tu = tv.map(|x| x / tn);
+            (tu, unit[0] * tu[0] + unit[1] * tu[1] + unit[2] * tu[2])
+        } else {
+            (unit, 1.0)
+        };
+        // The anchor and the hue gate live in the white-balanced + curved space (stage 1), so
+        // yellowed paper is already neutralised here. A cluster far from the target hue is a
+        // lime / yellow-green plate (not a rejection: that plate IS the sheet's woodland): calibrate from the target colour itself and let the
+        // lime branch pull the plate onto it. Only a cluster outside the woodland family at all
+        // (khaki, tan) is rejected.
+        let lime_plate = tn >= 1.0 && cos_tgt < WOOD_ANCHOR_MIN_COS;
+        if n >= MIN_ANCHOR_CHROMA && t1[1] - t1[2] > 6.0 && t1[1] >= t1[0] - 8.0 && cos_tgt >= WOOD_LIME_GATE.0 {
+            let (s1, unit, chroma, gain_k) = if lime_plate && tn >= 1.0 {
+                (wood, tgt_unit, tn, 1.0)
+            } else {
+                (t1, unit, n, (tn / n).clamp(CHROMA_GAIN.0, CHROMA_GAIN.1))
+            };
             base.hue_anchors.push(HueAnchor {
                 is_tint: true,
-                s1: t1,
-                unit: v.map(|x| x / n),
-                chroma: n,
-                lum: lum(&t1),
-                delta: [0, 1, 2].map(|c| wood[c] - t1[c]),
+                s1,
+                unit,
+                chroma,
+                lum: lum(&s1),
+                delta: [0, 1, 2].map(|c| wood[c] - s1[c]),
+                tgt_unit,
+                tgt_chroma: tn,
+                gain_k,
+                target: wood,
             });
             base.has_tint = true;
         }
@@ -939,14 +1053,21 @@ pub fn fix(a: &Anchors, std: &Standard, woodland: Option<Rgb>, water: Option<Rgb
     if let (Some(wat), Some(w_tgt)) = (a.water, water) {
         let w1 = base.stage1_unclamped(&wat).map(|v| v.clamp(0.0, 255.0));
         let (v, n) = opp_chroma(&w1);
-        if n >= MIN_ANCHOR_CHROMA && w1[2] - w1[0] > 8.0 {
+        let (tv, tn) = opp_chroma(&w_tgt);
+        let unit = v.map(|x| x / n.max(1e-9));
+        let tgt_unit = if tn >= 1.0 { tv.map(|x| x / tn) } else { unit };
+        if n >= MIN_WATER_ANCHOR_CHROMA && w1[2] - w1[0] > 6.0 {
             base.hue_anchors.push(HueAnchor {
                 is_tint: false,
                 s1: w1,
-                unit: v.map(|x| x / n),
+                unit,
                 chroma: n,
                 lum: lum(&w1),
                 delta: [0, 1, 2].map(|c| w_tgt[c] - w1[c]),
+                tgt_unit,
+                tgt_chroma: tn,
+                gain_k: (tn / n).clamp(CHROMA_GAIN.0, CHROMA_GAIN.1),
+                target: w_tgt,
             });
             base.has_water = true;
         }
@@ -1134,6 +1255,130 @@ mod tests {
         v
     }
 
+    fn srgb_lab(c: &Rgb) -> [f64; 3] {
+        let f = |v: f64| {
+            let v = v / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let (r, g, b) = (f(c[0]), f(c[1]), f(c[2]));
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+        let t = |v: f64| if v > 0.008856 { v.cbrt() } else { 7.787 * v + 16.0 / 116.0 };
+        let (fx, fy, fz) = (t(x), t(y), t(z));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// Real-scan diagnostic (ignored): `HISTOPO_COLOR_SCANS=id,id,.. HISTOPO_COLOR_TAG=old|new`.
+    /// Prints woodland Lab / lime fraction per sheet and dumps the corrected sample as PPM.
+    #[test]
+    #[ignore]
+    fn real_scan_woodland_report() {
+        let ids = std::env::var("HISTOPO_COLOR_SCANS").unwrap_or_default();
+        let tag = std::env::var("HISTOPO_COLOR_TAG").unwrap_or_else(|_| "new".into());
+        let out = std::env::var("HISTOPO_COLOR_OUT").unwrap_or_else(|_| "/tmp".into());
+        let dl = std::env::var("HISTOPO_COLOR_DL").unwrap_or_else(|_| "/Volumes/Asher 2TB/histopo-work/cache/downloads".into());
+        let std = Standard::from_config(&crate::config::ColorConfig::default());
+        let cfg = crate::config::ColorConfig::default();
+        let tgt = woodland_target(&cfg).unwrap();
+        let tl = srgb_lab(&tgt);
+        let tc = (tl[1] * tl[1] + tl[2] * tl[2]).sqrt();
+        println!("target wood {:?} Lab {:?} chroma {:.1}", tgt, tl, tc);
+        for id in ids.split(',').filter(|s| !s.is_empty()) {
+            let path = std::path::PathBuf::from(&dl).join(format!("{id}.tif"));
+            let (sw, sh, full) = crate::raster::sample_rgb_full_grid_u8(&path, SAMPLE_PX as usize).unwrap();
+            let scan = build_scan_sample(sw, sh, full.clone(), 0.7);
+            let a = measure_with_collar(&scan.interior, scan.collar).unwrap();
+            let plane = fit_spatial_plane(&scan, &a.paper);
+            let corr = fix(&a, &std, woodland_target(&cfg), water_target(&cfg), &scan.interior);
+            let lut = corr.as_ref().map(|c| c.build_lut());
+            let g = a.paper.map(|p| (255.0 / p.max(1.0)).clamp(0.55, 1.85));
+            let mut ppm = Vec::with_capacity(sw * sh * 3);
+            let (mut n, mut sl, mut sa, mut sb, mut sc, mut lime) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let mut sp = [0.0; 3];
+            let mut np: f64 = 0.0;
+            for y in 0..sh {
+                for x in 0..sw {
+                    let p = full[y * sw + x];
+                    let q = match &plane {
+                        Some(pl) => pl.apply(x as f64 / sw as f64 * 2.0 - 1.0, y as f64 / sh as f64 * 2.0 - 1.0, p),
+                        None => p,
+                    };
+                    let o = match &lut {
+                        Some(l) => l.eval_u8(q),
+                        None => q,
+                    };
+                    ppm.extend_from_slice(&o);
+                    let inside = x * 100 >= sw * 15 && x * 100 <= sw * 85 && y * 100 >= sh * 15 && y * 100 <= sh * 85;
+                    if !inside {
+                        continue;
+                    }
+                    let wbp = [p[0] as f64 * g[0], p[1] as f64 * g[1], p[2] as f64 * g[2]];
+                    if is_woodland_wb(&wbp) {
+                        let l = srgb_lab(&o.map(|v| v as f64));
+                        let c = (l[1] * l[1] + l[2] * l[2]).sqrt();
+                        let h = l[2].atan2(l[1]).to_degrees().rem_euclid(360.0);
+                        n += 1.0;
+                        sl += l[0];
+                        sa += l[1];
+                        sb += l[2];
+                        sc += c;
+                        if (70.0..110.0).contains(&h) && c > tc * 1.3 {
+                            lime += 1.0;
+                        }
+                    }
+                    if chroma(&wbp) < 12.0 && lum(&wbp) > 235.0 {
+                        for i in 0..3 {
+                            sp[i] += o[i] as f64;
+                        }
+                        np += 1.0;
+                    }
+                }
+            }
+            let m = |v: f64| if n > 0.0 { v / n } else { f64::NAN };
+            let nn = np.max(1.0);
+            println!(
+                "{id} [{tag}] tint={:?} has_tint={} woodpx={} Lab=({:.1},{:.1},{:.1}) chroma={:.1} lime={:.3} paper_out=({:.0},{:.0},{:.0})",
+                a.tint.map(|t| t.map(|v| v.round())),
+                corr.as_ref().is_some_and(|c| c.has_tint),
+                n as usize,
+                m(sl), m(sa), m(sb), m(sc), m(lime),
+                sp[0] / nn, sp[1] / nn, sp[2] / nn
+            );
+            if let Some(c) = &corr {
+                if std::env::var("HISTOPO_COLOR_DEBUG").is_ok() {
+                    for an in &c.hue_anchors {
+                        println!("  anchor tint={} s1={:?} unit={:?} chroma={:.1} tgt_unit={:?} tgt_c={:.1} gain_k={:.2}", an.is_tint, an.s1.map(|v| v.round()), an.unit.map(|v| (v * 100.0).round() / 100.0), an.chroma, an.tgt_unit.map(|v| (v * 100.0).round() / 100.0), an.tgt_chroma, an.gain_k);
+                    }
+                    // bins: (cos to anchor) x lime-ness of output
+                    let mut cnt = [[0usize; 2]; 6];
+                    let mut samp = Vec::new();
+                    for (i, p) in full.iter().enumerate() {
+                        let wbp = [p[0] as f64 * g[0], p[1] as f64 * g[1], p[2] as f64 * g[2]];
+                        if !is_woodland_wb(&wbp) { continue; }
+                        let s1 = c.stage1_unclamped(&p.map(|v| v as f64)).map(|v| v.clamp(0.0, 255.0));
+                        let (v, n) = opp_chroma(&s1);
+                        let an = &c.hue_anchors[0];
+                        let cos_a = (v[0] * an.unit[0] + v[1] * an.unit[1] + v[2] * an.unit[2]) / n.max(1e-9);
+                        let cos_t = (v[0] * an.tgt_unit[0] + v[1] * an.tgt_unit[1] + v[2] * an.tgt_unit[2]) / n.max(1e-9);
+                        let o = c.apply(&p.map(|v| v as f64));
+                        let l = srgb_lab(&o);
+                        let ch = (l[1] * l[1] + l[2] * l[2]).sqrt();
+                        let bi = ((cos_a + 1.0) * 2.5).floor().clamp(0.0, 5.0) as usize;
+                        cnt[bi][(ch > 14.0) as usize] += 1;
+                        if i % 9973 == 0 && samp.len() < 14 { samp.push((p.map(|v| v), s1.map(|v| v.round()), n.round(), (cos_a * 100.0).round() / 100.0, (cos_t * 100.0).round() / 100.0, o.map(|v| v.round()))); }
+                    }
+                    println!("  cos_anchor bins (low..high) [ok, hi-chroma]: {:?}", cnt);
+                    for x in samp { println!("   raw {:?} s1 {:?} n {} cosA {} cosT {} out {:?}", x.0, x.1, x.2, x.3, x.4, x.5); }
+                }
+            }
+            let mut f = std::fs::File::create(format!("{out}/{id}_{tag}.ppm")).unwrap();
+            use std::io::Write;
+            write!(f, "P6\n{sw} {sh}\n255\n").unwrap();
+            f.write_all(&ppm).unwrap();
+        }
+    }
+
     #[test]
     fn measures_anchors() {
         let a = measure(&synth([235, 225, 200], [40, 35, 30], [190, 220, 170])).unwrap();
@@ -1205,6 +1450,133 @@ mod tests {
         let with = fix(&a, &USGS_STANDARD, Some(USGS_WOODLAND), None, &px).unwrap().apply(&a.water.unwrap());
         let without = fix(&a, &USGS_STANDARD, None, None, &px).unwrap().apply(&a.water.unwrap());
         assert!(dist2(&with, &without) < 4.0, "water {with:?} vs {without:?}");
+    }
+
+    const DEEP_WOOD: Rgb = [226.5, 240.0, 222.0];
+
+    fn std_sheet(tint: Option<Rgb>, water: Option<Rgb>) -> Anchors {
+        Anchors { paper: [255.0; 3], ink: [35.0, 31.0, 32.0], tint, water, samples: 1 }
+    }
+
+    #[test]
+    fn saturated_lime_woodland_is_capped_near_target_chroma() {
+        let a = std_sheet(Some([150.0, 225.0, 60.0]), None);
+        let lut = fix(&a, &USGS_STANDARD, Some(DEEP_WOOD), None, &[]).unwrap().build_lut();
+        let tgt_c = chroma(&DEEP_WOOD);
+        let (_, anchor_n) = opp_chroma(&lut.eval_rgb(&a.tint.unwrap()));
+        assert!(anchor_n <= tgt_c * WOOD_CAP_FACTOR + CAP_SLACK + 0.5, "anchor chroma {anchor_n}");
+        // even stronger lime pixels near the anchor never exceed the cap
+        for p in [[140.0, 235.0, 40.0], [170.0, 230.0, 70.0], [150.0, 225.0, 60.0]] {
+            let (_, n) = opp_chroma(&lut.eval_rgb(&p));
+            assert!(n <= tgt_c * WOOD_CAP_FACTOR + CAP_SLACK + 0.5, "{p:?} -> chroma {n}");
+        }
+    }
+
+    #[test]
+    fn pale_woodland_is_deepened_to_target() {
+        let a = std_sheet(Some([244.0, 250.0, 238.0]), None);
+        let c = fix(&a, &USGS_STANDARD, Some(DEEP_WOOD), None, &[]).unwrap();
+        let exact = c.apply(&a.tint.unwrap());
+        assert!(dist2(&exact, &DEEP_WOOD) < 2.0, "pale woodland exact {exact:?}");
+        // 33^3 grid spacing (~8) limits the interpolated result on a very pale anchor
+        let out = c.build_lut().eval_rgb(&a.tint.unwrap());
+        assert!(dist2(&out, &DEEP_WOOD) < 60.0 && out[1] - out[2] > 12.0, "pale woodland lut {out:?}");
+    }
+
+    #[test]
+    fn yellow_tan_is_not_dragged_to_green() {
+        let a = std_sheet(Some([196.0, 220.0, 151.0]), None);
+        let c = fix(&a, &USGS_STANDARD, Some(DEEP_WOOD), None, &[]).unwrap();
+        let plain = fix(&a, &USGS_STANDARD, None, None, &[]).map(|c| c.build_lut());
+        let lut = c.build_lut();
+        for tan in [[230.0, 220.0, 170.0], [225.0, 215.0, 160.0], [215.0, 205.0, 150.0]] {
+            let out = lut.eval_rgb(&tan);
+            let base = plain.as_ref().map_or(tan, |l| l.eval_rgb(&tan));
+            assert!(dist2(&out, &base) < 36.0, "tan {tan:?} dragged: {out:?} vs {base:?}");
+            assert!(out[1] - out[0] < 8.0, "tan turned green {out:?}");
+        }
+    }
+
+    #[test]
+    fn yellowed_paper_lime_plate_woodland_lands_on_target() {
+        // Kaneohe 1954: strongly yellowed paper, pale woodland anchor, but the bulk of the plate is
+        // yellow-green (lime) far outside the anchor cone.
+        let a = Anchors { paper: [253.4, 252.0, 203.8], ink: [38.5, 38.8, 15.4], tint: Some([213.5, 232.9, 176.5]), water: Some([211.4, 232.0, 182.2]), samples: 1 };
+        let c = fix(&a, &USGS_STANDARD, Some(DEEP_WOOD), Some(USGS_WATER), &[]).unwrap();
+        assert!(c.has_tint);
+        let lut = c.build_lut();
+        let tc = chroma(&DEEP_WOOD);
+        for p in [[217.0, 241.0, 85.0], [210.0, 242.0, 71.0], [215.0, 230.0, 51.0], [219.0, 234.0, 179.0]] {
+            let o = lut.eval_rgb(&p);
+            let (_, n) = opp_chroma(&o);
+            assert!(dist2(&o, &DEEP_WOOD) < 20.0f64.powi(2), "{p:?} -> {o:?}");
+            assert!(n <= tc * WOOD_CAP_FACTOR + CAP_SLACK + 1.0, "{p:?} chroma {n}");
+        }
+        // paper stays white, brown contour and red/pink untouched by the woodland step
+        let plain = fix(&a, &USGS_STANDARD, None, Some(USGS_WATER), &[]).unwrap().build_lut();
+        assert!(lut.eval_rgb(&a.paper).iter().all(|v| *v > 253.0));
+        for p in [[165.0, 110.0, 75.0], [225.0, 150.0, 140.0], [230.0, 220.0, 170.0], [215.0, 242.0, 246.0]] {
+            assert!(dist2(&lut.eval_rgb(&p), &plain.eval_rgb(&p)) < 16.0, "{p:?} spilled: {:?} vs {:?}", lut.eval_rgb(&p), plain.eval_rgb(&p));
+        }
+    }
+
+    #[test]
+    fn yellow_plate_anchor_is_remapped_to_woodland_not_left_yellow() {
+        // Hauula 1953: the measured "tint" is a yellow plate [246,249,134] (hue far from woodland).
+        let a = Anchors { paper: [252.0, 253.0, 245.4], ink: [38.0, 38.0, 30.0], tint: Some([245.7, 249.2, 133.7]), water: None, samples: 1 };
+        let c = fix(&a, &USGS_STANDARD, Some(DEEP_WOOD), None, &[]).unwrap();
+        assert!(c.has_tint);
+        let lut = c.build_lut();
+        for p in [[246.0, 245.0, 129.0], [232.0, 246.0, 125.0], [251.0, 248.0, 133.0]] {
+            let o = lut.eval_rgb(&p);
+            assert!(dist2(&o, &DEEP_WOOD) < 20.0f64.powi(2), "yellow plate {p:?} -> {o:?}");
+            assert!(o[1] >= o[0] - 2.0, "{o:?}");
+        }
+        // line work over the plate keeps its darkness; paper white; brown and tan untouched
+        let dark = lut.eval_rgb(&[120.0, 125.0, 40.0]);
+        assert!(lum(&dark) < 160.0, "dark line over plate washed out: {dark:?}");
+        assert!(lut.eval_rgb(&a.paper).iter().all(|v| *v > 253.0));
+        let plain = fix(&a, &USGS_STANDARD, None, None, &[]).unwrap().build_lut();
+        for p in [[165.0, 110.0, 75.0], [230.0, 220.0, 170.0]] {
+            assert!(dist2(&lut.eval_rgb(&p), &plain.eval_rgb(&p)) < 16.0, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn khaki_woodland_anchor_is_rejected() {
+        // misdetected yellow-tan "woodland": hue far from target, no woodland step at all
+        let a = std_sheet(Some([225.0, 215.0, 150.0]), None);
+        let c = fix(&a, &USGS_STANDARD, Some(DEEP_WOOD), None, &[]);
+        assert!(c.is_none_or(|c| !c.has_tint));
+    }
+
+    #[test]
+    fn faded_and_strong_water_both_land_near_target() {
+        let mut outs = Vec::new();
+        for w in [[236.0, 249.0, 250.0], [212.0, 238.0, 246.0], [150.0, 215.0, 240.0], [110.0, 190.0, 235.0]] {
+            let a = std_sheet(None, Some(w));
+            let lut = fix(&a, &USGS_STANDARD, None, Some(USGS_WATER), &[]).unwrap().build_lut();
+            let out = lut.eval_rgb(&w);
+            assert!(dist2(&out, &USGS_WATER) < 25.0, "water {w:?} -> {out:?}");
+            outs.push(out);
+        }
+        // paper stays neutral on a sheet with faded water
+        let a = std_sheet(None, Some([236.0, 249.0, 250.0]));
+        let lut = fix(&a, &USGS_STANDARD, None, Some(USGS_WATER), &[]).unwrap().build_lut();
+        let p = lut.eval_rgb(&[255.0; 3]);
+        assert!(p.iter().all(|v| (*v - 255.0).abs() < 0.6), "paper {p:?}");
+        let near = lut.eval_rgb(&[253.0, 254.0, 255.0]);
+        assert!(near.iter().all(|v| *v > 251.0), "near paper {near:?}");
+    }
+
+    #[test]
+    fn faded_water_is_detected_from_pixels() {
+        let mut v = vec![[250u8, 250, 248]; 6000];
+        v.extend(vec![[236u8, 246, 252]; 3000]);
+        v.extend(vec![[40u8, 40, 40]; 400]);
+        let a = measure(&v).unwrap();
+        assert!(a.water.is_some(), "faded water not detected");
+        assert!(a.paper.iter().all(|c| *c > 245.0));
     }
 
     #[test]

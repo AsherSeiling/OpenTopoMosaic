@@ -82,13 +82,30 @@ For each published plan layer, for each pair (a, b) of its sheets whose cells sh
 exactly (a.east == b.west within 1e-7 and lat ranges overlap → "EW"; a.north == b.south and lon
 ranges overlap → "NS"), skip pairs where either is quarantined or lacks a sidecar:
 - Boundary position in 3857: transform the shared edge's endpoints (map datum → 3857).
-- Window: 4 px either side of the boundary along the full shared length minus 3 px at each end.
+- Window (`QA_VERSION = 4`): `SEAM_SEARCH_M = 500` m (>= 4 px) either side of the boundary along the full shared length minus 3 px at each end.
   Extract the alpha band of a and b on that same window: `gdal_translate -q -of ENVI -b 4
   -projwin ulx uly lrx lry <clipped> out.bin` (both sheets are on the same -tap grid so windows
   align; partially-outside windows are filled with 0 — that's expected).
 - Per scanline across the boundary: gap = count of positions where a==0 && b==0 strictly
   between a's last valid and b's first valid; overlap = positions where a>0 && b>0.
-  max over scanlines. passed = both <= cfg.qa.seam_max_px.
+  max over scanlines. passed = both <= cfg.qa.seam_max_px. The old +-4 px window capped every
+  gap/overlap at 8 px; quads of different datums (NAD83 vs NAD27 / Old Hawaiian) are 100-300 m
+  (50-130 px) apart or overlapping, which is now measured at its true size. Gap-filler sheets
+  of the layer (sidecars with `fill_region`) that reach the window close gaps: those pixels are not
+  counted in `max_gap_px` but reported in `max_bridged_px`. Seams against a filler are measured since `QA_VERSION` 5, along the stretch where both real neatline edges coincide
+  and the filler's region reaches the edge (`core::geom::filler_edge_stretch`, same map datum only).
+  `QA_VERSION` is part of `qa_hash` (cached results are re-checked).
+- Cross-datum seams (`QA_VERSION = 4`): `TrueFootprints::compute` gives each sheet's mean datum shift;
+  `expected_seam_offset_m` = (shift_b - shift_a) normal to the edge (EW: lon x 111319.49 m/deg; NS: lat
+  stretched by 1/cos(lat)); `expected_offset_px` is stored in `SeamQa` (gap +, overlap -). If
+  |expected| >= `CROSS_DATUM_MIN_PX` (1.5) the seam is cross-datum: lines reached by only one sheet (the
+  datum-shifted ends of the edge) are skipped; `max_overlap_px` is the EXCESS of overlap over the expected
+  overlap (overlap smaller than expected is not a failure; the leftover strip is judged as gap); gaps are
+  the pixels no other sheet of the layer (third primaries as well as fillers; a_/b excluded) covers; tolerance is `seam_max_px + CROSS_DATUM_TOL_PX` (8 px ~ 20 m:
+  mean-shift error along an edge, sub-noise strips). Same-datum seams (expected ~ 0) keep the plain
+  rule, so a real 130 px gap/overlap there still fails. `check_seams_with(.., &TrueFootprints)` injects footprints (tests).
+  The Hawaii block `w15700_2050` had 21 failures: gap 210/211 px = half window on lines where only the
+  datum-shifted neighbour reaches, and overlap 131-162 px (~310-390 m) = the Old Hawaiian vs NAD83 shift.
 Seam failures are reported, NOT quarantined.
 
 ## Quarantine & thumbnails

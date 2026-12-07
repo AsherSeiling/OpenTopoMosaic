@@ -25,6 +25,12 @@ use std::path::{Path, PathBuf};
 /// Bump when the title-reading recipe changes (cached verdicts of older versions are redone).
 pub const TITLE_VERSION: u32 = 2;
 pub const DUP_THRESHOLD: f64 = 0.5;
+/// Bump when fingerprints change. 1: only (nearly) fully opaque sheets are fingerprinted, so a gap
+/// filler cut to a small fill region (mostly transparent, dominated by its cut edge) no longer
+/// "matches" unrelated sheets.
+pub const FP_VERSION: u32 = 1;
+/// Least opaque share of the fingerprint raster (a whole clipped sheet is ~1.0).
+pub const MIN_FP_OPAQUE: f64 = 0.9;
 const FP_W: usize = 48;
 const FP_H: usize = 60;
 const FP_K: usize = 7;
@@ -49,6 +55,9 @@ pub struct TitleCheck {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Fingerprint {
+    /// `FP_VERSION` it was made with (0 = before versioning); older entries are recomputed / ignored.
+    #[serde(default)]
+    pub version: u32,
     pub cell: String,
     pub name: String,
     /// i8 vector, hex encoded.
@@ -317,7 +326,7 @@ pub fn fingerprint(gdal: &Gdal, src: &Path, window: Option<&crate::Bounds>, tmp:
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let out = tmp.join(format!("fp_{}_{}.bin", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let (ws, hs) = (FP_W.to_string(), FP_H.to_string());
-    let mut args: Vec<String> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-ot", "Byte", "-r", "average", "-outsize", &ws, &hs, "-b", "1", "-b", "2", "-b", "3"].iter().map(|s| s.to_string()).collect();
+    let mut args: Vec<String> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-ot", "Byte", "-r", "average", "-outsize", &ws, &hs, "-b", "1", "-b", "2", "-b", "3", "-b", "mask"].iter().map(|s| s.to_string()).collect();
     if let Some(b) = window {
         args.extend(["-projwin_srs".into(), "EPSG:4326".into(), "-projwin".into(), b.west.to_string(), b.north.to_string(), b.east.to_string(), b.south.to_string()]);
     }
@@ -330,7 +339,9 @@ pub fn fingerprint(gdal: &Gdal, src: &Path, window: Option<&crate::Bounds>, tmp:
     let _ = std::fs::remove_file(&out);
     let raw = raw?;
     let n = FP_W * FP_H;
-    anyhow::ensure!(raw.len() >= 3 * n, "short fingerprint read");
+    anyhow::ensure!(raw.len() >= 4 * n, "short fingerprint read");
+    let opaque = raw[3 * n..4 * n].iter().map(|&a| a as f64 / 255.0).sum::<f64>() / n as f64;
+    anyhow::ensure!(opaque >= MIN_FP_OPAQUE, "only {:.0}% of the raster is map (fill region?): not fingerprinted", opaque * 100.0);
     let grey: Vec<f64> = (0..n).map(|i| (raw[i] as f64 + raw[n + i] as f64 + raw[2 * n + i] as f64) / 3.0).collect();
     Ok(fingerprint_of(&grey))
 }

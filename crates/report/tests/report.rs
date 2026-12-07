@@ -31,7 +31,7 @@ fn plan() -> Plan {
         sheets.insert(s.scan_id, s);
     }
     let layer = PlannedLayer { epoch: "latest".into(), band: "24k".into(), publish: true, coverage: 1.0, aoi_coverage: 1.0, sheets: vec![1, 2, 3], missing_cells: vec![] };
-    Plan { aoi_name: "t".into(), created: "now".into(), sheets, sheet_band, layers: vec![layer] }
+    Plan { fill_regions: Default::default(), aoi_name: "t".into(), created: "now".into(), sheets, sheet_band, layers: vec![layer] }
 }
 
 fn available() -> Vec<Sheet> {

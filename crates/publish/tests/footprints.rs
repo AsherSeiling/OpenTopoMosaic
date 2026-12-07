@@ -39,7 +39,7 @@ fn plan() -> Plan {
         sheets: s,
         missing_cells: vec![],
     };
-    Plan {
+    Plan { fill_regions: Default::default(),
         aoi_name: "t".into(),
         created: "now".into(),
         sheets,
@@ -65,6 +65,44 @@ fn footprints_gpkg() {
         .run("ogrinfo", &["-q", "-geom=NO", layout.footprints_gpkg().to_str().unwrap(), "-sql", "SELECT scan_id, epochs FROM footprints ORDER BY scan_id"])
         .unwrap();
     assert!(rows.contains("epochs (String) = earliest,latest"), "{rows}");
+}
+
+/// A plan with no footprintable sheet (all quarantined / unsupported) still publishes: empty
+/// footprints layer with the full schema, no error.
+#[test]
+fn empty_plan_writes_empty_footprints_with_schema() {
+    let gdal = Gdal::detect().unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let layout = Layout::new(d.path(), "t");
+    let mut p = plan();
+    p.sheets.clear();
+    p.sheet_band.clear();
+    for l in &mut p.layers {
+        l.sheets.clear();
+        l.publish = false;
+    }
+    let n = write_footprints(&gdal, &layout, &p).unwrap();
+    assert_eq!(n, 0);
+    let out = gdal.run("ogrinfo", &["-so", layout.footprints_gpkg().to_str().unwrap(), "footprints"]).unwrap();
+    assert!(out.contains("Feature Count: 0"), "{out}");
+    for f in ["scan_id: Integer64", "map_name:", "band:", "epochs:", "quarantined: Integer", "geotiff_url:"] {
+        assert!(out.contains(f), "missing {f}: {out}");
+    }
+}
+
+/// Regional datums (Old Hawaiian ...) now get footprints instead of "unsupported datum".
+#[test]
+fn regional_datum_sheet_gets_a_footprint() {
+    let gdal = Gdal::detect().unwrap();
+    if !gdal.supports(&histopo_core::Datum::OldHawaiian) {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let layout = Layout::new(d.path(), "t");
+    let mut p = plan();
+    p.sheets.get_mut(&1).unwrap().datum = "Old Hawaiian".into();
+    p.sheets.get_mut(&1).unwrap().bounds = Bounds { west: -155.0, south: 19.625, east: -154.875, north: 19.75 };
+    assert_eq!(write_footprints(&gdal, &layout, &p).unwrap(), 2);
 }
 
 #[test]

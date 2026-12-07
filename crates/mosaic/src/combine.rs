@@ -50,6 +50,9 @@ pub fn combine_layer_with(
     use rayon::prelude::*;
     let mut cogs = Vec::new();
     let mut block_of: BTreeMap<u64, usize> = BTreeMap::new();
+    // Fill region per gap-filler sheet; a sheet that is primary in any block is clipped whole there.
+    let mut fill_of: BTreeMap<u64, histopo_core::FillRegion> = BTreeMap::new();
+    let mut whole: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let mut meta: BTreeMap<u64, Sheet> = BTreeMap::new();
     let mut bytes = 0;
     for (i, (layout, plan)) in blocks.iter().enumerate() {
@@ -67,12 +70,21 @@ pub fn combine_layer_with(
         cogs.push(cog);
         for id in &layer.sheets {
             block_of.insert(*id, i);
+            match plan.fill_regions.get(id) {
+                Some(r) => {
+                    fill_of.entry(*id).or_insert_with(|| r.clone());
+                }
+                None => {
+                    whole.insert(*id);
+                }
+            }
             if let Some(s) = plan.sheets.get(id) {
                 meta.insert(*id, s.clone());
             }
         }
     }
     anyhow::ensure!(!cogs.is_empty(), "no block COGs for {epoch}/{band}");
+    let regions: BTreeMap<u64, &histopo_core::FillRegion> = fill_of.iter().filter(|(id, _)| !whole.contains(id)).map(|(id, r)| (*id, r)).collect();
     let vrt_dir = out.vrt_dir();
     std::fs::create_dir_all(&vrt_dir)?;
     std::fs::create_dir_all(out.aoi_dir())?;
@@ -81,8 +93,10 @@ pub fn combine_layer_with(
     buildvrt(gdal, &list, &cogs, &vrt)?;
 
     // seams between sheets of different blocks
+    // Gap-fill sheets (cut to a fill region) have a neatline edge only where the region reaches it:
+    // seams with a filler are trimmed to that stretch (`seams::find_with_fillers`).
     let ids: Vec<u64> = block_of.keys().copied().collect();
-    let cross: Vec<seams::SeamGeom> = seams::locate(gdal, &meta, &ids)?.into_iter().filter(|s| block_of.get(&s.0) != block_of.get(&s.1)).collect();
+    let cross: Vec<seams::SeamGeom> = seams::locate_with_fillers(gdal, &meta, &ids, &regions)?.into_iter().filter(|s| block_of.get(&s.0) != block_of.get(&s.1)).collect();
     let (size, gt) = match crate::vrt_size_and_gt(&vrt) {
         Ok(parsed) => parsed,
         Err(_) => {

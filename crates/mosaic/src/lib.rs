@@ -13,14 +13,18 @@ use std::time::Instant;
 
 pub mod combine;
 pub use histopo_core::grid;
+pub mod blockharm;
 pub mod cog;
 pub mod cogwrite;
+pub mod harmonize;
 pub mod ovrwrite;
 pub mod pmtiles;
 pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
-pub const MOSAIC_VERSION: u32 = 12;
+/// 14: seams between a gap filler and a primary / another filler are repaired along their coincident
+/// neatline stretch (`seams::find_with_fillers`).
+pub const MOSAIC_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMosaic {
@@ -73,14 +77,84 @@ fn remove_stale(cog: &Path) {
     let _ = std::fs::remove_file(cog_sidecar_path(cog));
 }
 
-fn layer_hash(cfg: &Config, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
+fn layer_hash(cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
+    let base = layer_hash_base(cfg, epoch, band, sheets);
+    // A cross-block colour field (blockharm) re-composes the layer; absent = the hash is unchanged.
+    match blockharm::load_block_field(cfg, layout, epoch, band, sheets) {
+        Some(bf) => hash_json(&(base, "block_field", blockharm::BLOCK_HARMONIZE_VERSION, bf.digest)),
+        None => base,
+    }
+}
+
+fn layer_hash_base(cfg: &Config, epoch: &str, band: &str, sheets: &[ClippedSheet]) -> String {
     let items: Vec<(u64, &str, u8)> = sheets.iter().map(|s| (s.scan_id, s.hash.as_str(), s.zoom)).collect();
     let grid = cfg.mosaic.remove_grid.then_some(grid::GRID_VERSION);
-    let base = hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, cfg.mosaic.seam_fix_px, grid));
+    let harm = harmonize_enabled(cfg).then(|| (harmonize::HARMONIZE_VERSION, cfg.mosaic.harmonize_strength.to_bits(), cfg.mosaic.harmonize_max_offset.to_bits()));
+    let base = hash_json(&(MOSAIC_VERSION, epoch, band, items, cfg.mosaic.jpeg_quality, cfg.mosaic.seam_fix_px, grid, harm));
+    // gdal-built layers keep the bare hash (so `writer = "gdal"` layers built before the default
+    // flipped to "rust" stay fresh); a rust-writer layer is marked, so switching writer rebuilds once.
     if cfg.mosaic.writer == "rust" {
         hash_json(&(base, "rust", cogwrite::WRITER_VERSION))
     } else {
         base
+    }
+}
+
+/// Colour harmonisation runs only with the in-process COG writer (the gdal writer composites the
+/// uncorrected VRT).
+pub fn harmonize_enabled(cfg: &Config) -> bool {
+    cfg.mosaic.harmonize && cfg.mosaic.harmonize_strength > 0.0 && cfg.mosaic.writer == "rust"
+}
+
+/// Per-layer harmonisation report path.
+pub fn harmonize_report_path(layout: &Layout, epoch: &str, band: &str) -> PathBuf {
+    layout.report(&format!("harmonize_{epoch}_{band}"))
+}
+
+type HarmFields = Vec<Option<std::sync::Arc<harmonize::Field>>>;
+
+/// Solve the per-sheet colour harmonisation fields of a layer (all `None` when off or not possible).
+fn harmonize_layer(cfg: &Config, layout: &Layout, epoch: &str, band: &str, sheets: &[ClippedSheet], rendered: &[PathBuf]) -> HarmFields {
+    let none: HarmFields = vec![None; sheets.len()];
+    let report = harmonize_report_path(layout, epoch, band);
+    if !harmonize_enabled(cfg) || sheets.is_empty() {
+        let _ = std::fs::remove_file(&report);
+        return none;
+    }
+    if rendered.len() != sheets.len() || sheets.iter().any(|s| s.pruned || !Path::new(&s.path).is_file()) {
+        tracing::warn!(epoch, band, "colour harmonisation skipped: grid patch overlays or pruned sheets present");
+        let _ = std::fs::remove_file(&report);
+        return none;
+    }
+    match harmonize::harmonize(epoch, band, sheets, cfg.mosaic.harmonize_strength, cfg.mosaic.harmonize_max_offset) {
+        Ok(mut h) => {
+            // cross-block field (blockharm): added to each sheet's own field; the report keeps the own offsets
+            let bf = blockharm::load_block_field(cfg, layout, epoch, band, sheets);
+            if let Some(bf) = &bf {
+                let mut total = Vec::with_capacity(h.fields.len());
+                for ((f, cs), rec) in h.fields.iter().zip(sheets).zip(h.report.sheets.iter_mut()) {
+                    let mut t = bf.compose(f, &harmonize::HSheet::from_clipped(cs));
+                    // Own + cross-block offsets together never exceed the configured cap.
+                    let cap = cfg.mosaic.harmonize_max_offset;
+                    for v in t.offsets.iter_mut().flat_map(|o| o.iter_mut()) {
+                        *v = v.clamp(-cap, cap);
+                    }
+                    rec.applied_offsets = Some(t.offsets.clone());
+                    total.push(t);
+                }
+                h.report.block_field = Some(bf.digest.clone());
+                h.fields = total;
+                tracing::info!(epoch, band, digest = %bf.digest, "cross-block colour field applied");
+            }
+            tracing::info!(epoch, band, samples = h.report.samples, adjusted = h.report.sheets_adjusted, max_offset = h.report.max_offset, de_before = h.report.before.de_mean, de_after = h.report.predicted_after.de_mean, de95_before = h.report.before.de_p95, de95_after = h.report.predicted_after.de_p95, "colour harmonised");
+            let _ = write_json(&report, &h.report);
+            h.fields.into_iter().map(|f| (!f.is_identity()).then(|| std::sync::Arc::new(f))).collect()
+        }
+        Err(e) => {
+            tracing::warn!(epoch, band, "colour harmonisation failed: {e:#}");
+            let _ = std::fs::remove_file(&report);
+            none
+        }
     }
 }
 
@@ -209,14 +283,18 @@ fn process_seams(
     vrt: &Path,
     rendered: &[PathBuf],
     sheets: &[ClippedSheet],
+    fields: &HarmFields,
     meta: &BTreeMap<u64, Sheet>,
 ) -> Result<Vec<PathBuf>> {
     use rayon::prelude::*;
     let t0 = Instant::now();
     let dir = seam_dir(layout, epoch, band);
     let _ = std::fs::remove_dir_all(&dir);
+    // Gap-fill sheets are cut to a fill region: their alpha edge is a neatline only where the region
+    // reaches it. Seams with a filler are repaired along that stretch of a coincident neatline edge.
     let ids: Vec<u64> = sheets.iter().map(|s| s.scan_id).collect();
-    let located = seams::locate(gdal, meta, &ids)?;
+    let regions: BTreeMap<u64, &histopo_core::FillRegion> = sheets.iter().filter_map(|s| s.fill_region.as_ref().map(|r| (s.scan_id, r))).collect();
+    let located = seams::locate_with_fillers(gdal, meta, &ids, &regions)?;
     let (size, gt) = match vrt_size_and_gt(vrt) {
         Ok(parsed) => parsed,
         Err(_) => {
@@ -229,20 +307,23 @@ fn process_seams(
     };
     // Direct TIFF window compositing works whenever every rendered layer input is an already-georeferenced .tif
     // (no color VRT wrapper) and grid patch overlays won't need re-compositing across seams.
-    let direct_sources: Vec<(PathBuf, [f64; 4])> = if rendered.iter().all(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif"))) && rendered.len() == sheets.len() {
+    let (direct_sources, direct_fields): (Vec<(PathBuf, [f64; 4])>, HarmFields) = if rendered.iter().all(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif"))) && rendered.len() == sheets.len() {
         sheets
             .iter()
-            .filter_map(|cs| {
+            .enumerate()
+            .filter_map(|(i, cs)| {
                 let p = PathBuf::from(&cs.path);
-                (cs.width > 0 && cs.height > 0 && p.is_file()).then_some((p, cs.extent))
+                (cs.width > 0 && cs.height > 0 && p.is_file()).then(|| ((p, cs.extent), fields.get(i).cloned().flatten()))
             })
-            .collect()
+            .unzip()
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
+    let harmonised = direct_fields.iter().any(Option::is_some);
+    anyhow::ensure!(!harmonised || direct_sources.len() == sheets.len(), "harmonised layer needs every sheet as a direct seam source");
     let results: Vec<seams::Seam> = located
         .par_iter()
-        .filter_map(|s| match seams::process_with_sources(gdal, vrt, &direct_sources, size, gt, *s, cfg.mosaic.seam_fix_px, &dir, false) {
+        .filter_map(|s| match if harmonised { seams::process_with_sources_harm(gdal, vrt, &direct_sources, &direct_fields, size, gt, *s, cfg.mosaic.seam_fix_px, &dir) } else { seams::process_with_sources(gdal, vrt, &direct_sources, size, gt, *s, cfg.mosaic.seam_fix_px, &dir, false) } {
             Ok(r) => {
                 tracing::debug!(a = r.a, b = r.b, orient = %r.orient, residue_before = r.residue_before, residue_after = r.residue_after, gap_rows = r.gap_rows, color_step = r.color_step, line_offset_px = r.line_offset_px, "seam");
                 Some(r)
@@ -304,10 +385,14 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
         inputs.light.extend(patches);
     }
     let grid_s = tg.elapsed().as_secs_f64();
+    let th = Instant::now();
+    let fields = harmonize_layer(cfg, layout, epoch, band, sheets, &inputs.rendered);
+    let harmonize_s = th.elapsed().as_secs_f64();
     buildvrt(&inputs.rendered)?;
+    let pre_seam_rendered = inputs.rendered.clone();
     let ts = Instant::now();
     if !meta.is_empty() {
-        let patches = process_seams(gdal, cfg, layout, epoch, band, &vrt, &inputs.rendered, sheets, meta)?;
+        let patches = process_seams(gdal, cfg, layout, epoch, band, &vrt, &inputs.rendered, sheets, &fields, meta)?;
         if !patches.is_empty() {
             inputs.rendered.extend(patches.iter().cloned());
             inputs.light.extend(patches);
@@ -329,10 +414,26 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
     let _ = std::fs::remove_file(&tmp);
     let mut cog_tiles: Option<cogwrite::CogWriteStats> = None;
     if cfg.mosaic.writer == "rust" {
-        match rust_cog(cfg, zoom, sheets, &inputs.rendered, &cog) {
+        match rust_cog(cfg, zoom, sheets, &fields, &inputs.rendered, &cog) {
             Ok(st) => {
                 tracing::info!(epoch, band, tiles = st.tiles_total, reused = st.tiles_reused, full_tiles = st.full_tiles_total, full_reused = st.full_tiles_reused, sparse = st.tiles_sparse, bigtiff = st.bigtiff, "rust COG writer");
                 cog_tiles = Some(st);
+            }
+            Err(e) if fields.iter().any(Option::is_some) => {
+                // The harmonised pixels exist only inside the in-process writer, so the gdal
+                // fallback must not reuse the harmonised seam patches: redo the seams on the
+                // uncorrected sheets, then let gdal_translate build an unharmonised COG.
+                tracing::warn!(epoch, band, "rust COG writer failed on a harmonised layer; rebuilding seams without harmonisation and falling back to gdal_translate: {e:#}");
+                inputs.rendered = pre_seam_rendered.clone();
+                buildvrt(&inputs.rendered)?;
+                if !meta.is_empty() {
+                    let none: HarmFields = vec![None; fields.len()];
+                    let patches = process_seams(gdal, cfg, layout, epoch, band, &vrt, &inputs.rendered, sheets, &none, meta)?;
+                    if !patches.is_empty() {
+                        inputs.rendered.extend(patches.iter().cloned());
+                        buildvrt(&inputs.rendered)?;
+                    }
+                }
             }
             Err(e) => tracing::warn!(epoch, band, "rust COG writer failed, falling back to gdal_translate: {e:#}"),
         }
@@ -372,9 +473,9 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
     let cog_s = tcog.elapsed().as_secs_f64();
     write_json(
         &layout.report(&format!("timing_{epoch}_{band}")),
-        &serde_json::json!({"color_s": color_s, "grid_s": grid_s, "seams_s": seams_s, "cog_s": cog_s, "sheets": sheets.len(), "cog_writer": if cog_tiles.is_some() {"rust"} else {"gdal"}, "cog_tiles_total": cog_tiles.as_ref().map(|c| c.tiles_total), "cog_tiles_reused": cog_tiles.as_ref().map(|c| c.tiles_reused)}),
+        &serde_json::json!({"color_s": color_s, "grid_s": grid_s, "harmonize_s": harmonize_s, "seams_s": seams_s, "cog_s": cog_s, "sheets": sheets.len(), "cog_writer": if cog_tiles.is_some() {"rust"} else {"gdal"}, "cog_tiles_total": cog_tiles.as_ref().map(|c| c.tiles_total), "cog_tiles_reused": cog_tiles.as_ref().map(|c| c.tiles_reused)}),
     )?;
-    write_json(&cog_sidecar_path(&cog), &CogSidecar { hash: layer_hash(cfg, epoch, band, sheets) })?;
+    write_json(&cog_sidecar_path(&cog), &CogSidecar { hash: layer_hash(cfg, layout, epoch, band, sheets) })?;
     // The kept layer VRT points at the light LUT VRTs; the rendered temp tifs go.
     if inputs.rendered != inputs.light {
         buildvrt(&inputs.light)?;
@@ -386,19 +487,19 @@ pub fn build_layer_with(gdal: &Gdal, cfg: &Config, layout: &Layout, epoch: &str,
 }
 
 /// Build the layer COG in-process from the ordered sheet + patch rasters.
-fn rust_cog(cfg: &Config, zoom: u8, sheets: &[ClippedSheet], rendered: &[PathBuf], cog: &Path) -> Result<cogwrite::CogWriteStats> {
+fn rust_cog(cfg: &Config, zoom: u8, sheets: &[ClippedSheet], fields: &HarmFields, rendered: &[PathBuf], cog: &Path) -> Result<cogwrite::CogWriteStats> {
     use cogwrite::{CogSource, SourceKind};
     let mut srcs = Vec::with_capacity(rendered.len());
     for (i, p) in rendered.iter().enumerate() {
         if let Some(s) = sheets.get(i).filter(|s| Path::new(&s.path) == p.as_path()) {
-            srcs.push(CogSource::new(p.clone(), format!("{}:{}", s.scan_id, s.hash), SourceKind::RgbaTiff, s.extent, s.width as usize, s.height as usize, zoom)?);
+            srcs.push(CogSource::new(p.clone(), format!("{}:{}", s.scan_id, s.hash), SourceKind::RgbaTiff, s.extent, s.width as usize, s.height as usize, zoom)?.with_field(fields.get(i).cloned().flatten()));
         } else {
             let (w, h, ext) = histopo_core::raster::read_geotiff_bounds(p)?;
             let id = format!("patch:{}", histopo_core::hash::hash_file(p)?);
             srcs.push(CogSource::new(p.clone(), id, SourceKind::RgbaTiff, ext, w as usize, h as usize, zoom)?);
         }
     }
-    let salt = format!("m{MOSAIC_VERSION}/c{}/g{}", color::COLOR_VERSION, grid::GRID_VERSION);
+    let salt = format!("m{MOSAIC_VERSION}/c{}/g{}/h{}", color::COLOR_VERSION, grid::GRID_VERSION, harmonize::HARMONIZE_VERSION);
     cogwrite::write_cog(&srcs, &cogwrite::WriteParams { zoom, quality: cfg.mosaic.jpeg_quality, salt: &salt, incremental: true }, cog)
 }
 
@@ -490,7 +591,7 @@ pub fn run_mosaic(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, resum
         }
         rec.sheets_used = sources.iter().map(|s| s.scan_id).collect();
         rec.zoom = Some(common_zoom(&sources).with_context(|| format!("layer {}/{}", pl.epoch, pl.band))?);
-        rec.hash = layer_hash(cfg, &pl.epoch, &pl.band, &sources);
+        rec.hash = layer_hash(cfg, layout, &pl.epoch, &pl.band, &sources);
         let stored: Option<CogSidecar> = read_json(&cog_sidecar_path(&cog)).ok();
         if resume && cog.exists() && stored.is_some_and(|s| s.hash == rec.hash) {
             rec.status = "reused".into();
@@ -581,7 +682,7 @@ pub fn pruned_needed(cfg: &Config, layout: &Layout, plan: &Plan) -> Vec<u64> {
         }
         let cog = layout.cog_path(&pl.epoch, &pl.band);
         let stored: Option<CogSidecar> = read_json(&cog_sidecar_path(&cog)).ok();
-        let fresh = complete && cog.exists() && stored.is_some_and(|s| s.hash == layer_hash(cfg, &pl.epoch, &pl.band, &sources));
+        let fresh = complete && cog.exists() && stored.is_some_and(|s| s.hash == layer_hash(cfg, layout, &pl.epoch, &pl.band, &sources));
         if !fresh {
             out.extend(sources.iter().filter(|s| s.pruned && !Path::new(&s.path).exists()).map(|s| s.scan_id));
         }

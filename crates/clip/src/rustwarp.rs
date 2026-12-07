@@ -1,4 +1,4 @@
-//! Optional in-process warp (`clip.warper = "rust"`), off by default.
+//! In-process warp (`clip.warper = "rust"`, the default; `"gdal"` selects per-sheet gdalwarp).
 //!
 //! Reproduces the one `gdalwarp` call `clip` makes (cutline + `-crop_to_cutline`, `-t_srs
 //! EPSG:3857`, `-tr R R -tap`, `-r bilinear|average`, `-dstalpha`, optional GCP `-order n`) as
@@ -24,7 +24,7 @@ use rayon::prelude::*;
 use std::path::Path;
 
 /// Bump when the Rust warp output could change for identical inputs (part of the reuse hash).
-pub const RUST_WARP_VERSION: u32 = 1;
+pub const RUST_WARP_VERSION: u32 = 2;
 /// Max accepted source-pixel error of the node interpolation (gdalwarp's `-et` default is 0.125).
 pub const MAX_ERR_PX: f64 = 0.05;
 const STEPS: [usize; 3] = [16, 8, 4];
@@ -59,6 +59,9 @@ pub struct Params<'a> {
     /// `-order n` for GCP sources (0 = none).
     pub order: u8,
     pub bounds: &'a Bounds,
+    /// Gap-fill region: the cutline is this MultiPolygon (disjoint rectangles inside `bounds`)
+    /// instead of the whole neatline. None for primary sheets.
+    pub fill: Option<&'a histopo_core::FillRegion>,
     pub datum: &'a Datum,
     /// Vertices per neatline edge (`clip.densify`).
     pub densify: usize,
@@ -283,14 +286,17 @@ struct SrcMask {
 }
 
 impl SrcMask {
-    fn new(ring_src: &[[f64; 2]], w: usize, h: usize) -> SrcMask {
+    /// `rings` are disjoint polygons (a single one for a plain neatline).
+    fn new(rings: &[&[[f64; 2]]], w: usize, h: usize) -> SrcMask {
         let mut row_start = Vec::with_capacity(h + 1);
         let mut spans = Vec::new();
         let mut tmp = Vec::new();
         for y in 0..h {
             row_start.push(spans.len() as u32);
-            row_spans(ring_src, y, w, &mut tmp);
-            spans.extend(tmp.iter().map(|&(a, b)| (a as u32, b as u32)));
+            for ring in rings {
+                row_spans(ring, y, w, &mut tmp);
+                spans.extend(tmp.iter().map(|&(a, b)| (a as u32, b as u32)));
+            }
         }
         row_start.push(spans.len() as u32);
         SrcMask { row_start, spans }
@@ -388,8 +394,14 @@ pub fn warp(p: &Params) -> Result<Warped> {
     ensure!(p.res > 0.0 && p.res.is_finite(), "bad target resolution");
     let epsg = p.datum.geographic_epsg().context("no geographic CRS for datum")?;
     // Cutline exactly as written to the GeoJSON gdalwarp reads (9 decimals).
-    let ring: Vec<[f64; 2]> = geom::densified_ring(p.bounds, p.densify)
+    let rings: Vec<Vec<[f64; 2]>> = match p.fill {
+        Some(f) => geom::region_rings(f, p.densify),
+        None => vec![geom::densified_ring(p.bounds, p.densify)],
+    };
+    let ring_lens: Vec<usize> = rings.iter().map(|r| r.len()).collect();
+    let ring: Vec<[f64; 2]> = rings
         .into_iter()
+        .flatten()
         .map(|q| [format!("{:.9}", q[0]).parse().unwrap_or(q[0]), format!("{:.9}", q[1]).parse().unwrap_or(q[1])])
         .collect();
     let ring3857 = geom::transform_points(p.gdal, &format!("EPSG:{epsg}"), "EPSG:3857", &ring)?;
@@ -418,7 +430,13 @@ pub fn warp(p: &Params) -> Result<Warped> {
         ensure!(scale[0] >= MIN_BILINEAR_SCALE && scale[1] >= MIN_BILINEAR_SCALE, "bilinear downsampling by more than 1.25x is not reproduced (scale {scale:?})");
     }
 
-    let mask = SrcMask::new(&built.ring_src, sw, sh);
+    let mut ring_slices: Vec<&[[f64; 2]]> = Vec::with_capacity(ring_lens.len());
+    let mut off = 0;
+    for len in &ring_lens {
+        ring_slices.push(&built.ring_src[off..off + len]);
+        off += len;
+    }
+    let mask = SrcMask::new(&ring_slices, sw, sh);
     let src = Src { w: sw, h: sh, px: &px, mask: &mask };
     let n = w * h;
     let mut bsq = vec![0u8; 4 * n];
@@ -514,7 +532,7 @@ mod tests {
                 }
             }
         }
-        let mask = SrcMask::new(&[[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0]], 8, 8);
+        let mask = SrcMask::new(&[&[[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0]][..]], 8, 8);
         let s = Src { w: 8, h: 8, px: &px, mask: &mask };
         // Pixel centre of column 3 (x = 3.5) -> exactly its value.
         assert_eq!(s.bilinear4(3.5, 4.5).unwrap()[0], 30);

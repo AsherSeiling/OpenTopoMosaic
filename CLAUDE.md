@@ -11,13 +11,13 @@ decade covers any region, so only `latest` is built. The engine still supports m
 ## Architecture (cargo workspace, `crates/*`)
 | crate | role |
 |---|---|
-| core | shared contract: `Config` (TOML), model (`Sheet`, `Plan`, `ClippedSheet` incl. `qa_stats` & `grid`), `Layout` (paths), `Gdal` runner + PROJ preflight, pure-Rust GeoTIFF read/write (`raster.rs` via `tiff` + ZSTD), `color`, `distortion`, `grid`, reports/quarantine, overrides, geom (zoom res, cutlines) |
+| core | shared contract: `Config` (TOML), model (`Sheet`, `Plan`, `ClippedSheet` incl. `qa_stats` & `grid`), `Layout` (paths), `Gdal` runner + PROJ preflight, pure-Rust GeoTIFF read/write (`raster.rs` via `tiff` + ZSTD; raw JPEG-in-TIFF scans and COG tiles decode through libjpeg-turbo via `turbojpeg.rs` FFI, bit-exact with GDAL; libturbojpeg is required, `core/build.rs` links it), `color`, `distortion`, `grid`, reports/quarantine, overrides, geom (zoom res, cutlines) |
 | catalog | bulk HTMC CSV -> SQLite + R*Tree; schema check on every sync; TNM Access API fallback |
-| select | AOI (TIGER county) + epoch/band selection -> `Plan`, coverage.json |
-| fetch | tokio+reqwest parallel resumable downloads, size-checked against Content-Length |
-| clip | one gdalwarp per sheet: neatline cutline (map datum, densified) -> EPSG:3857 ZSTD+alpha at band zoom res, followed by in-memory `33^3` 3D LUT colour calibration, 2D flat-field, optional `grid` removal, and `QaPixelStats` precomputation |
-| qa | collar residue, footprint offset, CRS mismatch, seams, coverage -> qa.json, quarantine |
-| mosaic | seam repair (native RGBA GeoTIFF patches, local surface feathering) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) via gdal_translate or, with `mosaic.writer = "rust"`, the pure-Rust `cogwrite` writer (parallel tiles, incremental tile reuse via `<cog>.tiles.json`) |
+| select | AOI (TIGER county) + epoch/band selection -> `Plan`, coverage.json; same-scale gap fill (other grid, same `scales`; `same_scale_fill`) before coarser `fallback_scales`; gap fillers carry a `FillRegion` (clip cuts them to it); datum-true footprints (`core::footprint`, batched gdaltransform) + geometric sliver fill where mixed-datum quads (e.g. NAD83 next to Old Hawaiian/NAD27) don't tile; block AOIs (`properties.block`) let sliver fill reach 0.0075 deg past their border with the neighbour's best sheets as context; Hawaii NAD/NAD27/Unstated labels = Old Hawaiian (`SELECT_VERSION = 8`) |
+| fetch | tokio+reqwest parallel resumable downloads, size-checked against Content-Length; "Unregistered" scans (no GeoTIFF) use their georeferenced GeoPDF (`product_url`, catalog schema v3), rasterised at `fetch.pdf_dpi` (600) into the same cache path (`use_unregistered`, clip forces the neatline fit and quarantines `georef` failures) |
+| clip | in-process Rust warp by default (`clip.warper = "rust"`; `"gdal"` = one gdalwarp per sheet, also the per-sheet fallback): neatline cutline (map datum, densified; NAD27/NAD83 + Old Hawaiian/Puerto Rico/Guam 1963/American Samoa 1962 via NADCON5 grids) -> EPSG:3857 ZSTD+alpha at band zoom res (`[[bands]] zoom = N` pins it, no probes), followed by in-memory `33^3` 3D LUT colour calibration, 2D flat-field, `core::edge` neatline-fringe scrub (`EDGE_VERSION`, alpha untouched), optional `grid` removal, and `QaPixelStats` precomputation |
+| qa | collar residue, footprint offset, CRS mismatch, seams (±500 m window, gaps bridged by fillers reported separately; filler seams checked along their coincident neatline stretch; `QA_VERSION = 5`), coverage -> qa.json, quarantine |
+| mosaic | seam colour harmonisation (`mosaic.harmonize`, per-sheet 3x3 smooth offset field solved over flat background at seams, anchored to the fixed colour standard, paper/ink protected, applied in the Rust COG writer + seam patches; `harmonize_max_offset` 24; gdal writer fallback rebuilds unharmonised) + seam repair (native RGBA GeoTIFF patches, local surface feathering) + gdalbuildvrt per (epoch, band) -> COG (GoogleMapsCompatible, JPEG q85, internal mask) via the pure-Rust `cogwrite` writer by default (`mosaic.writer = "rust"`: parallel tiles, incremental tile reuse via `<cog>.tiles.json`; `"gdal"` = gdal_translate, also the automatic fallback on writer errors) |
 | publish | footprints.gpkg + QGIS .qgs (groups per epoch, scale-based band visibility, OSM) |
 | report | PDF statistics report (printpdf): run/stage stats, edition years used vs available, quad map by decade, sheet table |
 | cli | `histopo` binary; stage orchestration, auto-replan on clip/duplicate exclusions, RUN_SUMMARY.md, report PDF after every run, exit codes |
@@ -37,7 +37,7 @@ Map types: only line-drawn topos are selected. Catalog `variations` is stored; e
 `exclude_variations` (default OrthophotoQuad, OrthophotoMap, Planimetric) drops aerial-photo
 and contour-less editions, so `latest` falls back to the newest real topo.
 
-Colour correction (`[mosaic.color]`, on by default; `core::color`, `COLOR_VERSION = 22`) runs in `clip`
+Colour correction (`[mosaic.color]`, on by default; `core::color`, `COLOR_VERSION = 25`) runs in `clip`
 to a FIXED standard (USGS symbol sheet: paper 255, ink 35/31/32, woodland 236/245/233 deepened by
 `tint_strength` 1.5, plus USGS water cyan-blue), never relative to other sheets. Each raw scan is
 sampled (1600 px long side: interior 70% window plus margin collar strips to catch paper even on
@@ -64,13 +64,13 @@ in `reports/history/`).
 Content checks (`core::content`): plan OCRs each pick's title block (tesseract, else macOS Vision
 helper in `catalog/bin/`) and excludes scans titled as another quad (e.g. TN_Clifton_148996 =
 Clinton); after QA, fingerprints (48x60 high-pass) are compared across everything built and
-duplicates whose title isn't confirmed are excluded + one re-plan pass. Store:
+duplicates whose title isn't confirmed are excluded + one re-plan pass (gap fillers and <90% opaque rasters are not fingerprinted; `FP_VERSION`). Store:
 `catalog/content_check.json`, `catalog/fingerprints.json`; report `reports/content.json`.
 
 Grid lines: printed 1000 m UTM / PLSS grids (`core::grid`, `GRID_VERSION = 3`, `mosaic.remove_grid`)
 are detected and repaired in-memory during `clip` (`grid::process_bsq_in_place`) on the hot BSQ
 buffer and recorded in `ClippedSheet.grid` so `mosaic` reuses the clean raster directly without
-re-decoding ZSTD or writing grid patch TIFFs (`MOSAIC_VERSION = 12`). Seams also report the feature
+re-decoding ZSTD or writing grid patch TIFFs (`MOSAIC_VERSION = 14`: seams with gap fillers repaired where both neatlines coincide). Seams also report the feature
 jog across each edge (`jog_px`).
 
 Large areas: `scripts/blocks.py` cuts a state into 1x0.5 deg blocks of 7.5' cells (one AOI each,
@@ -95,6 +95,7 @@ cargo build --release
 ./target/release/histopo export --config configs/putnam.toml --format pmtiles [--all]
 ./target/release/histopo export --config configs/putnam.toml --format web
 ./target/release/histopo merge --config configs/region.toml --states configs/tn.toml configs/ky.toml
+./target/release/histopo harmonize-blocks --config <combined> --blocks <cfgs>   # cross-block tone field (blocks.py runs it before combine)
 ./target/release/histopo clean --config configs/putnam.toml [--all-aois] [--prune-clipped] [--drop-ovr] [--dry-run]
 scripts/build.sh --state Tennessee --name tn50s --template configs/tn_1950s.toml   # whole state + progress bar
 scripts/gui.sh [--port 8765]                                                # localhost Area & Edition Planner GUI
@@ -119,7 +120,7 @@ Exit codes: 0 clean, 1 finished with quarantined sheets / QA failures, 2 hard fa
 ## Conventions
 - Shell out to GDAL CLI via `histopo_core::Gdal` (sets PROJ_DATA incl. NADCON5 grids,
   PROJ_ONLY_BEST_DEFAULT=YES). Never call gdal tools without that env. Parallelize with rayon.
-- Preflight (`Gdal::detect`) refuses to run unless NAD27->NAD83 uses the NADCON5 grid.
+- Preflight (`Gdal::detect`, cached by `Gdal::detect_cached` in `<work>/cache/preflight.json`) refuses to run unless NAD27->NAD83 uses the NADCON5 grid and records which regional datums (Old Hawaiian, Puerto Rico, Guam 1963, American Samoa 1962) have a verified grid (`Gdal::supports`); select skips scans on unsupported datums and clip quarantines them.
 - Read each file's CRS; never assume. Catalog datum NAD27/NAD/Unstated == NAD27 (verified on
   samples); mismatch with the file CRS => quarantine.
 - Catalog `product_filesize` is the GeoPDF size, NOT the GeoTIFF: size-check downloads against

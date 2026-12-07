@@ -179,6 +179,8 @@ pub fn write_shapes(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, ava
     Ok(rep)
 }
 
+/// Today's date in UTC (`YYYY-MM-DD`), the `built` attribute of the shapefiles. Always UTC so the
+/// value does not depend on the machine's time zone.
 fn chrono_now() -> String {
     // seconds since epoch, ISO-like without a chrono dependency
     let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);

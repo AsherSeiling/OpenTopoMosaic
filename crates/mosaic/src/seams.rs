@@ -97,6 +97,29 @@ pub fn find(sheets: &[&Sheet]) -> Vec<SeamGeom> {
     out
 }
 
+/// As `find`, for a layer whose `regions` (scan_id -> fill region) mark its gap-filler sheets. Edges
+/// between two primaries are unchanged. An edge that involves a filler is kept only along the stretch
+/// where both real neatline edges coincide and the filler's region reaches the edge
+/// (`histopo_core::geom::filler_edge_stretch`); the geometry is trimmed to that stretch.
+pub fn find_with_fillers(sheets: &[&Sheet], regions: &BTreeMap<u64, &histopo_core::FillRegion>) -> Vec<SeamGeom> {
+    let by_id: BTreeMap<u64, &Sheet> = sheets.iter().map(|s| (s.scan_id, *s)).collect();
+    let mut out = Vec::new();
+    for (a, b, o, g0, g1) in find(sheets) {
+        let (ra, rb) = (regions.get(&a).copied(), regions.get(&b).copied());
+        if ra.is_none() && rb.is_none() {
+            out.push((a, b, o, g0, g1));
+            continue;
+        }
+        let ew = o == 'V';
+        let (Some(sa), Some(sb)) = (by_id.get(&a), by_id.get(&b)) else { continue };
+        if let Some((from, to)) = histopo_core::geom::filler_edge_stretch(sa, sb, ew, ra, rb) {
+            let (p0, p1) = if ew { ([g0[0], from], [g1[0], to]) } else { ([from, g0[1]], [to, g1[1]]) };
+            out.push((a, b, o, p0, p1));
+        }
+    }
+    out
+}
+
 /// Transform geographic points of one datum to EPSG:3857.
 pub fn to_3857(gdal: &Gdal, epsg: u32, pts: &[[f64; 2]]) -> Result<Vec<[f64; 2]>> {
     let input: String = pts.iter().map(|p| format!("{} {}\n", p[0], p[1])).collect();
@@ -272,7 +295,8 @@ pub fn process(gdal: &Gdal, vrt: &Path, size: (i64, i64), gt: [f64; 6], seam: Se
 /// Compose `[xoff..xoff+xs, yoff..yoff+ys]` directly from plain GeoTIFF inputs via `tiff` window
 /// decoding when every input overlapping the window is a north-up `-tap`-aligned RGBA TIFF, or (with
 /// `cog`) a mosaic GoogleMapsCompatible JPEG COG decoded by `crate::cog::read_rgba_window`.
-fn read_window_direct(sources: &[(PathBuf, [f64; 4])], cog: bool, gt: [f64; 6], xoff: i64, yoff: i64, xs: i64, ys: i64) -> Option<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+fn read_window_direct(sources: &[(PathBuf, [f64; 4])], fields: &[Option<std::sync::Arc<crate::harmonize::Field>>], cog: bool, gt: [f64; 6], xoff: i64, yoff: i64, xs: i64, ys: i64) -> Option<Vec<u8>> {
     if sources.is_empty() || gt[1] <= 0.0 || gt[5] >= 0.0 || xs <= 0 || ys <= 0 {
         return None;
     }
@@ -287,7 +311,7 @@ fn read_window_direct(sources: &[(PathBuf, [f64; 4])], cog: bool, gt: [f64; 6], 
 
     let mut out = vec![0u8; 4 * n];
     let mut hits = 0usize;
-    for (src, ext) in sources {
+    for (si_idx, (src, ext)) in sources.iter().enumerate() {
         let ix0 = wx0.max(ext[0]);
         let ix1 = wx1.min(ext[2]);
         let iy0 = wy0.max(ext[1]);
@@ -313,6 +337,10 @@ fn read_window_direct(sources: &[(PathBuf, [f64; 4])], cog: bool, gt: [f64; 6], 
         } else {
             histopo_core::raster::read_rgba_window_bsq(src, sx0 as usize, sy0 as usize, cw, ch).ok()?
         };
+        let mut sub = sub;
+        if let Some(Some(f)) = fields.get(si_idx) {
+            f.apply_bsq(&mut sub, sx0 as usize, sy0 as usize, cw, ch, ((ext[2] - ext[0]) / rx).round() as usize, ((ext[3] - ext[1]) / ry).round() as usize);
+        }
         let sn = cw * ch;
         for yy in 0..ch {
             for xx in 0..cw {
@@ -360,7 +388,25 @@ pub fn process_with_sources(
     dir: &Path,
     internal_mask: bool,
 ) -> Result<Seam> {
-    process_inner(gdal, vrt, sources, false, size, gt, seam, fix_px, dir, internal_mask)
+    process_inner(gdal, vrt, sources, &[], false, size, gt, seam, fix_px, dir, internal_mask)
+}
+
+/// As `process_with_sources`, with a colour harmonisation field per source (parallel to `sources`):
+/// the seam is measured and repaired on the harmonised pixels, so the patch matches the
+/// harmonised sheets it is composited over. `sources` must be non-empty (direct path only).
+#[allow(clippy::too_many_arguments)]
+pub fn process_with_sources_harm(
+    gdal: &Gdal,
+    vrt: &Path,
+    sources: &[(PathBuf, [f64; 4])],
+    fields: &[Option<std::sync::Arc<crate::harmonize::Field>>],
+    size: (i64, i64),
+    gt: [f64; 6],
+    seam: SeamGeom,
+    fix_px: i64,
+    dir: &Path,
+) -> Result<Seam> {
+    process_inner(gdal, vrt, sources, fields, false, size, gt, seam, fix_px, dir, false)
 }
 
 /// Like `process_with_sources`, but `sources` are mosaic block COGs (GoogleMapsCompatible JPEG +
@@ -379,7 +425,7 @@ pub fn process_with_cog_sources(
     fix_px: i64,
     dir: &Path,
 ) -> Result<Seam> {
-    process_inner(gdal, vrt, cogs, true, size, gt, seam, fix_px, dir, true)
+    process_inner(gdal, vrt, cogs, &[], true, size, gt, seam, fix_px, dir, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +433,7 @@ fn process_inner(
     gdal: &Gdal,
     vrt: &Path,
     sources: &[(PathBuf, [f64; 4])],
+    fields: &[Option<std::sync::Arc<crate::harmonize::Field>>],
     cog_sources: bool,
     size: (i64, i64),
     gt: [f64; 6],
@@ -411,9 +458,10 @@ fn process_inner(
     std::fs::create_dir_all(dir)?;
     let stem = dir.join(format!("seam_{a}_{b}"));
     let bin = stem.with_extension("bin");
-    let raw = if let Some(buf) = read_window_direct(sources, cog_sources, gt, xoff, yoff, xs, ys) {
+    let raw = if let Some(buf) = read_window_direct(sources, fields, cog_sources, gt, xoff, yoff, xs, ys) {
         buf
     } else {
+        anyhow::ensure!(fields.iter().all(Option::is_none), "seam {a}/{b}: harmonised sources cannot be read directly (the VRT would be uncorrected)");
         let srcwin: Vec<String> = [xoff, yoff, xs, ys].iter().map(|v| v.to_string()).collect();
         let mut args: Vec<std::ffi::OsString> = ["-q", "-of", "ENVI", "-co", "INTERLEAVE=BSQ", "-b", "1", "-b", "2", "-b", "3", "-b", "4", "-srcwin"].iter().map(Into::into).collect();
         args.extend(srcwin.iter().map(Into::into));
@@ -780,8 +828,13 @@ fn cleanup(stem: &Path) {
 /// Seams of one layer in EPSG:3857, batching `gdaltransform` once per geographic EPSG
 /// (so 1,400+ seam endpoints resolve in 1-2 subprocesses instead of ~1,400).
 pub fn locate(gdal: &Gdal, sheets: &BTreeMap<u64, Sheet>, ids: &[u64]) -> Result<Vec<SeamGeom>> {
+    locate_with_fillers(gdal, sheets, ids, &BTreeMap::new())
+}
+
+/// As `locate`; `regions` marks the gap-filler sheets among `ids` (see `find_with_fillers`).
+pub fn locate_with_fillers(gdal: &Gdal, sheets: &BTreeMap<u64, Sheet>, ids: &[u64], regions: &BTreeMap<u64, &histopo_core::FillRegion>) -> Result<Vec<SeamGeom>> {
     let list: Vec<&Sheet> = ids.iter().filter_map(|id| sheets.get(id)).collect();
-    let found = find(&list);
+    let found = find_with_fillers(&list, regions);
     if found.is_empty() {
         return Ok(vec![]);
     }
@@ -879,6 +932,32 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert!(s.iter().any(|x| x.0 == 1 && x.1 == 2 && x.2 == 'V'));
         assert!(s.iter().any(|x| x.0 == 1 && x.1 == 3 && x.2 == 'H'));
+    }
+
+    #[test]
+    fn filler_seams_follow_the_coincident_neatline_stretch() {
+        use histopo_core::FillRegion;
+        let mut a = sheet(1, -85.5, 36.0);
+        let mut f = sheet(2, -85.375, 36.0); // filler east of a, same datum
+        let mut g = sheet(3, -85.375, 36.125); // another filler, north of f
+        for s in [&mut a, &mut f, &mut g] {
+            s.datum = "NAD83".into();
+        }
+        // f's region touches its west neatline (x = -85.375) over lat 36.02..36.08 only.
+        let rf = FillRegion { rects: vec![[-85.375, 36.02, -85.3, 36.08]] };
+        // g's region stays off every neatline it shares with f (south edge y = 36.125 not reached).
+        let rg = FillRegion { rects: vec![[-85.36, 36.13, -85.3, 36.2]] };
+        let regions: BTreeMap<u64, &FillRegion> = [(2, &rf), (3, &rg)].into_iter().collect();
+        let found = find_with_fillers(&[&a, &f, &g], &regions);
+        let ab = found.iter().find(|s| s.0 == 1 && s.1 == 2).expect("primary-filler seam");
+        assert_eq!(ab.2, 'V');
+        assert_eq!((ab.3, ab.4), ([-85.375, 36.02], [-85.375, 36.08]), "trimmed to the stretch the region reaches");
+        assert!(!found.iter().any(|s| s.1 == 3 || s.0 == 3), "a region boundary that is not the neatline is no seam: {found:?}");
+        // Without regions (all primaries) the full shared edges are kept.
+        assert_eq!(find_with_fillers(&[&a, &f, &g], &BTreeMap::new()), find(&[&a, &f, &g]));
+        // A filler on another datum does not share a true edge.
+        f.datum = "Old Hawaiian".into();
+        assert!(find_with_fillers(&[&a, &f], &regions).is_empty());
     }
 
     #[test]

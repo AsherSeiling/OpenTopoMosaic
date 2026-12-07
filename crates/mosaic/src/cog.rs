@@ -265,12 +265,10 @@ pub(crate) fn pack_bits(alpha: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn decode_jpeg_rgb(bytes: &[u8]) -> Result<Vec<u8>> {
-    // jpeg-decoder implements libjpeg's "fancy" h2v2 chroma upsampling: max diff 3 / mean 0.04-0.08
-    // vs GDAL (libjpeg-turbo) on the parity corpus, versus max 4 / mean 0.24-0.37 for zune-jpeg.
-    let mut d = jpeg_decoder::Decoder::new(std::io::Cursor::new(bytes));
-    let px = d.decode().map_err(|e| anyhow::anyhow!("JPEG decode: {e}"))?;
-    anyhow::ensure!(px.len() == TS_PX * 3, "unexpected JPEG tile size ({} bytes decoded)", px.len());
-    Ok(px)
+    // libjpeg-turbo (the library GDAL/libtiff use): bit-exact with GDAL's decode of these tiles.
+    let d = histopo_core::turbojpeg::decode(bytes)?;
+    anyhow::ensure!(d.channels == 3 && d.data.len() == TS_PX * 3, "unexpected JPEG tile size ({} bytes decoded)", d.data.len());
+    Ok(d.data)
 }
 
 pub(crate) struct Cog {
@@ -658,7 +656,7 @@ mod tests {
             decode_stats(&gdal, cog, dir.path(), &format!("{label} zune"), &zune_decode);
             decode_stats(&gdal, cog, dir.path(), &format!("{label} decode_jpeg_rgb"), &decode_jpeg_rgb);
             let (mx, mean, ..) = decode_stats(&gdal, cog, dir.path(), &format!("{label} (assert)"), &decode_jpeg_rgb);
-            assert!(mx <= 3 && mean < 0.1, "{label}: max {mx} mean {mean}");
+            assert!(mx == 0, "{label}: libjpeg-turbo decode must match GDAL exactly: max {mx} mean {mean}");
         }
         // decode-only throughput (single thread)
         let c = Cog::open(&ink).unwrap();

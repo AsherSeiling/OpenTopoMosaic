@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bump when detection or fitting changes.
-pub const DISTORTION_VERSION: u32 = 1;
+pub const DISTORTION_VERSION: u32 = 2;
 
 /// Samples per edge.
 const SAMPLES: usize = 24;

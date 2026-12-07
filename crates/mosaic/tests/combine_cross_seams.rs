@@ -113,7 +113,7 @@ fn setup(gdal: &Gdal, root: &Path) -> Setup {
         let b = if i == 0 { Bounds { west, south: lat_s, east: lon_e, north: lat_n } } else { Bounds { west: lon_e, south: lat_s, east, north: lat_n } };
         let mut sheets = BTreeMap::new();
         sheets.insert(i as u64 + 1, sheet(i as u64 + 1, b));
-        let plan = Plan {
+        let plan = Plan { fill_regions: Default::default(),
             aoi_name: name,
             created: "now".into(),
             sheets,
@@ -216,7 +216,7 @@ fn cross_block_seams_direct_matches_gdal_fallback_and_spawns_nothing() {
         }
     }
     eprintln!("patch RGB diff (fallback vs direct): mean {:.4} max {maxd}, {over4} of {cnt} samples differ by more than 4", sum / cnt as f64);
-    // JPEG chroma-upsampling differences (jpeg-decoder vs libjpeg-turbo) only show on 1-px high-contrast edges.
+    // Residual JPEG re-encode differences between the patch writers only show on 1-px high-contrast edges.
     assert!(sum / (cnt as f64) < 1.0 && (over4 as f64) < 0.005 * cnt as f64, "patch pixels differ: mean {} over4 {over4}", sum / cnt as f64);
 
     // the final addalpha VRT over [COGs, patch] reproduces the patch wherever its mask is set

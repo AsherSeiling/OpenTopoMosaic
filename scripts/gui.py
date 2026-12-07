@@ -32,6 +32,9 @@ import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from pdf_report import PdfReport  # noqa: E402
+import block_packing  # noqa: E402
+import progress_model  # noqa: E402
+from progress_model import ProgressTracker  # noqa: E402
 
 TIGERWEB_STATE_URL = (
     "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/State_County/MapServer/0/query"
@@ -47,6 +50,39 @@ BAND_PRESETS = {
     "250k": {"scales": [250000], "grid_sizes": []},
     "multiscale": {"scales": [20000, 21120, 24000, 25000, 30000, 31680], "grid_sizes": ["7.5 X 7.5 Minute"]},
 }
+
+# Output-size model, calibrated on the real Maine block (32 quads at 45N, z15): 154 MB COG for
+# 373.5 Mpx of opaque pixels = 0.41 MB / Mpx. Raw GeoTIFF downloads ~8 MB per lower-48 7.5' quad
+# (scaled by the quad's ground-area weight). Native scan pixel ~2.025 m on the ground at 1:24k
+# (measured 2.155 m in EPSG:3857 at Hawaii's 20N), proportional to map scale.
+COG_MB_PER_MPX = 0.41
+RAW_MB_PER_QUAD = 8.0
+NATIVE_GROUND_M_24K = 2.025
+WM_EQUATOR_RES_Z0 = 156543.03392804097
+WM_M_PER_DEG = 111319.49079327357
+UPSAMPLE_TOLERANCE = 0.10
+
+
+def est_cell_sizes(bounds: tuple[float, float, float, float], scale: float = 24000.0) -> tuple[float, float, int]:
+    """(est COG MB, est raw download MB, band zoom) for one quad footprint (west, south, east, north).
+
+    Pixels = Web-Mercator area of the footprint at the zoom the pipeline would pick (finest zoom not
+    finer than the native pixel size / (1 + upsample_tolerance)), so quads widen/stretch with
+    latitude: a z16 quad at 25N has ~1.3x the pixels of one at 45N (which runs at z15).
+    """
+    w, s, e, n = bounds
+    lat_mid = max(-85.0, min(85.0, (s + n) / 2))
+    native_wm = NATIVE_GROUND_M_24K * (float(scale) / 24000.0) / math.cos(math.radians(lat_mid))
+    zoom = int(math.floor(math.log2(WM_EQUATOR_RES_Z0 * (1.0 + UPSAMPLE_TOLERANCE) / native_wm)))
+    res = WM_EQUATOR_RES_Z0 / (2 ** zoom)
+
+    def merc_y(lat: float) -> float:
+        lat = max(-85.0, min(85.0, lat))
+        return WM_M_PER_DEG * math.degrees(math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)))
+
+    px = (e - w) * WM_M_PER_DEG * abs(merc_y(n) - merc_y(s)) / (res * res)
+    return px / 1e6 * COG_MB_PER_MPX, RAW_MB_PER_QUAD * block_packing.cell_weight((w, s, e, n)), zoom
+
 
 MULTISCALE_BANDS = [
     {"name": "250k", "scales": [250000], "grid_sizes": ["1 X 2 Degree"], "visible_below": 5000000},
@@ -378,7 +414,9 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
     avail_year_hist: collections.Counter[int] = collections.Counter()
     winner_ids: set[int] = set()
     covered = 0
+    est_cog = est_dl = 0.0
     total_cells = len(all_cells_bounds)
+    cell_rows: list[tuple[tuple[float, float, float, float], bool, int | None]] = []
     render_limit = int(params.get("render_limit") or 2000)
     detail_limit = int(params.get("detail_limit") or 1500)
     use_blocks = total_cells > render_limit
@@ -399,20 +437,15 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
 
         if winner is not None:
             covered += 1
+            c_mb, d_mb, _z = est_cell_sizes(bounds, float(winner["scale"] or 24000))
+            est_cog += c_mb
+            est_dl += d_mb
             winner_ids.add(int(winner["scan_id"]))
             if winner["date_on_map"] is not None:
                 year_hist[int(winner["date_on_map"])] += 1
 
         if use_blocks:
-            bw = math.floor(bounds[0]) * 1.0
-            bs = math.floor(bounds[1] * 2.0) / 2.0
-            bkey = (bw, bs)
-            blk = blocks_agg.setdefault(bkey, {"total": 0, "covered": 0, "years": []})
-            blk["total"] += 1
-            if winner is not None:
-                blk["covered"] += 1
-                if winner["date_on_map"] is not None:
-                    blk["years"].append(int(winner["date_on_map"]))
+            cell_rows.append((bounds, winner is not None, int(winner["date_on_map"]) if winner is not None and winner["date_on_map"] is not None else None))
         else:
             cell_entry = {
                 "cell_key": ck,
@@ -426,17 +459,28 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
 
     blocks_out = []
     if use_blocks:
-        for (bw, bs), info in sorted(blocks_agg.items()):
+        # the blocks scripts/blocks.py would build (adaptive packing of true footprints)
+        fps = [block_packing.fp_round(b) for b, _, _ in cell_rows]
+        packed = block_packing.pack_blocks(sorted(set(fps)))
+        owner = {fp: i for i, blk in enumerate(packed) for fp in blk["cells"]}
+        agg = [{"total": 0, "covered": 0, "years": []} for _ in packed]
+        for fp, (_, cov, yr) in zip(fps, cell_rows):
+            info = agg[owner[fp]]
+            info["total"] += 1
+            if cov:
+                info["covered"] += 1
+                if yr is not None:
+                    info["years"].append(yr)
+        for blk, info in zip(packed, agg):
             yrs = sorted(info["years"])
-            med_yr = yrs[len(yrs) // 2] if yrs else None
-            lon_tag = f"e{abs(bw)*100:05.0f}" if bw >= 0 else f"w{abs(bw)*100:05.0f}"
-            lat_tag = f"{abs(bs)*100:04.0f}"
+            bw, bs, be, bn = block_packing.block_bbox(blk["cells"])
             blocks_out.append({
-                "block_id": f"{lon_tag}_{lat_tag}",
-                "bounds": [bw, bs, bw + 1.0, bs + 0.5],
+                "block_id": block_packing.block_name("", blk["anchor"]).lstrip("_"),
+                "bounds": [bw, bs, be, bn],
                 "total_cells": info["total"],
                 "covered_cells": info["covered"],
-                "median_year": med_yr,
+                "median_year": yrs[len(yrs) // 2] if yrs else None,
+                "weight": round(block_packing.block_weight(blk["cells"]), 1),
             })
 
     coverage_pct = round(100.0 * covered / total_cells, 1) if total_cells else 0.0
@@ -503,8 +547,8 @@ def select_editions(db_path: pathlib.Path, params: dict, work_dir: pathlib.Path 
             "total_candidates": sum(len(v) for v in by_cell.values()),
             "year_min": years_used[0] if years_used else None,
             "year_max": years_used[-1] if years_used else None,
-            "est_download_mb": round(covered * 8.0, 1),
-            "est_cog_mb": round(covered * 13.6, 1),
+            "est_download_mb": round(est_dl, 1),
+            "est_cog_mb": round(est_cog, 1),
             "est_time": {
                 "total_seconds": round(total_secs),
                 "label": _format_duration(total_secs) if covered else "0 sec",
@@ -876,8 +920,11 @@ class RunnerState:
         self.exit_code: int | None = None
         self.progress_pct = 0
         self.progress_label = "Idle"
+        self.tracker: ProgressTracker | None = None
+        self.cancelled = False
+        self.started_at: float | None = None
 
-    def start(self, cmd: list[str], cwd: pathlib.Path) -> tuple[bool, str]:
+    def start(self, cmd: list[str], cwd: pathlib.Path, meta: dict | None = None) -> tuple[bool, str]:
         with self.lock:
             if self.proc is not None and self.proc.poll() is None:
                 return False, "A histopo process is already running."
@@ -887,6 +934,9 @@ class RunnerState:
             self.exit_code = None
             self.progress_pct = 5
             self.progress_label = "Starting…"
+            self.cancelled = False
+            self.started_at = time.time()
+            self.tracker = ProgressTracker(meta or {"kind": "other", "title": " ".join(cmd[:3])}, self.started_at)
             self.proc = subprocess.Popen(
                 cmd,
                 cwd=str(cwd),
@@ -905,6 +955,8 @@ class RunnerState:
             s = line.rstrip("\n")
             with self.lock:
                 self.lines.append(s)
+                if self.tracker is not None:
+                    self.tracker.feed_line(s)
                 self.progress_pct, self.progress_label = _parse_stage_progress(
                     s, self.progress_pct, self.progress_label
                 )
@@ -913,16 +965,26 @@ class RunnerState:
             self.exit_code = rc
             self.progress_pct = 100 if rc in (0, 1) else self.progress_pct
             self.status = "done" if rc == 0 else ("warning" if rc == 1 else "failed")
-            self.progress_label = f"Finished ({self.status})"
+            self.progress_label = "Cancelled" if self.cancelled else f"Finished ({self.status})"
 
     def snapshot(self) -> dict:
         with self.lock:
+            tracker, running = self.tracker, self.status == "running"
+            exit_code, cancelled = self.exit_code, self.cancelled
+            started = self.started_at
+            status, rc_now, label, pct_now = self.status, self.exit_code, self.progress_label, self.progress_pct
+        # The tracker reads files (cached ~1 s): keep that outside the runner lock.
+        progress = tracker.snapshot(running, exit_code, cancelled) if tracker is not None else None
+        with self.lock:
             return {
-                "status": self.status,
+                "cancelled": cancelled,
+                "started_at": started,
+                "progress": progress,
+                "status": status,
                 "cmd": self.cmd,
-                "exit_code": self.exit_code,
-                "progress_pct": self.progress_pct,
-                "progress_label": self.progress_label,
+                "exit_code": rc_now,
+                "progress_pct": pct_now,
+                "progress_label": label,
                 "lines": list(self.lines),
             }
 
@@ -933,6 +995,7 @@ class RunnerState:
             self.proc.terminate()
             self.lines.append("--- Run cancelled by user (SIGTERM) ---")
             self.progress_label = "Cancelled"
+            self.cancelled = True
             return True, "Sent stop signal."
 
 
@@ -1545,7 +1608,16 @@ class GuiHandler(http.server.BaseHTTPRequestHandler):
                 cmd = [str(binary), mode, "--config", str(cfg_path)]
                 if mode == "run":
                     cmd.append("--resume")
-            ok, msg = ctx["runner"].start(cmd, ctx["repo"])
+            kind = {"run": "aoi_run", "plan": "aoi_plan", "blocks_run": "blocks_run", "blocks_plan": "blocks_plan"}.get(mode, "other")
+            titles = {
+                "plan": "Previewing plan", "run": "Building mosaic", "blocks_plan": "Planning blocks",
+                "blocks_run": "Building blocks", "clean": "Cleaning work files", "align_check": "Checking alignment",
+                "align_apply": "Checking alignment", "export_pmtiles": "Exporting PMTiles", "export_web": "Exporting web tiles",
+                "years_audit": "Auditing edition years", "bench_compare": "Comparing runs",
+            }
+            meta = {"kind": kind, "mode": mode, "aoi_name": aoi_name, "work": str(ctx["work"]),
+                    "title": f"{titles.get(mode, mode)}: {aoi_name}"}
+            ok, msg = ctx["runner"].start(cmd, ctx["repo"], meta)
             self._send_json({"ok": ok, "message": msg}, 200 if ok else 409)
             return
 

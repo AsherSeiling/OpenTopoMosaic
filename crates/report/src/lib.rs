@@ -513,8 +513,26 @@ pub fn summary(inp: &Input) -> Value {
             .used
             .iter()
             .filter_map(|(id, _)| plan.sheets.get(id))
-            .map(|s| serde_json::json!({"scan_id": s.scan_id, "name": s.map_name, "state": s.state, "year": s.date_on_map, "imprint": s.imprint_year, "scale": s.scale, "print": s.print_release, "datum": s.datum, "qa": qa_by.get(&s.scan_id)}))
+            .map(|s| serde_json::json!({"scan_id": s.scan_id, "name": s.map_name, "state": s.state, "year": s.date_on_map, "imprint": s.imprint_year, "scale": s.scale, "print": s.print_release, "datum": s.datum, "qa": qa_by.get(&s.scan_id), "georef": georef_of(layout, plan, s)}))
             .collect();
+        // Scans without a published GeoTIFF: rasterised from the GeoPDF and georeferenced by clip
+        // (PDF registration confirmed by the neatline fit); the sidecar keeps the fit numbers.
+        let selfgeo: Vec<Value> = ys
+            .used
+            .iter()
+            .filter_map(|(id, _)| plan.sheets.get(id))
+            .filter(|s| georef_of(layout, plan, s).is_some())
+            .map(|s| {
+                let sc = plan.sheet_band.get(&s.scan_id).and_then(|b| read_json::<histopo_core::ClippedSheet>(&layout.clipped_meta(b, s.scan_id)).ok());
+                let d = sc.as_ref().and_then(|c| c.distortion.as_ref());
+                serde_json::json!({
+                    "scan_id": s.scan_id, "name": s.map_name, "year": s.date_on_map, "source": "GeoPDF",
+                    "edges_found": d.map(|d| d.edges_found.iter().filter(|f| **f).count()),
+                    "mean_px": d.map(|d| d.mean_px), "max_px": d.map(|d| d.max_px),
+                })
+            })
+            .collect();
+        out["self_georeferenced"] = selfgeo.into();
         out["coverage"] = plan.layers.iter().filter(|l| l.publish).map(|l| (format!("{}/{}", l.epoch, l.band), serde_json::json!(l.aoi_coverage))).collect::<serde_json::Map<_, _>>().into();
         out["years"] = serde_json::json!({
             "quads": ys.used.len(), "min": ys.min, "max": ys.max, "median": ys.median, "imprint_min": ys.imprint_min, "imprint_max": ys.imprint_max,
@@ -586,6 +604,12 @@ pub fn markdown(r: &Value) -> String {
         let _ = writeln!(m, "\n## Quads used\n\n| scan_id | name | year | imprint | print | datum | QA |\n|---|---|---|---|---|---|---|");
         for x in sh {
             let _ = writeln!(m, "| {} | {} | {} | {} | {} | {} | {} |", x["scan_id"], s(&x["name"]), x["year"], x["imprint"], s(&x["print"]), s(&x["datum"]), s(&x["qa"]));
+        }
+    }
+    if let Some(sg) = r["self_georeferenced"].as_array().filter(|a| !a.is_empty()) {
+        let _ = writeln!(m, "\n## Self-georeferenced quads ({})\n\nNo GeoTIFF is published for these scans (catalog `Unregistered`); the GeoPDF was rasterised and georeferenced from its own registration, confirmed by the neatline fit (quarantined otherwise).\n\n| scan_id | name | year | neatline edges found | mean / max deviation px |\n|---|---|---|---|---|", sg.len());
+        for x in sg {
+            let _ = writeln!(m, "| {} | {} | {} | {}/4 | {} / {} |", x["scan_id"], s(&x["name"]), x["year"], x["edges_found"], x["mean_px"].as_f64().map(|v| format!("{v:.1}")).unwrap_or_default(), x["max_px"].as_f64().map(|v| format!("{v:.1}")).unwrap_or_default());
         }
     }
     let _ = writeln!(m, "\n## Outputs\n\n- shapefiles: {}", r["shapefiles"]);
@@ -798,7 +822,7 @@ pub fn write_pdf(inp: &Input) -> Result<PathBuf> {
                 format!("1:{}", x["scale"]),
                 s(&x["print"]),
                 s(&x["datum"]),
-                x["qa"].as_str().unwrap_or("-").to_string(),
+                format!("{}{}", x["qa"].as_str().unwrap_or("-"), if x["georef"] == "self" { " (self-georef)" } else { "" }),
             ]
         })
         .collect();
@@ -830,4 +854,14 @@ fn save_all(d: Doc, layout: &Layout, r: &Value) -> Result<PathBuf> {
         std::fs::copy(src, hist.join(format!("report_{stamp}.{ext}")))?;
     }
     Ok(path)
+}
+
+/// Georeferencing marker of a sheet: the clip sidecar's `georef` when present, else inferred from the source URL
+/// (sidecars written before the field existed).
+fn georef_of(layout: &histopo_core::Layout, plan: &histopo_core::Plan, s: &histopo_core::Sheet) -> Option<&'static str> {
+    let sidecar = plan.sheet_band.get(&s.scan_id).and_then(|b| read_json::<histopo_core::ClippedSheet>(&layout.clipped_meta(b, s.scan_id)).ok());
+    match sidecar.and_then(|c| c.georef) {
+        Some(_) => Some("self"),
+        None => s.is_geopdf().then_some("self"),
+    }
 }

@@ -179,8 +179,9 @@ For PMTiles output from a mosaic-built `.tif` COG (GoogleMapsCompatible, 256 px 
 ## Zero-spawn cross-block seams (`combine.rs`, `seams::process_with_cog_sources`, `raster::write_rgb_mask_overviews_geotiff`)
 A cross-block seam used to cost three GDAL processes (`gdal_translate` window read from the combined VRT, `gdal_translate -mask` patch write, `gdaladdo` patch overviews). `combine` now passes the block COGs as in-process sources (`cog::cog_extent` reads each COG's size/extent from its IFDs; they must share the VRT's pixel size, otherwise the whole layer falls back to `gdal_translate`; `HISTOPO_COMBINE_NO_DIRECT=1` forces the fallback). Windows are decoded with `cog::read_rgba_window` and composited in `gdalbuildvrt` order (later on top where alpha > 0); decoded RGB matches GDAL within JPEG decode differences (identical alpha; chroma upsampling differs only on 1-px high-contrast edges, mean < 0.5). The patch is written in-process by `write_rgb_mask_overviews_geotiff`: 3-band pixel-interleaved ZSTD (predictor 2) 256 px tiles, EPSG:3857 GeoKeys, a 1-bit Deflate internal mask, and internal overviews 2/4/8/16/32 (sizes `ceil(w/f)`, 128 px tiles) each with a mask overview; IFD order is GDAL's (image, mask, image overviews, mask overviews). Overviews replicate `gdaladdo -r average` on a masked dataset: each level is computed from the previous one with fractional-footprint weights over valid pixels only, rounded half up; a pixel is valid in the mask overview when any valid source pixel contributes (measured against gdaladdo: mask overviews identical, RGB identical except rare +-1 rounding). `ensure_vrt_overview_list` reads the VRT size via `vrt_size_and_gt`. Per layer `combine` still spawns `gdaltransform` (seam geometry) and 2x `gdalbuildvrt`; per seam it spawns nothing. `OVR_VERSION` is unchanged: external-overview inputs (VRT text + input stamps) already change whenever patches are rewritten.
 
-## Pure-Rust COG writer (`cogwrite.rs`, `mosaic.writer = "rust"`; default `"gdal"`)
-Replaces the final `gdal_translate -of COG` over the layer VRT (the VRT is still built for seam
+## Pure-Rust COG writer (`cogwrite.rs`, `mosaic.writer = "rust"`, the default; `"gdal"` stays selectable)
+Default writer (real-data parity vs the gdal writer on identical clipped inputs: mean abs diff 0.023, PSNR 60.9 dB,
+max 18, 0 alpha mismatches; mosaic stage ~85 s -> ~30 s). Replaces the final `gdal_translate -of COG` over the layer VRT (the VRT is still built for seam
 measurement/QGIS). Ordered RGBA sources (clipped sheets + seam/grid patches; `SourceKind::JpegCog`
 also supported) are composited per XYZ tile (later source on top where alpha > 0, exactly the VRT's
 ComplexSource/UseMaskBand semantics, verified), output extent = union snapped outward to tiles
@@ -200,5 +201,70 @@ quality + versions; overviews hash their 4 children) stored in `<cog>.tiles.json
 are copied byte-for-byte from the old COG, only dirty tiles (and the siblings needed for dirty
 overviews) are composed/encoded; output is byte-identical to a scratch build. `timing_*.json`
 gains `cog_writer`, `cog_tiles_total`, `cog_tiles_reused`. The layer hash includes the writer only
-when it is `rust`. On any writer error the stage falls back to `gdal_translate` with a warning.
+when it is `rust`, so layers built by gdal before the default flipped to `rust` are stale once and are
+rebuilt by the next mosaic stage (mosaic only; clipped sheets, QA and colour caches are untouched, ~30 s
+per layer-size block); set `mosaic.writer = "gdal"` to keep them as they are. On any writer error the stage falls back to `gdal_translate` with a warning.
 Tests: `crates/mosaic/tests/cogwrite.rs` (GDAL parity, validator, incremental, ignored 12k x 8k bench).
+
+## Seam colour harmonisation (`harmonize.rs`, `HARMONIZE_VERSION` 1, `MOSAIC_VERSION` 13; cross-block `blockharm.rs`)
+Problem: after the per-sheet fixed-standard calibration in `clip` the quads still differ by a few to a few tens of levels in paper
+tone and tint intensity (yellowed scans, different woodland green plates), which reads as a patchwork at overview zoom. The fixed
+standard stays the anchor; a smooth per-sheet correction removes only what is left between neighbours. Config (`[mosaic]`):
+`harmonize = true`, `harmonize_strength = 1.0` (prior weight divisor, larger = freer fields, 0 = off), `harmonize_max_offset = 24`
+(levels). It needs `writer = "rust"` (the gdal writer composites the uncorrected VRT, so harmonisation is off there).
+- **Measure** (`measure`): every pair of sheets whose extents come within `REACH = 96` px. In 256-px global cells (bands of 4 cell rows
+  bound memory) only flat background pixels count: opaque, not covered by the other sheet, the four +-3 px neighbours within `FLAT = 8`
+  luminance levels (no ink/lines/text), classified paper (lum >= 225, chroma <= 60, not green), woodland (g-r >= 5, g-b >= 8, lum
+  185..248) or water (b-r >= 15, g-r >= 8, lum 170..240). Per (cell, class) with >= `MIN_PX = 150` pixels on each side: trimmed mean (central 50%)
+  per channel per side and the centroid of the used pixels. This needs no seam geometry or gdaltransform, so it also covers gap-fill
+  (`fill_region`) contacts with irregular borders.
+- **Solve** (`solve`): per channel, dense Cholesky least squares for the 3x3 node offsets of every sheet (bilinear in the sheet's own
+  extent, 9 unknowns per channel): minimise sum (B + omega_B f_B(p_B) - A - omega_A f_A(p_A))^2 + 0.35/s * |f|^2 + 0.6/s * |neighbouring
+  node differences|^2, then clamp to +-`harmonize_max_offset` and round to 0.01. Primaries are solved first; gap-fill sheets are followers solved
+  afterwards against the fixed primaries (primaries never adapt to fillers). Identical sheets give an exactly identity field.
+- **Apply** (`Field::apply_bsq`): `v' = v + f(x, y) * omega(v)` with `omega` = smoothstep of luminance over 120..200 times a linear fade to 0 over
+  the last 6 levels below 255. Pure white paper stays 255 exactly, ink/contours (lum < 120) are untouched, alpha untouched, map detail is
+  not filtered (an offset, no blur).
+- **Where it is applied**: the clipped files are not rewritten. `CogSource.harm` applies the field to every window the Rust COG writer
+  reads, and the field digest is appended to the source id, so the per-tile hashes in `<cog>.tiles.json` change exactly for the tiles
+  of changed fields (`salt` also carries `HARMONIZE_VERSION`; the layer hash carries version, strength and cap). Seams are measured
+  and repaired on the corrected pixels (`seams::process_with_sources_harm` -> `read_window_direct` applies the fields), so seam
+  patches match the corrected sheets they sit on. If a rust-writer error would fall back to gdal on a harmonised layer, the build
+  errors instead (the fallback would composite the uncorrected sheets under corrected patches). Harmonisation is skipped with a warning when
+  grid patch overlays or pruned sheets are present. The kept layer VRT / QGIS project and QA still read the uncorrected clipped files.
+- **Report** `reports/harmonize_<epoch>_<band>.json`: per sheet node offsets, max/mean offset, follower flag; seam statistics before (measured)
+  and predicted after (CIE76 dE of the two sides' background colour and per-channel |diff|); `timing_*.json` gains `harmonize_s`.
+- **Cross-block (`harmonize-blocks`, `blockharm.rs`, `BLOCK_HARMONIZE_VERSION` 1)**: block COGs are baked JPEG, so a step between blocks cannot be
+  fixed in `combine`; it is fixed *before* it, by feeding one extra smooth field per block back into that block's own mosaic (option (a); an
+  edit of the JPEG COGs or of `combine` patches would add generation loss, global per-sheet solves would also change block interiors and need a
+  dense system of 9 x all sheets). Config `[mosaic] harmonize_blocks = true` (needs `harmonize`, rust writer; strength and cap are reused,
+  the block field is capped at `BLOCK_CAP_FRAC = 0.5` of `harmonize_max_offset`). `scripts/blocks.py` runs
+  `histopo harmonize-blocks --config <combined> --blocks <cfgs...>` after all blocks of a combine group are built and before `combine`
+  (skipped with one block, `--no-harmonize-blocks` or `--prune`; failure is logged and the blocks are combined as built).
+  1. Read each block's *own* (pass-1) per-sheet fields from `reports/harmonize_<epoch>_<band>.json` (`sheets[].offsets`; a block without a
+     current report is a fixed **anchor**: measured, never adjusted; a block whose clipped sheets are pruned/missing is **excluded** with a warning).
+  2. `measure_pair` on every pair of sheets of *different* blocks within `REACH = 96` px, reading the lossless clipped GeoTIFFs with the own
+     fields applied (same flat-background trimmed-mean samples as pass 1).
+  3. One joint dense solve (`harmonize::solve_free`, same prior/smoothness/weights as pass 1, free = non-anchor blocks) of a 3x3 node field per
+     block over the union of its sheet extents, anchored to identity (interior nodes far from any boundary stay near 0), clamped to the cap,
+     rounded to 0.01. Blocks are processed in canonical name order and the system is one linear solve, so the result is independent of build
+     order, `--jobs` and the order of `--blocks`; measuring with own fields only (never a previous block field) makes reruns idempotent.
+  4. Output per block `reports/block_field_<epoch>_<band>.json` (version, `sheets_hash`, strength, rect, field, digest; deleted when the field is
+     identity, e.g. an isolated block or a block of pure white paper). The next `run_mosaic` of the block (`harmonize_layer`) adds the field,
+     sampled at each sheet's 3x3 nodes, to the sheet's own field (`BlockField::compose`) and applies the sum in the COG writer and the seam patches;
+     the validated digest enters the layer hash (only when a field exists, so unaffected layers keep their hash and are not rebuilt) and, via
+     the per-sheet field digest, the per-tile hashes: tiles are re-composed from the lossless clipped sources (never decoded from JPEG) and a tile
+     whose sheets' effective fields did not change is copied byte-for-byte. A smooth field normally changes every tile of the block it touches, so
+     the cost is one extra mosaic stage of each *affected* block (~35 s per 20-sheet block incl. the pass-1 re-measure) and ~1 extra JPEG encode of
+     those tiles, no accumulated loss. A field whose sheets/settings no longer match is ignored with a warning.
+  5. Report `<combined>/reports/harmonize_blocks_<epoch>_<band>.json` (per-block status/offsets/digest, boundary count, seam dE76 before and
+     predicted after) with an input hash (versions, strength, cap, per-block sheets hash, status and own-field digests); an unchanged rerun
+     (`--resume`) only reads the reports/fields and hash-checks the block COGs, no pixel is read. `harmonize_layer` also writes `block_field` and
+     `applied_offsets` (own offsets stay in `offsets`) into the block's own report.
+  Limits: the correction is a smooth 3x3 field per block, so a step that varies faster than ~1/2 block along a boundary is only partly removed;
+  a block that already has pass-1 residual steps to its other neighbours is traded off by the solve; blocks must keep their clipped sheets.
+- Validation: `crates/mosaic/tests/blockharm.rs` (two synthetic blocks: boundary step 37 -> 10 summed |dRGB|, seam dE76 4.9 -> 1.5, determinism over block order, white 255 / ink kept, isolated block untouched, up-to-date rerun, stale and anchor cases), `crates/mosaic/tests/harmonize.rs` (synthetic offset shrinks, white/ink protected, caps, identity, followers, end-to-end COG)
+  and the `#[ignore]`d real-data check `tests/harmonize_real.rs` (`HARM_BLOCK`, `HARM_OUT`, `HARM_CAP`, `HARM_STRENGTH`).
+- Real-data result (Oahu block `hawaii_v2_w15800_2100`, 20 sheets, 655 cell samples, cap 24): seam background dE76 mean 4.06 -> 1.99, p95 10.5 ->
+  5.6 (re-measured on the corrected pixels); seams-report `color_step` (Euclidean RGB paper step) mean 9.9 -> 6.5, p95 32.5 -> 14.2. Cost: ~4 s
+  measure (warm cache; ~19 s cold on the external drive), solve < 10 ms, apply cost inside the COG writer lost in noise (layer build 34 s vs 38 s).

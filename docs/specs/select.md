@@ -97,3 +97,85 @@ pub fn build_plan_with(cfg: &Config, aoi: &aoi::Aoi, candidates: &[Sheet], overr
 - Sheet with no date → in `excluded`. Sheet whose scale is in no band → ignored.
 - Edge-touching sheet not eligible. Layer ordering rules for earliest vs latest.
 - `#[ignore]` network test for load_or_fetch.
+
+## Same-scale gap fill (`SELECT_VERSION = 3`)
+When a band sets `grid_sizes`, sheets of the band's own `scales` on another grid (7.5 X 15 Minute,
+"NA", ...) are not primary candidates. For lattice points no primary sheet covers they form a tier
+chosen per point with the epoch rule (same filters as fallback: AOI, blacklist, `exclude_variations`,
+URL, datum, dated unless forced, `in_epoch`); only points still uncovered go to the coarser
+`fallback_scales` tier. Paint order bottom -> top: coarser fallback, same-scale fill, primary.
+`[[bands]] same_scale_fill = false` disables it. `SELECT_VERSION` is part of the plan input hash
+(`reports/plan_input.json`), so `run --resume` re-plans after algorithm changes. Coverage, `avail`
+and `missing_cells` include the tier.
+
+### Fill regions (`Plan::fill_regions`, `SELECT_VERSION = 3`)
+A gap-fill sheet (either tier) is chosen for the lattice points it wins, but its whole footprint
+used to be clipped and painted, so strips of ocean / collar / title block showed next to the
+primary sheets. Now every filler gets `Plan::fill_regions[scan_id]` (`core::model::FillRegion`):
+the square lattice cells (side `LATTICE_STEP_DEG`) of the points it WON (not every point it
+covers), dilated by `FILL_MARGIN_CELLS = 2` steps so it underlaps the primary sheets, merged into
+DISJOINT rectangles (row runs, identical runs of consecutive rows stacked) and clamped to the
+sheet footprint (`fill_region_from_cells`). A region covering the whole footprint is dropped.
+Per-layer cell sets of a sheet are unioned; a sheet that is primary in ANY published layer gets no
+region (clipped outputs are keyed per band/scan, not per layer, so it is clipped whole). Serde:
+`#[serde(default)]`, absent in old plans. `clip` cuts to it, `qa`/`mosaic` skip neatline checks
+and seams for such sheets (see clip.md).
+
+### True footprints and sliver fill (`SELECT_VERSION = 5`)
+Catalog bounds are on each sheet's own map-datum graticule, so a NAD83 1990s quad and its NAD27 /
+Old Hawaiian neighbours do not tile on the ground (up to ~100 m CONUS, ~300 m x 340 m Hawaii).
+`core::footprint::TrueFootprints::compute(gdal, sheets)` converts each sheet's neatline (4 segments
+per edge, 17-vertex ring) to NAD83 with one batched `gdaltransform` per map datum over the unique
+(datum, bounds) cells (same PROJ path as clip's cutline, NADCON5/Hawaii grids; cached per process;
+NAD83 sheets and datums without a transform keep their bounds). `build_plan_fp(.., &TrueFootprints)`
+(`build_plan_with` = identity footprints) then uses the true footprint for AOI intersection, lattice
+containment, gap tiers and fill regions; the AOI stays NAD83/WGS 84.
+
+Sliver fill (geometric, after primary selection and the two gap tiers): covered = true footprints of
+the primary sheets + gap-filler regions; candidates in tier order (epoch pool incl. other editions,
+then same-scale tier, then fallback scales; each by `rule_cmp`) each take `footprint - covered`
+clipped to the AOI, keeping polygons wider than `MIN_SLIVER_WIDTH_DEG` (1.5e-4 deg ~ 15 m,
+width = 2 area / perimeter). Only ENCLOSED sliver pixels count (v5): on the 1e-4 deg grid a pixel is
+kept only if selected primary true footprints are hit on BOTH opposite sides (left and right, or up and
+down) within max(`SLIVER_ENCLOSE_WIDTHS` = 3 x the strip's width, `SLIVER_ENCLOSE_MIN_DEG` = 5.4e-3
+deg ~ 600 m) (`FillShape::enclosed_by`); the rest is dropped before filler/region choice. This keeps
+genuine inter-quad datum gaps and AOI-interior holes and ignores the fake strips along the AOI's outer
+edge (block AOIs are built from catalog footprints in each map's own datum, so an Old Hawaiian quad
+leaves a ~300 m strip beyond its true footprint on outer coasts). Each kept strip becomes a filler (painted under the primaries, above
+the gap tiers) whose `FillRegion` is the strip dilated by clamp(2 x width, 1e-3, 3e-3) deg,
+rasterised on a 1e-4 deg grid anchored at the AOI SW corner (`fillshape::FillShape` row runs ->
+disjoint rects), shifted back into the sheet's map datum by the footprint's mean datum shift and
+clamped to its neatline. Lattice-won fill cells use the same representation (now 1e-4 deg exact
+instead of 0.0025 steps). Planning cost: one `gdaltransform` spawn per datum per plan (~0.1-0.3 s,
+a few thousand points) plus polygon differences per layer.
+
+### Block borders: fill halo and context sheets (`SELECT_VERSION = 8`)
+A block AOI (`scripts/blocks.py`; `properties.block` in its `aoi.geojson`, or an explicit
+`properties.fill_halo` in degrees) is a union of 7.5' cells cut from UNTRANSFORMED catalog bounds and inset by 0.002 deg per
+side, so the strip between two neighbouring blocks (2 x 0.002 plus a datum shift of up to ~0.003 deg; e.g. Makahalau 1956 Old
+Hawaiian vs Kukuihaele 1995 NAD83 at lat 20.0) is in NO block AOI and no block could fill it. `Aoi::fill_domain` = AOI + a
+`BLOCK_FILL_HALO_DEG` = 0.0075 halo around every axis-aligned rectangular component (free-form county outlines are not grown;
+plain AOIs have halo 0 and behave exactly as before). Sheets that only touch the halo are candidates (no lattice points, so they
+never win a lattice point and are never primary); sliver fill takes uncovered pieces inside the domain. The best-preference sheet
+of every catalog cell lying wholly outside the AOI is the neighbouring block's primary ("context"): it counts as covered and as
+solid ground for the enclosure test, is never a filler here, and a filler may underlap it by at most `CONTEXT_UNDERLAP_CELLS`
+(3 fine cells ~30 m; the neighbour block paints it, so a deeper underlap would flip editions across the block border).
+Both blocks derive the same filler for a shared strip (same preference rule), so their COGs agree there.
+Enclosure ground (all AOIs, v8) now also counts the regions of lattice gap fillers and strips already accepted by earlier
+candidates, and each tier of candidates is repeated (up to `SLIVER_TIER_PASSES` = 3) while it still accepts a strip, so a
+four-way datum corner (e.g. the 0.0028 deg notch between Makahalau, Umikoa, Kukuihaele and Honokaa) is filled by the
+preferred same-datum edition instead of a coarse fallback map, independent of candidate order.
+Also in v8: `Sheet::catalog_datum` maps the generic labels NAD / NAD27 / Unstated of a Hawaii sheet to Old Hawaiian
+(`Datum::regional_for_state`; the catalog has no real NAD27 Hawaii sheet, and NAD27 -> NAD83 has no grid in Hawaii, i.e.
+identity, which placed e.g. Waipio 1916 / Makuu 1924 about 0.003 deg = 300 m off). `clip` then re-labels the scan CRS exactly like
+the other Old Hawaiian sheets; the clip hash gets the map datum only for such re-mapped sheets.
+
+## GeoPDF-only ("Unregistered") scans (`SELECT_VERSION = 6`)
+- `BandConfig.use_unregistered` (default `true`): sheets with `Sheet::is_geopdf()` are eligible; `false` excludes
+  them (`Excluded` reason "Unregistered (GeoPDF only; use_unregistered = false)", also from the gap tiers).
+- Tie-break `registered_first` sits right after the edition date in `latest`/`earliest`/`series` (via `latest_cmp`)
+  and `nearest` (after the distance/side/base-vs-imprint keys): a registered GeoTIFF beats a GeoPDF-only scan of
+  equal rank; a newer GeoPDF edition still outranks an older GeoTIFF.
+- GeoPDF scans are not woodland-probe twins (`edition_twins`): the remote probe cannot read a PDF.
+- `CoverageReport.self_georeferenced` lists the selected GeoPDF-only scan ids; plan.json keeps the `.pdf` URL
+  in `Sheet.geotiff_url` (the marker `fetch`/`clip` act on).

@@ -104,3 +104,16 @@ Use `reqwest::blocking` with a generic User-Agent `histopo/0.1` (no personal inf
 - `tnm_sample.json`: 3 items parsed (scan_id 149610 Cookeville 1943 100000 present).
 - Re-ingest replaces rows (count stable). last_sync round-trip.
 - `#[ignore]` network test for `sync` against the real URL is fine.
+
+## GeoPDF link of "Unregistered" scans (`SCHEMA_VERSION = 3`)
+115 CONUS+ rows of the bulk CSV (2026-12: 46 x 1:100k 30x60', 29 x 1:24k 7.5', 13 x 1:25k 7.5', 4 x 1:62.5k, ...)
+have `geotiff_url = "Unregistered"`: no GeoTIFF is published, but `product_url` is a TerraGo **GeoPDF**
+(`prd-tnm.s3.amazonaws.com/.../PDF/<ST>/<scale>/<ST>_<Name>_<id>_<year>_<scale>_geo.pdf`, ~6-33 MB) whose
+embedded scan tiles are ~616-660 ppi and which carries its own georeferencing (sampled: Mahukona, Keawanui
+Bay, Puu Hou, Centerville Landing TN, Eau Claire 1:250k all registered; datum labelled in the PDF's CRS).
+- New nullable column `product_url`; `Catalog::open` adds it to v2 databases (`ALTER TABLE`), `schema_version`
+  stays 2 until a re-ingest, `ensure_fresh` re-ingests the cached bulk zip offline when the version is below 3.
+- `geotiff_url` keeps its meaning in the DB. `row_to_sheet` hands out `Sheet.geotiff_url = product_url`
+  **only** when the stored `geotiff_url` is not http and `product_url` is an http `.pdf`; such a sheet reports
+  `Sheet::is_geopdf()` (URL path ends in `.pdf`). Rows without a PDF link keep `"Unregistered"` (unusable).
+- Tests: `unregistered_rows_expose_the_geopdf_as_their_raster`, `v2_database_gains_product_url_and_needs_reingest`.

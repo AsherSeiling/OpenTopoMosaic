@@ -169,11 +169,11 @@ async fn respond(
 }
 
 fn cfg(concurrency: usize, retries: u32) -> FetchConfig {
-    FetchConfig { concurrency, keep_downloads: false, retries, timeout_secs: 30, max_pending: 32 }
+    FetchConfig { concurrency, keep_downloads: false, retries, timeout_secs: 30, max_pending: 32, pdf_dpi: 600 }
 }
 
 fn job(id: u64, srv: &Server, path: &str, dir: &std::path::Path) -> FetchJob {
-    FetchJob { scan_id: id, url: format!("{}{}", srv.base, path), dest: dir.join(format!("{id}.tif")) }
+    FetchJob { scan_id: id, url: format!("{}{}", srv.base, path), dest: dir.join(format!("{id}.tif")), geopdf: None }
 }
 
 const FAST: Duration = Duration::from_millis(10);

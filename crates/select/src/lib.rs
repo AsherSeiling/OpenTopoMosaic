@@ -1,14 +1,98 @@
 //! histopo-select: AOI loading + epoch/band selection -> `Plan` + coverage report.
 
 use anyhow::Result;
-use geo::{Area, BooleanOps, Contains, Point, Rect};
+use geo::{Area, BooleanOps, BoundingRect, Contains, Coord, LineString, MultiPolygon, Point, Polygon, Rect};
 use histopo_core::config::{EpochConfig, EpochRule};
-use histopo_core::{Config, DecadePolicy, Overrides, Plan, PlannedLayer, Sheet};
+use histopo_core::{Config, DecadePolicy, Overrides, Plan, PlannedLayer, Sheet, TrueFootprint, TrueFootprints};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub mod aoi;
+pub mod fillshape;
+
+use fillshape::FillShape;
+
+/// Bump when the selection algorithm changes; part of the `plan` input hash so `--resume` re-plans.
+/// 2: same-scale gap-fill tier (`same_scale_fill`).
+/// 3: gap-fill sheets carry a `Plan::fill_regions` entry (won lattice cells + margin).
+/// 4: lattice tests use TRUE (NAD83) footprints of each sheet's map datum; geometric sliver fill
+///    (uncovered strips between quads of different datums) with fine-grid `Plan::fill_regions`.
+/// 8: sliver fill reaches across block borders (`Aoi::fill_domain` halo, neighbouring blocks' best
+///    sheets as context); a Hawaii sheet labelled NAD/NAD27/Unstated is Old Hawaiian (`catalog_datum`).
+pub const SELECT_VERSION: u32 = 8;
+
+/// Dilation of a filler's won lattice cells, in lattice steps: it underlaps the primary sheets
+/// (painted on top) so no hairline gap opens along the border.
+pub const FILL_MARGIN_CELLS: i64 = 2;
+
+/// Uncovered strips narrower than this (degrees, ~15 m) are noise (edition-to-edition neatline
+/// jitter), not datum-shift slivers, and are not filled.
+pub const MIN_SLIVER_WIDTH_DEG: f64 = 1.5e-4;
+/// Sliver filler margin around the strip: twice its width, clamped to this range (degrees).
+pub const SLIVER_MARGIN_MIN_DEG: f64 = 1.0e-3;
+pub const SLIVER_MARGIN_MAX_DEG: f64 = 3.0e-3;
+/// Passes over one tier of sliver-fill candidates (see `fill_slivers`).
+pub const SLIVER_TIER_PASSES: usize = 3;
+/// Fine cells (~10 m) a filler may reach under a neighbouring block's primary sheet (`context`).
+pub const CONTEXT_UNDERLAP_CELLS: i64 = 3;
+/// A sliver pixel is kept only if selected primaries lie on both opposite sides within
+/// `max(SLIVER_ENCLOSE_WIDTHS x local sliver width, SLIVER_ENCLOSE_MIN_DEG)` (~600 m). Strips along the
+/// AOI's outer edge (block AOIs are built from untransformed per-datum footprints) fail this.
+pub const SLIVER_ENCLOSE_WIDTHS: f64 = 3.0;
+pub const SLIVER_ENCLOSE_MIN_DEG: f64 = 5.4e-3;
+
+/// Lattice-cell index `(i, j)` of a point (cell = square of side `LATTICE_STEP_DEG`).
+type Cell = (i64, i64);
+
+/// Per-layer outcome used to derive `Plan::fill_regions`.
+#[derive(Default)]
+struct LayerFill {
+    /// scan_id -> used area of that filler sheet in this layer, in TRUE (NAD83) space.
+    filler: HashMap<u64, FillShape>,
+    /// Primary (non-gap-fill) sheets of this layer.
+    primary: Vec<u64>,
+}
+
+fn cell_of(aoi: &aoi::Aoi, (x, y): (f64, f64)) -> Cell {
+    let b = &aoi.bbox;
+    (((x - b.west) / LATTICE_STEP_DEG).floor() as i64, ((y - b.south) / LATTICE_STEP_DEG).floor() as i64)
+}
+
+/// Region (in the sheet's MAP datum) for a filler's used `shape` (true space): rectangles shifted
+/// back by the footprint's datum shift, clamped to the map-datum neatline. None when empty or when
+/// it covers the whole footprint (nothing to restrict).
+pub fn fill_region_from_shape(shape: &FillShape, aoi_bbox: &histopo_core::Bounds, bounds: &histopo_core::Bounds, shift: [f64; 2]) -> Option<histopo_core::FillRegion> {
+    let mut rects: Vec<[f64; 4]> = shape
+        .to_rects((aoi_bbox.west, aoi_bbox.south))
+        .into_iter()
+        .filter_map(|r| {
+            let r = [
+                (r[0] - shift[0]).max(bounds.west),
+                (r[1] - shift[1]).max(bounds.south),
+                (r[2] - shift[0]).min(bounds.east),
+                (r[3] - shift[1]).min(bounds.north),
+            ];
+            (r[2] - r[0] > 1e-9 && r[3] - r[1] > 1e-9).then_some(r)
+        })
+        .collect();
+    if rects.is_empty() {
+        return None;
+    }
+    rects.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let region = histopo_core::FillRegion { rects };
+    let full = (bounds.east - bounds.west) * (bounds.north - bounds.south);
+    (region.area_deg2() < full * (1.0 - 1e-9)).then_some(region)
+}
+
+/// Compact region for a filler that won lattice `cells` (no datum shift): `cells` dilated by
+/// `margin` cells, merged into DISJOINT rectangles and clamped to the footprint.
+pub fn fill_region_from_cells(cells: &BTreeSet<Cell>, margin: i64, aoi_bbox: &histopo_core::Bounds, bounds: &histopo_core::Bounds) -> Option<histopo_core::FillRegion> {
+    if cells.is_empty() {
+        return None;
+    }
+    fill_region_from_shape(&FillShape::from_cells(cells, margin), aoi_bbox, bounds, [0.0, 0.0])
+}
 
 /// Lattice step (degrees) used to estimate coverage.
 pub const LATTICE_STEP_DEG: f64 = 0.0025;
@@ -22,6 +106,10 @@ pub struct CoverageReport {
     pub aoi_points: usize,
     pub layers: Vec<LayerCoverage>,
     pub excluded: Vec<Excluded>,
+    /// Selected scans without a published GeoTIFF ("Unregistered"): rasterised from their GeoPDF and
+    /// georeferenced by `clip` (`Sheet::is_geopdf`).
+    #[serde(default)]
+    pub self_georeferenced: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,17 +140,27 @@ struct Cand<'a> {
     points: Vec<usize>,
 }
 
-fn intersects_aoi(aoi: &aoi::Aoi, s: &Sheet) -> bool {
-    let b = &s.bounds;
-    if !(b.west < aoi.bbox.east
-        && b.east > aoi.bbox.west
-        && b.south < aoi.bbox.north
-        && b.north > aoi.bbox.south)
-    {
+/// A sheet's true (NAD83) footprint with its polygon.
+struct Fp {
+    fp: TrueFootprint,
+    poly: Polygon<f64>,
+}
+
+impl Fp {
+    fn new(fp: TrueFootprint) -> Self {
+        let poly = Polygon::new(LineString::from(fp.ring.iter().map(|p| Coord { x: p[0], y: p[1] }).collect::<Vec<_>>()), vec![]);
+        Self { fp, poly }
+    }
+}
+
+/// Whether the footprint overlaps `region` (the AOI, or its sliver-fill domain: AOI + halo).
+fn intersects_region(region: &MultiPolygon<f64>, f: &Fp) -> bool {
+    let Some(r) = mp_bbox(region) else { return false };
+    let b = &f.fp.bbox;
+    if !(b.west < r[2] && b.east > r[0] && b.south < r[3] && b.north > r[1]) {
         return false;
     }
-    let rect = Rect::new((b.west, b.south), (b.east, b.north)).to_polygon();
-    aoi.polygon.intersection(&rect).unsigned_area() > MIN_INTERSECT_AREA
+    region.intersection(&f.poly).unsigned_area() > MIN_INTERSECT_AREA
 }
 
 fn lattice(aoi: &aoi::Aoi) -> Vec<(f64, f64)> {
@@ -87,6 +185,12 @@ fn standard_first(a: &Sheet, b: &Sheet) -> Ordering {
     (a.print_release == "Standard").cmp(&(b.print_release == "Standard"))
 }
 
+/// Tie-break placed right after the edition date in every epoch rule: a registered GeoTIFF beats a
+/// GeoPDF-only ("Unregistered") scan of equal rank, which needs self-georeferencing in `clip`.
+fn registered_first(a: &Sheet, b: &Sheet) -> Ordering {
+    (!a.is_geopdf()).cmp(&!b.is_geopdf())
+}
+
 /// A scan counts as having the woodland tint at or above this share of sampled pixels.
 pub const WOODLAND_MIN_SHARE: f64 = 0.01;
 
@@ -95,6 +199,7 @@ pub const WOODLAND_MIN_SHARE: f64 = 0.01;
 fn latest_cmp(a: &Sheet, b: &Sheet, wood: &dyn Fn(&Sheet) -> bool) -> Ordering {
     a.date_on_map
         .cmp(&b.date_on_map)
+        .then_with(|| registered_first(a, b))
         .then_with(|| wood(a).cmp(&wood(b)))
         .then_with(|| standard_first(a, b))
         .then_with(|| a.imprint_year.cmp(&b.imprint_year)) // None < Some => None last
@@ -106,6 +211,7 @@ fn earliest_cmp(a: &Sheet, b: &Sheet, wood: &dyn Fn(&Sheet) -> bool) -> Ordering
     let imp = |s: &Sheet| s.imprint_year.or(s.date_on_map);
     b.date_on_map
         .cmp(&a.date_on_map)
+        .then_with(|| registered_first(a, b))
         .then_with(|| wood(a).cmp(&wood(b)))
         .then_with(|| standard_first(a, b))
         .then_with(|| imp(b).cmp(&imp(a)))
@@ -206,6 +312,7 @@ fn nearest_cmp(a: &Sheet, b: &Sheet, target: i32, bias: f64, wood: &dyn Fn(&Shee
         .then_with(|| kb.1.cmp(&ka.1))
         .then_with(|| kb.2.cmp(&ka.2))
         .then_with(|| cmp_dir_year(ka.3, kb.3))
+        .then_with(|| registered_first(a, b))
         .then_with(|| wood(a).cmp(&wood(b)))
         .then_with(|| standard_first(a, b))
         .then_with(|| cmp_dir_year(a.date_on_map.unwrap_or(0), b.date_on_map.unwrap_or(0)))
@@ -238,7 +345,7 @@ pub fn edition_twins(plan: &Plan, candidates: &[Sheet]) -> BTreeMap<u64, Vec<She
     for s in plan.sheets.values() {
         let twins: Vec<Sheet> = candidates
             .iter()
-            .filter(|c| c.map_name == s.map_name && c.state == s.state && c.date_on_map == s.date_on_map && c.scale == s.scale && c.grid_size == s.grid_size && has_valid_url(&c.geotiff_url))
+            .filter(|c| c.map_name == s.map_name && c.state == s.state && c.date_on_map == s.date_on_map && c.scale == s.scale && c.grid_size == s.grid_size && has_valid_url(&c.geotiff_url) && !c.is_geopdf())
             .cloned()
             .collect();
         if twins.len() > 1 {
@@ -257,8 +364,60 @@ pub fn build_plan_with(
     overrides: &Overrides,
     woodland: &HashMap<u64, f64>,
 ) -> Result<(Plan, CoverageReport)> {
-    let wood = |s: &Sheet| woodland.get(&s.scan_id).is_some_and(|&v| v >= WOODLAND_MIN_SHARE);
+    build_plan_fp(cfg, aoi, candidates, overrides, woodland, &TrueFootprints::identity())
+}
+
+/// Polygon width estimate `2 * area / perimeter` (exact for a thin strip), degrees.
+fn poly_width(p: &Polygon<f64>) -> f64 {
+    let per: f64 = std::iter::once(p.exterior()).chain(p.interiors().iter()).map(|r| r.0.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).sum::<f64>()).sum();
+    if per <= 0.0 {
+        0.0
+    } else {
+        2.0 * p.unsigned_area() / per
+    }
+}
+
+fn mp_bbox(m: &MultiPolygon<f64>) -> Option<[f64; 4]> {
+    let mut b: Option<[f64; 4]> = None;
+    for p in &m.0 {
+        for c in &p.exterior().0 {
+            let e = b.get_or_insert([c.x, c.y, c.x, c.y]);
+            e[0] = e[0].min(c.x);
+            e[1] = e[1].min(c.y);
+            e[2] = e[2].max(c.x);
+            e[3] = e[3].max(c.y);
+        }
+    }
+    b
+}
+
+fn bb_overlap(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+/// As `build_plan_with`, with the TRUE footprints of the sheets (map datum -> NAD83, see
+/// `TrueFootprints::compute`): lattice containment, gap tiers and fill regions use them, and the
+/// geometric sliver fill closes strips that no selected sheet covers because neighbouring quads sit on
+/// different datum graticules.
+pub fn build_plan_fp(
+    cfg: &Config,
+    aoi: &aoi::Aoi,
+    candidates: &[Sheet],
+    overrides: &Overrides,
+    woodland: &HashMap<u64, f64>,
+    footprints: &TrueFootprints,
+) -> Result<(Plan, CoverageReport)> {
+    let fps: HashMap<u64, Fp> = candidates.iter().map(|s| (s.scan_id, Fp::new(footprints.get(s)))).collect();
+    // Measured woodland share wins; scans that could not be probed (e.g. GeoPDF-only scans,
+    // which /vsicurl/ cannot read) fall back to the catalog's "Woodland" variation flag.
+    let wood = |s: &Sheet| match woodland.get(&s.scan_id) {
+        Some(&v) => v >= WOODLAND_MIN_SHARE,
+        None => s.has_variation(&["Woodland".to_string()]),
+    };
     let pts = lattice(aoi);
+    // AOI + halo (block AOIs): sheets that only touch the halo are candidates for sliver fill, never
+    // for lattice selection (they have no lattice point).
+    let domain = aoi.fill_domain();
     let mut excluded = Vec::new();
     let mut seen = HashSet::new();
     // eligible (dated) and forceable (eligible except date)
@@ -270,7 +429,7 @@ pub fn build_plan_with(
             continue;
         }
         let Some(band) = cfg.band_for_sheet(s.scale, &s.grid_size) else { continue };
-        if !intersects_aoi(aoi, s) {
+        if !intersects_region(&domain, &fps[&s.scan_id]) {
             continue;
         }
         if overrides.is_blacklisted(s.scan_id) {
@@ -281,14 +440,22 @@ pub fn build_plan_with(
             excluded.push(Excluded { scan_id: s.scan_id, reason: format!("map type {}", s.variations) });
             continue;
         }
+        if let Some(why) = overrides.datum_excluded(s.scan_id, &s.datum) {
+            excluded.push(Excluded { scan_id: s.scan_id, reason: why });
+            continue;
+        }
         if !has_valid_url(&s.geotiff_url) {
             excluded.push(Excluded { scan_id: s.scan_id, reason: format!("invalid geotiff_url ({})", s.geotiff_url.trim()) });
+            continue;
+        }
+        if s.is_geopdf() && !band.use_unregistered {
+            excluded.push(Excluded { scan_id: s.scan_id, reason: "Unregistered (GeoPDF only; use_unregistered = false)".into() });
             continue;
         }
         let points: Vec<usize> = pts
             .iter()
             .enumerate()
-            .filter(|(_, (x, y))| s.bounds.contains_point(*x, *y))
+            .filter(|(_, (x, y))| fps[&s.scan_id].fp.contains(*x, *y))
             .map(|(i, _)| i)
             .collect();
         let cand = Cand { sheet: s, band: band.name.clone(), cell: s.cell_key(), points };
@@ -356,31 +523,47 @@ pub fn build_plan_with(
         let mut selected: Vec<&Cand> = won.into_iter().map(|k| pool[k]).collect();
         selected.sort_by(|a, b| pref(a, b));
 
-        // If `fallback_scales` is configured on this band, fill any AOI cells still uncovered
-        // (e.g. 24k cells with only OrthophotoQuads or "Unregistered" scans) using coarser sheets
-        // placed BEFORE primary sheets so all valid primary quads paint on top.
-        let mut fallback_cands: Vec<Cand<'_>> = Vec::new();
-        let mut fallback_selected: Vec<usize> = Vec::new();
-        let fb_scales = band.effective_fallback_scales();
-        if !fb_scales.is_empty() && winner.iter().any(|w| w.is_none()) {
-            let mut fb_seen = HashSet::new();
+        // Gap tiers (painted bottom -> top: coarser fallback, same-scale fill, primary).
+        // Tier "same-scale": sheets whose scale belongs to this band but whose grid_size is not in
+        // `grid_sizes` (7.5x15' or "NA" 1:24k island sheets); fills points no primary sheet covers.
+        // Tier "fallback": coarser `fallback_scales` sheets for points still uncovered after that.
+        let usable = |s: &Sheet| -> bool {
+            intersects_region(&domain, &fps[&s.scan_id])
+                && !overrides.is_blacklisted(s.scan_id)
+                && !s.has_variation(&band.exclude_variations)
+                && has_valid_url(&s.geotiff_url)
+                && (band.use_unregistered || !s.is_geopdf())
+                && overrides.datum_excluded(s.scan_id, &s.datum).is_none()
+                && (s.date_on_map.is_some() || forced_set.contains(&s.scan_id))
+        };
+        // Pick per-point winners among `cands` (points already restricted to uncovered ones).
+        let pick = |cands: &[Cand<'_>]| -> (Vec<usize>, HashMap<usize, usize>) {
+            let mut w: HashMap<usize, usize> = HashMap::new();
+            for (k, c) in cands.iter().enumerate() {
+                for &i in &c.points {
+                    match w.get(&i).copied() {
+                        Some(j) if rule_cmp(cands[j].sheet, c.sheet) != Ordering::Less => {}
+                        _ => {
+                            w.insert(i, k);
+                        }
+                    }
+                }
+            }
+            let mut v: Vec<usize> = w.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
+            v.sort_by(|&a, &b| rule_cmp(cands[a].sheet, cands[b].sheet));
+            (v, w)
+        };
+        let tier_cands = |scale_ok: &dyn Fn(&Sheet) -> bool, covered: &dyn Fn(usize) -> bool| -> Vec<Cand<'_>> {
+            let mut out: Vec<Cand<'_>> = Vec::new();
+            let mut t_seen = HashSet::new();
             for s in candidates {
-                if !fb_seen.insert(s.scan_id) || !fb_scales.contains(&s.scale) {
-                    continue;
-                }
-                if !band.fallback_grid_matches(&s.grid_size) {
-                    continue;
-                }
-                if !intersects_aoi(aoi, s) || overrides.is_blacklisted(s.scan_id) || s.has_variation(&band.exclude_variations) || !has_valid_url(&s.geotiff_url) {
-                    continue;
-                }
-                if s.date_on_map.is_none() && !forced_set.contains(&s.scan_id) {
+                if !t_seen.insert(s.scan_id) || !scale_ok(s) || !usable(s) {
                     continue;
                 }
                 let points: Vec<usize> = pts
                     .iter()
                     .enumerate()
-                    .filter(|&(i, (x, y))| winner[i].is_none() && s.bounds.contains_point(*x, *y))
+                    .filter(|&(i, (x, y))| !covered(i) && fps[&s.scan_id].fp.contains(*x, *y))
                     .map(|(i, _)| i)
                     .collect();
                 if points.is_empty() {
@@ -388,27 +571,43 @@ pub fn build_plan_with(
                 }
                 let c = Cand { sheet: s, band: band.name.clone(), cell: s.cell_key(), points };
                 if forced_set.contains(&s.scan_id) || in_epoch(epoch, &c) {
-                    fallback_cands.push(c);
+                    out.push(c);
                 }
             }
-            let mut fb_winner: HashMap<usize, usize> = HashMap::new();
-            for (k, c) in fallback_cands.iter().enumerate() {
-                for &i in &c.points {
-                    match fb_winner.get(&i).copied() {
-                        Some(w) if rule_cmp(fallback_cands[w].sheet, c.sheet) != Ordering::Less => {}
-                        _ => {
-                            fb_winner.insert(i, k);
-                        }
-                    }
-                }
+            out
+        };
+
+        let mut same_cands: Vec<Cand<'_>> = Vec::new();
+        let mut same_selected: Vec<usize> = Vec::new();
+        let mut same_won: HashMap<usize, usize> = HashMap::new();
+        if band.same_scale_fill && !band.grid_sizes.is_empty() && winner.iter().any(|w| w.is_none()) {
+            same_cands = tier_cands(&|s| band.same_scale_fill_matches(s.scale, &s.grid_size), &|i| winner[i].is_some());
+            (same_selected, same_won) = pick(&same_cands);
+        }
+        let mut same_cov = vec![false; pts.len()];
+        for &k in &same_selected {
+            for &i in &same_cands[k].points {
+                same_cov[i] = true;
             }
-            let mut fb_vec: Vec<usize> = fb_winner.values().copied().collect::<BTreeSet<_>>().into_iter().collect();
-            fb_vec.sort_by(|&a, &b| rule_cmp(fallback_cands[a].sheet, fallback_cands[b].sheet));
-            fallback_selected = fb_vec;
+        }
+
+        let mut fallback_cands: Vec<Cand<'_>> = Vec::new();
+        let mut fallback_selected: Vec<usize> = Vec::new();
+        let mut fallback_won: HashMap<usize, usize> = HashMap::new();
+        let fb_scales = band.effective_fallback_scales();
+        if !fb_scales.is_empty() && winner.iter().enumerate().any(|(i, w)| w.is_none() && !same_cov[i]) {
+            fallback_cands = tier_cands(&|s| fb_scales.contains(&s.scale) && band.fallback_grid_matches(&s.grid_size), &|i| winner[i].is_some() || same_cov[i]);
+            (fallback_selected, fallback_won) = pick(&fallback_cands);
+        }
+        let mut gap_cov = same_cov.clone();
+        for &k in &fallback_selected {
+            for &i in &fallback_cands[k].points {
+                gap_cov[i] = true;
+            }
         }
         let missing: Vec<String> = band_c
             .iter()
-            .filter(|c| c.points.iter().any(|&i| winner[i].is_none() && !fallback_selected.iter().any(|&k| fallback_cands[k].points.contains(&i))))
+            .filter(|c| c.points.iter().any(|&i| winner[i].is_none() && !gap_cov[i]))
             .map(|c| c.cell.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -425,9 +624,19 @@ pub fn build_plan_with(
                 avail[i] = true;
             }
         }
+        for &k in &same_selected {
+            for &i in &same_cands[k].points {
+                avail[i] = true;
+            }
+        }
         let mut sel = vec![false; pts.len()];
         for &k in &fallback_selected {
             for &i in &fallback_cands[k].points {
+                sel[i] = true;
+            }
+        }
+        for &k in &same_selected {
+            for &i in &same_cands[k].points {
                 sel[i] = true;
             }
         }
@@ -442,9 +651,104 @@ pub fn build_plan_with(
         let aoi_cov = ratio(n_sel, pts.len());
         let avail_cov = ratio(n_avail, pts.len());
 
+        // Used area (true space) of every gap-fill sheet: won lattice cells + margin.
+        let mut lf = LayerFill { primary: selected.iter().map(|c| c.sheet.scan_id).collect(), ..Default::default() };
+        {
+            let mut cells: HashMap<u64, BTreeSet<Cell>> = HashMap::new();
+            for (cands, won) in [(&same_cands, &same_won), (&fallback_cands, &fallback_won)] {
+                for (&i, &k) in won {
+                    cells.entry(cands[k].sheet.scan_id).or_default().insert(cell_of(aoi, pts[i]));
+                }
+            }
+            for (id, c) in cells {
+                lf.filler.insert(id, FillShape::from_cells(&c, FILL_MARGIN_CELLS));
+            }
+        }
+
+        // Sliver fill: strips that no selected sheet covers because neighbouring quads sit on different
+        // datum graticules (or the lattice is too coarse to see them). Geometric, not lattice-based.
+        let mut sliver_sheets: Vec<&Sheet> = Vec::new();
+        if !selected.is_empty() || !lf.filler.is_empty() {
+            let tier_sheets = |scale_ok: &dyn Fn(&Sheet) -> bool| -> Vec<&Sheet> {
+                let mut seen = HashSet::new();
+                let mut v: Vec<&Sheet> = Vec::new();
+                for s in candidates {
+                    if !seen.insert(s.scan_id) || !scale_ok(s) || !usable(s) {
+                        continue;
+                    }
+                    let c = Cand { sheet: s, band: band.name.clone(), cell: String::new(), points: Vec::new() };
+                    if forced_set.contains(&s.scan_id) || in_epoch(epoch, &c) {
+                        v.push(s);
+                    }
+                }
+                v.sort_by(|a, b| rule_cmp(b, a));
+                v
+            };
+            let mut primary_ids: HashSet<u64> = selected.iter().map(|c| c.sheet.scan_id).collect();
+            // Block AOIs: the best-preference sheet of every catalog cell that lies wholly OUTSIDE the
+            // AOI (a neighbouring block's primary) is painted by that neighbour. It counts as covered
+            // and as solid ground for the enclosure test, and is never a filler here.
+            let mut context: Vec<&Cand> = Vec::new();
+            if aoi.fill_halo > 0.0 {
+                let mut by_cell: BTreeMap<&str, Vec<&Cand>> = BTreeMap::new();
+                for c in &pool {
+                    by_cell.entry(c.cell.as_str()).or_default().push(c);
+                }
+                for g in by_cell.values() {
+                    if g.iter().all(|c| c.points.is_empty() && !primary_ids.contains(&c.sheet.scan_id)) {
+                        if let Some(best) = g.iter().copied().max_by(|a, b| pref(a, b)) {
+                            context.push(best);
+                        }
+                    }
+                }
+                primary_ids.extend(context.iter().map(|c| c.sheet.scan_id));
+            }
+            let mut tiers: Vec<Vec<&Sheet>> = Vec::new();
+            let mut pool_sorted: Vec<&Cand> = pool.iter().copied().filter(|c| !primary_ids.contains(&c.sheet.scan_id)).collect();
+            pool_sorted.sort_by(|a, b| pref(b, a));
+            tiers.push(pool_sorted.iter().map(|c| c.sheet).collect());
+            if band.same_scale_fill && !band.grid_sizes.is_empty() {
+                tiers.push(tier_sheets(&|s| band.same_scale_fill_matches(s.scale, &s.grid_size) && !primary_ids.contains(&s.scan_id)));
+            }
+            if !fb_scales.is_empty() {
+                tiers.push(tier_sheets(&|s| fb_scales.contains(&s.scale) && band.fallback_grid_matches(&s.grid_size) && !primary_ids.contains(&s.scan_id)));
+            }
+            let origin = (aoi.bbox.west, aoi.bbox.south);
+            let mut covered: Vec<MultiPolygon<f64>> = selected.iter().map(|c| MultiPolygon(vec![fps[&c.sheet.scan_id].poly.clone()])).collect();
+            let mut filled_regions: Vec<MultiPolygon<f64>> = Vec::new();
+            for (id, shape) in &lf.filler {
+                for r in shape.to_rects(origin) {
+                    filled_regions.push(Rect::new((r[0], r[1]), (r[2], r[3])).to_polygon().intersection(&fps[id].poly));
+                }
+            }
+            covered.extend(filled_regions.iter().cloned());
+            covered.extend(context.iter().map(|c| MultiPolygon(vec![fps[&c.sheet.scan_id].poly.clone()])));
+            let primary_polys: Vec<&Polygon<f64>> = selected.iter().map(|c| &fps[&c.sheet.scan_id].poly).collect();
+            let context_polys: Vec<&Polygon<f64>> = context.iter().map(|c| &fps[&c.sheet.scan_id].poly).collect();
+            let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill_slivers(aoi, &domain, &fps, &primary_polys, &context_polys, &filled_regions, covered, &tiers)));
+            match filled {
+                Ok(f) => {
+                    for (s, shape) in f.into_iter().rev() {
+                        match lf.filler.get_mut(&s.scan_id) {
+                            Some(existing) => existing.union(&shape),
+                            None => {
+                                lf.filler.insert(s.scan_id, shape);
+                            }
+                        }
+                        if !fallback_selected.iter().any(|&k| fallback_cands[k].sheet.scan_id == s.scan_id) && !same_selected.iter().any(|&k| same_cands[k].sheet.scan_id == s.scan_id) {
+                            sliver_sheets.push(s);
+                        }
+                    }
+                }
+                Err(_) => tracing::warn!("sliver fill skipped for layer {}/{}: geometry error", epoch.name, band.name),
+            }
+        }
+
         let combined_sheets: Vec<&Sheet> = fallback_selected
             .iter()
             .map(|&k| fallback_cands[k].sheet)
+            .chain(same_selected.iter().map(|&k| same_cands[k].sheet))
+            .chain(sliver_sheets.iter().copied())
             .chain(selected.iter().map(|c| c.sheet))
             .collect();
         let (publish, reason) = if combined_sheets.is_empty() {
@@ -484,6 +788,7 @@ pub fn build_plan_with(
                 sheets: ids,
                 missing_cells: missing,
             },
+            lf,
         )
     };
     let results: Vec<_> = if pairs.len() <= 1 {
@@ -493,7 +798,15 @@ pub fn build_plan_with(
     };
     let mut layers = Vec::with_capacity(results.len());
     let mut cov_layers = Vec::with_capacity(results.len());
-    for (layer_pair, cov) in results {
+    let mut filler_shapes: BTreeMap<u64, FillShape> = BTreeMap::new();
+    let mut primary_ids: HashSet<u64> = HashSet::new();
+    for (layer_pair, cov, lf) in results {
+        if layer_pair.0.publish {
+            primary_ids.extend(lf.primary);
+            for (id, shape) in lf.filler {
+                filler_shapes.entry(id).or_default().union(&shape);
+            }
+        }
         layers.push(layer_pair);
         cov_layers.push(cov);
     }
@@ -508,7 +821,19 @@ pub fn build_plan_with(
             }
         }
     }
+    // Region per filler: only sheets that are filler in EVERY published layer using them (a sheet
+    // primary in any layer is clipped whole; clipped outputs are keyed per band/scan, not per layer).
+    let fill_regions: BTreeMap<u64, histopo_core::FillRegion> = filler_shapes
+        .iter()
+        .filter(|(id, _)| !primary_ids.contains(id))
+        .filter_map(|(id, shape)| {
+            let sheet = sheets.get(id)?;
+            fill_region_from_shape(shape, &aoi.bbox, &sheet.bounds, fps.get(id)?.fp.shift).map(|r| (*id, r))
+        })
+        .collect();
+    let self_georeferenced: Vec<u64> = sheets.values().filter(|s| s.is_geopdf()).map(|s| s.scan_id).collect();
     let plan = Plan {
+        fill_regions,
         aoi_name: cfg.aoi.name.clone(),
         created: chrono::Utc::now().to_rfc3339(),
         sheets,
@@ -522,8 +847,123 @@ pub fn build_plan_with(
         aoi_points: pts.len(),
         layers: cov_layers,
         excluded,
+        self_georeferenced,
     };
     Ok((plan, report))
+}
+
+/// Geometric sliver fill. `covered` = true-space polygons already painted (primary footprints and
+/// gap-filler regions); `tiers` = candidate sheets per tier, each in DESCENDING preference. Every
+/// candidate in turn takes the part of its footprint inside `domain` (the AOI, plus the halo of a block
+/// AOI) that is still uncovered, if
+/// that part is wider than `MIN_SLIVER_WIDTH_DEG`. Returns (sheet, used area + margin) in
+/// assignment order (best preference first).
+#[allow(clippy::too_many_arguments)]
+fn fill_slivers<'a>(
+    aoi: &aoi::Aoi,
+    domain: &MultiPolygon<f64>,
+    fps: &HashMap<u64, Fp>,
+    primaries: &[&Polygon<f64>],
+    context: &[&Polygon<f64>],
+    filled_regions: &[MultiPolygon<f64>],
+    covered: Vec<MultiPolygon<f64>>,
+    tiers: &[Vec<&'a Sheet>],
+) -> Vec<(&'a Sheet, FillShape)> {
+    let mut cover: Vec<([f64; 4], MultiPolygon<f64>)> = covered.into_iter().filter_map(|m| mp_bbox(&m).map(|b| (b, m))).collect();
+    let origin = (aoi.bbox.west, aoi.bbox.south);
+    let aoi_bb = mp_bbox(domain).unwrap_or([aoi.bbox.west, aoi.bbox.south, aoi.bbox.east, aoi.bbox.north]);
+    // Selected primary true footprints near the AOI, rasterised once for the enclosure test.
+    let mut solid = FillShape::default();
+    let pad = SLIVER_ENCLOSE_MIN_DEG * 4.0;
+    // Context sheets (a neighbouring block's primaries) are solid ground for the enclosure test, but
+    // that block paints them: a filler must not underlap them deeper than `CONTEXT_UNDERLAP_CELLS`.
+    let mut ctx_shape = FillShape::default();
+    let near = |p: &Polygon<f64>| {
+        let r = p.bounding_rect().map(|r| [r.min().x, r.min().y, r.max().x, r.max().y]);
+        r.is_some_and(|b| bb_overlap(&b, &[aoi_bb[0] - pad, aoi_bb[1] - pad, aoi_bb[2] + pad, aoi_bb[3] + pad]))
+    };
+    for p in primaries.iter().filter(|p| near(p)) {
+        solid.union(&FillShape::from_polygon(p, origin));
+    }
+    for p in context.iter().filter(|p| near(p)) {
+        let fs = FillShape::from_polygon(p, origin);
+        ctx_shape.union(&fs);
+        solid.union(&fs);
+    }
+    // Gap-filler regions painted by the lattice tiers are real map too.
+    for m in filled_regions {
+        for p in m.0.iter().filter(|p| near(p)) {
+            solid.union(&FillShape::from_polygon(p, origin));
+        }
+    }
+    let mut out: Vec<(&Sheet, FillShape)> = Vec::new();
+    let mut done: HashSet<u64> = HashSet::new();
+    for tier in tiers {
+        // A strip accepted by one candidate can enclose another strip that an earlier (better) candidate
+        // of the same tier had to skip: repeat the tier while it still accepts something, so the result
+        // does not depend on the order within the tier.
+        for _pass in 0..SLIVER_TIER_PASSES {
+            let accepted_before = out.len();
+            for &s in tier {
+                if done.contains(&s.scan_id) {
+                    continue;
+                }
+                let f = &fps[&s.scan_id];
+                let bb = [f.fp.bbox.west, f.fp.bbox.south, f.fp.bbox.east, f.fp.bbox.north];
+                if !bb_overlap(&bb, &aoi_bb) {
+                    continue;
+                }
+                let mut left = MultiPolygon(vec![f.poly.clone()]);
+                for (cb, cm) in &cover {
+                    if left.0.is_empty() {
+                        break;
+                    }
+                    if bb_overlap(&bb, cb) {
+                        left = left.difference(cm);
+                    }
+                }
+                if left.unsigned_area() < 1e-9 {
+                    continue;
+                }
+                let kept: Vec<Polygon<f64>> = domain.intersection(&left).0.into_iter().filter(|p| poly_width(p) >= MIN_SLIVER_WIDTH_DEG).collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                let mut shape = FillShape::default();
+                let mut accepted = FillShape::default();
+                for p in &kept {
+                    let margin = (2.0 * poly_width(p)).clamp(SLIVER_MARGIN_MIN_DEG, SLIVER_MARGIN_MAX_DEG);
+                    let cells = (margin / fillshape::FINE_STEP_DEG).ceil() as i64;
+                    let reach = ((SLIVER_ENCLOSE_WIDTHS * poly_width(p)).max(SLIVER_ENCLOSE_MIN_DEG) / fillshape::FINE_STEP_DEG).ceil() as i64;
+                    let enclosed = FillShape::from_polygon(p, origin).enclosed_by(&solid, reach);
+                    if !enclosed.is_empty() {
+                        accepted.union(&enclosed);
+                        if ctx_shape.is_empty() {
+                            shape.union(&enclosed.dilate(cells));
+                        } else {
+                            shape.union(&enclosed.dilate(CONTEXT_UNDERLAP_CELLS.min(cells)));
+                            shape.union(&enclosed.dilate(cells).retain(|i, j| !ctx_shape.contains(i, j)));
+                        }
+                    }
+                }
+                if shape.is_empty() {
+                    continue;
+                }
+                // Strips already filled are real map for the enclosure test of the next candidates.
+                solid.union(&accepted);
+                let m = MultiPolygon(kept);
+                if let Some(b) = mp_bbox(&m) {
+                    cover.push((b, m));
+                }
+                done.insert(s.scan_id);
+                out.push((s, shape));
+            }
+            if out.len() == accepted_before {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Whether a candidate is eligible for this epoch (decade and edition rules filter by year/imprint).

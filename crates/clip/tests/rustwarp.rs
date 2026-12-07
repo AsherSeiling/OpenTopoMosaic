@@ -304,6 +304,7 @@ fn gdal_warp(gdal: &Gdal, scan: &Scan, input: &Path, order: u8, res: f64, resamp
 fn rust_warp(gdal: &Gdal, scan: &Scan, input: &Path, order: u8, res: f64, resampling: &str) -> (Img, rustwarp::WarpStats, f64) {
     let t = Instant::now();
     let wd = rustwarp::warp(&rustwarp::Params {
+        fill: None,
         gdal,
         transform_src: input,
         pixel_src: &scan.path,
@@ -570,7 +571,7 @@ fn e2e(gdal: &Gdal, scan: &Scan, resampling: &str, tol: f64, expect_zoom: u8) {
             geotiff_url: String::new(),
             variations: String::new(),
         };
-        let mut plan = Plan { aoi_name: "t".into(), created: String::new(), sheets: BTreeMap::new(), sheet_band: BTreeMap::new(), layers: vec![] };
+        let mut plan = Plan { fill_regions: Default::default(), aoi_name: "t".into(), created: String::new(), sheets: BTreeMap::new(), sheet_band: BTreeMap::new(), layers: vec![] };
         plan.sheets.insert(7, sheet);
         plan.sheet_band.insert(7, "24k".into());
         let c = cfg(warper, resampling, tol);
@@ -620,12 +621,12 @@ fn end_to_end_clip_parity() {
 }
 
 #[test]
-fn falls_back_on_unsupported_resampling_and_keeps_default_gdal() {
+fn falls_back_on_unsupported_resampling_and_defaults_to_rust() {
     let c = cfg("gdal", "cubic", 0.0);
     assert_eq!(c.clip.warper, "gdal");
     assert!(Kernel::parse("cubic").is_none());
     let d: histopo_core::config::ClipConfig = toml_default();
-    assert_eq!(d.warper, "gdal");
+    assert_eq!(d.warper, "rust");
 }
 
 fn toml_default() -> histopo_core::config::ClipConfig {

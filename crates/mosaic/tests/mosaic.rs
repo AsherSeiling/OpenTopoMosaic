@@ -58,6 +58,8 @@ fn clip_fixture(gdal: &Gdal, layout: &Layout, id: u64, fixture: &str, b: Bounds)
         distortion: None,
         qa_stats: None,
         grid: None,
+        fill_region: None,
+        georef: None,
     };
     write_json(&layout.clipped_meta("24k", id), &cs).unwrap();
     cs
@@ -73,7 +75,7 @@ fn setup() -> (Gdal, tempfile::TempDir, Layout, ClippedSheet, ClippedSheet) {
 }
 
 fn plan(layers: Vec<PlannedLayer>) -> Plan {
-    Plan { aoi_name: "t".into(), created: "now".into(), sheets: BTreeMap::new(), sheet_band: BTreeMap::new(), layers }
+    Plan { fill_regions: Default::default(), aoi_name: "t".into(), created: "now".into(), sheets: BTreeMap::new(), sheet_band: BTreeMap::new(), layers }
 }
 
 /// Plan whose sheet_band lists the layers' sheets (band 24k).
@@ -250,7 +252,9 @@ fn combine_uses_virtual_overviews_without_vrt_ovr() {
 #[test]
 fn build_layer_rust_writer_matches_gdal_writer() {
     let (gdal, _d, layout, a, b) = setup();
-    let (_, gcog) = build_layer(&gdal, &cfg(), &layout, "latest", "24k", &[a.clone(), b.clone()]).unwrap();
+    let mut gc = cfg();
+    gc.mosaic.writer = "gdal".into();
+    let (_, gcog) = build_layer(&gdal, &gc, &layout, "latest", "24k", &[a.clone(), b.clone()]).unwrap();
     let ginfo = gdal.info_json(&gcog).unwrap();
     let mut rc = cfg();
     rc.mosaic.writer = "rust".into();
