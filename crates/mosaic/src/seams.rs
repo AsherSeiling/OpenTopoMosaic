@@ -97,6 +97,29 @@ pub fn find(sheets: &[&Sheet]) -> Vec<SeamGeom> {
     out
 }
 
+/// As `find`, for a layer whose `regions` (scan_id -> fill region) mark its gap-filler sheets. Edges
+/// between two primaries are unchanged. An edge that involves a filler is kept only along the stretch
+/// where both real neatline edges coincide and the filler's region reaches the edge
+/// (`histopo_core::geom::filler_edge_stretch`); the geometry is trimmed to that stretch.
+pub fn find_with_fillers(sheets: &[&Sheet], regions: &BTreeMap<u64, &histopo_core::FillRegion>) -> Vec<SeamGeom> {
+    let by_id: BTreeMap<u64, &Sheet> = sheets.iter().map(|s| (s.scan_id, *s)).collect();
+    let mut out = Vec::new();
+    for (a, b, o, g0, g1) in find(sheets) {
+        let (ra, rb) = (regions.get(&a).copied(), regions.get(&b).copied());
+        if ra.is_none() && rb.is_none() {
+            out.push((a, b, o, g0, g1));
+            continue;
+        }
+        let ew = o == 'V';
+        let (Some(sa), Some(sb)) = (by_id.get(&a), by_id.get(&b)) else { continue };
+        if let Some((from, to)) = histopo_core::geom::filler_edge_stretch(sa, sb, ew, ra, rb) {
+            let (p0, p1) = if ew { ([g0[0], from], [g1[0], to]) } else { ([from, g0[1]], [to, g1[1]]) };
+            out.push((a, b, o, p0, p1));
+        }
+    }
+    out
+}
+
 /// Transform geographic points of one datum to EPSG:3857.
 pub fn to_3857(gdal: &Gdal, epsg: u32, pts: &[[f64; 2]]) -> Result<Vec<[f64; 2]>> {
     let input: String = pts.iter().map(|p| format!("{} {}\n", p[0], p[1])).collect();
@@ -805,8 +828,13 @@ fn cleanup(stem: &Path) {
 /// Seams of one layer in EPSG:3857, batching `gdaltransform` once per geographic EPSG
 /// (so 1,400+ seam endpoints resolve in 1-2 subprocesses instead of ~1,400).
 pub fn locate(gdal: &Gdal, sheets: &BTreeMap<u64, Sheet>, ids: &[u64]) -> Result<Vec<SeamGeom>> {
+    locate_with_fillers(gdal, sheets, ids, &BTreeMap::new())
+}
+
+/// As `locate`; `regions` marks the gap-filler sheets among `ids` (see `find_with_fillers`).
+pub fn locate_with_fillers(gdal: &Gdal, sheets: &BTreeMap<u64, Sheet>, ids: &[u64], regions: &BTreeMap<u64, &histopo_core::FillRegion>) -> Result<Vec<SeamGeom>> {
     let list: Vec<&Sheet> = ids.iter().filter_map(|id| sheets.get(id)).collect();
-    let found = find(&list);
+    let found = find_with_fillers(&list, regions);
     if found.is_empty() {
         return Ok(vec![]);
     }
@@ -904,6 +932,32 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert!(s.iter().any(|x| x.0 == 1 && x.1 == 2 && x.2 == 'V'));
         assert!(s.iter().any(|x| x.0 == 1 && x.1 == 3 && x.2 == 'H'));
+    }
+
+    #[test]
+    fn filler_seams_follow_the_coincident_neatline_stretch() {
+        use histopo_core::FillRegion;
+        let mut a = sheet(1, -85.5, 36.0);
+        let mut f = sheet(2, -85.375, 36.0); // filler east of a, same datum
+        let mut g = sheet(3, -85.375, 36.125); // another filler, north of f
+        for s in [&mut a, &mut f, &mut g] {
+            s.datum = "NAD83".into();
+        }
+        // f's region touches its west neatline (x = -85.375) over lat 36.02..36.08 only.
+        let rf = FillRegion { rects: vec![[-85.375, 36.02, -85.3, 36.08]] };
+        // g's region stays off every neatline it shares with f (south edge y = 36.125 not reached).
+        let rg = FillRegion { rects: vec![[-85.36, 36.13, -85.3, 36.2]] };
+        let regions: BTreeMap<u64, &FillRegion> = [(2, &rf), (3, &rg)].into_iter().collect();
+        let found = find_with_fillers(&[&a, &f, &g], &regions);
+        let ab = found.iter().find(|s| s.0 == 1 && s.1 == 2).expect("primary-filler seam");
+        assert_eq!(ab.2, 'V');
+        assert_eq!((ab.3, ab.4), ([-85.375, 36.02], [-85.375, 36.08]), "trimmed to the stretch the region reaches");
+        assert!(!found.iter().any(|s| s.1 == 3 || s.0 == 3), "a region boundary that is not the neatline is no seam: {found:?}");
+        // Without regions (all primaries) the full shared edges are kept.
+        assert_eq!(find_with_fillers(&[&a, &f, &g], &BTreeMap::new()), find(&[&a, &f, &g]));
+        // A filler on another datum does not share a true edge.
+        f.datum = "Old Hawaiian".into();
+        assert!(find_with_fillers(&[&a, &f], &regions).is_empty());
     }
 
     #[test]

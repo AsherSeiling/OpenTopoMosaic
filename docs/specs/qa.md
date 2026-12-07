@@ -92,7 +92,8 @@ ranges overlap → "NS"), skip pairs where either is quarantined or lacks a side
   gap/overlap at 8 px; quads of different datums (NAD83 vs NAD27 / Old Hawaiian) are 100-300 m
   (50-130 px) apart or overlapping, which is now measured at its true size. Gap-filler sheets
   of the layer (sidecars with `fill_region`) that reach the window close gaps: those pixels are not
-  counted in `max_gap_px` but reported in `max_bridged_px`. Seams against a filler are still skipped.
+  counted in `max_gap_px` but reported in `max_bridged_px`. Seams against a filler are measured since `QA_VERSION` 5, along the stretch where both real neatline edges coincide
+  and the filler's region reaches the edge (`core::geom::filler_edge_stretch`, same map datum only).
   `QA_VERSION` is part of `qa_hash` (cached results are re-checked).
 - Cross-datum seams (`QA_VERSION = 4`): `TrueFootprints::compute` gives each sheet's mean datum shift;
   `expected_seam_offset_m` = (shift_b - shift_a) normal to the edge (EW: lon x 111319.49 m/deg; NS: lat

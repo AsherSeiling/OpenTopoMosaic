@@ -1517,7 +1517,10 @@ fn duplicate_check(ctx: &mut Ctx) -> Result<DupReport> {
     let gdal = ctx.gdal()?.clone();
     let mut store = content::ContentStore::load(&layout);
     let tmp = layout.reports_dir().join("tmp_fp");
-    let todo: Vec<&histopo_core::Sheet> = plan.sheets.values().filter(|s| !store.fingerprints.contains_key(&s.scan_id)).collect();
+    // Gap fillers are cut to a fill region: their clip is not the whole map, so they are neither
+    // fingerprinted nor compared. Fingerprints of an older `FP_VERSION` are remade / ignored.
+    let current = |id: &u64| store.fingerprints.get(id).is_some_and(|f| f.version == content::FP_VERSION);
+    let todo: Vec<&histopo_core::Sheet> = plan.sheets.values().filter(|s| !plan.fill_regions.contains_key(&s.scan_id) && !current(&s.scan_id)).collect();
     let layers: Vec<(String, String)> = plan.layers.iter().filter(|l| l.publish).map(|l| (l.epoch.clone(), l.band.clone())).collect();
     let made: Vec<(u64, Result<Vec<i8>>)> = todo
         .par_iter()
@@ -1543,13 +1546,13 @@ fn duplicate_check(ctx: &mut Ctx) -> Result<DupReport> {
         match r {
             Ok(v) => {
                 let s = &plan.sheets[&id];
-                store.fingerprints.insert(id, content::Fingerprint { cell: s.cell_key(), name: s.map_name.clone(), v: content::encode(&v) });
+                store.fingerprints.insert(id, content::Fingerprint { version: content::FP_VERSION, cell: s.cell_key(), name: s.map_name.clone(), v: content::encode(&v) });
                 rep.fingerprinted += 1;
             }
             Err(e) => tracing::warn!(scan_id = id, "fingerprint failed: {e:#}"),
         }
     }
-    let all: Vec<(u64, String, String, Vec<i8>)> = store.fingerprints.iter().map(|(id, f)| (*id, f.cell.clone(), f.name.clone(), content::decode(&f.v))).collect();
+    let all: Vec<(u64, String, String, Vec<i8>)> = store.fingerprints.iter().filter(|(_, f)| f.version == content::FP_VERSION).map(|(id, f)| (*id, f.cell.clone(), f.name.clone(), content::decode(&f.v))).collect();
     let idx_by_id: std::collections::HashMap<u64, usize> = all.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
     let plan_vals: Vec<&histopo_core::Sheet> = plan.sheets.values().collect();
     struct DupMatch {
@@ -1560,12 +1563,15 @@ fn duplicate_check(ctx: &mut Ctx) -> Result<DupReport> {
     let matches: Vec<DupMatch> = plan_vals
         .par_iter()
         .flat_map_iter(|s| {
+            if plan.fill_regions.contains_key(&s.scan_id) {
+                return Vec::new().into_iter();
+            }
             let Some(&mi) = idx_by_id.get(&s.scan_id) else { return Vec::new().into_iter() };
             let me = &all[mi];
             let confirmed_me = store.title(me.0).is_some_and(|t| t.verdict == Verdict::Match);
             let mut found = Vec::new();
             for other in all.iter().filter(|x| x.0 != me.0 && x.1 != me.1) {
-                if other.0 < me.0 && plan.sheets.contains_key(&other.0) {
+                if other.0 < me.0 && plan.sheets.contains_key(&other.0) && !plan.fill_regions.contains_key(&other.0) {
                     continue; // pair already seen from the other side
                 }
                 let sim = content::similarity(&me.3, &other.3);

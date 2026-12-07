@@ -20,7 +20,9 @@ const EDGE_NAMES: [&str; 4] = ["N", "E", "S", "W"];
 ///    a filler, and lines where only one sheet reaches (the datum-shifted ends of an edge) are skipped.
 ///    4: a gap pixel counts as bridged when ANY other sheet of the layer (primary or filler) covers it, and
 ///    a measured overlap smaller than the expected one is not a failure (only excess overlap counts).
-pub const QA_VERSION: u32 = 4;
+///    5: seams with a gap filler are measured too, along the stretch where both real neatline edges coincide
+///    (same map datum) and the filler's fill region reaches the edge.
+pub const QA_VERSION: u32 = 5;
 
 /// A seam whose true footprints are expected to be offset by at least this many px is judged in
 /// cross-datum mode; below it the plain same-datum rule applies.
@@ -303,6 +305,22 @@ struct SeamJob<'a> {
     ew: bool,
     /// Expected gap (+) / overlap (-) in EPSG:3857 metres from the true footprints.
     expected_m: f64,
+    /// Stretch of the shared edge to measure, (from, to) along it in map-datum degrees (latitudes for
+    /// `ew`, longitudes otherwise): set for seams with a gap filler (`core::geom::filler_edge_stretch`),
+    /// None = the whole shared edge.
+    along: Option<(f64, f64)>,
+}
+
+/// Geographic end points `[p0, p1]` (map datum) of the part of the shared edge that `job` measures.
+fn seam_edge_points(job_a: &Sheet, job_b: &Sheet, ew: bool, along: Option<(f64, f64)>) -> [[f64; 2]; 2] {
+    let (ab, bb) = (job_a.bounds, job_b.bounds);
+    if ew {
+        let (s, n) = along.unwrap_or((ab.south.max(bb.south), ab.north.min(bb.north)));
+        [[ab.east, s], [ab.east, n]]
+    } else {
+        let (w, e) = along.unwrap_or((ab.west.max(bb.west), ab.east.min(bb.east)));
+        [[w, ab.north], [e, ab.north]]
+    }
 }
 
 /// Expected gap (positive) or overlap (negative) in EPSG:3857 metres across a shared neatline edge,
@@ -361,7 +379,6 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
     };
     let res = ca.res;
     let expected_px = job.expected_m / res;
-    let (ab, bb) = (job.a.bounds, job.b.bounds);
     let mut sq = SeamQa {
         epoch: job.epoch.into(),
         band: job.band.into(),
@@ -383,10 +400,7 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
     if job.ew {
         let t = match proj_pts {
             Some(p) => vec![p[0], p[1]],
-            None => {
-                let (s, n) = (ab.south.max(bb.south), ab.north.min(bb.north));
-                to_3857(gdal, epsg, &[[ab.east, s], [ab.east, n]])?
-            }
+            None => to_3857(gdal, epsg, &seam_edge_points(job.a, job.b, true, job.along))?,
         };
         let cbd = ((t[0][0] + t[1][0]) / 2.0 / res).round() as i64;
         xl = cbd - half;
@@ -396,10 +410,7 @@ fn seam_one(gdal: &Gdal, cfg: &Config, layout: &Layout, plan: &Plan, job: &SeamJ
     } else {
         let t = match proj_pts {
             Some(p) => vec![p[0], p[1]],
-            None => {
-                let (w, e) = (ab.west.max(bb.west), ab.east.min(bb.east));
-                to_3857(gdal, epsg, &[[w, ab.north], [e, ab.north]])?
-            }
+            None => to_3857(gdal, epsg, &seam_edge_points(job.a, job.b, false, job.along))?,
         };
         let rb = ((t[0][1] + t[1][1]) / 2.0 / res).round() as i64;
         yt = rb + half;
@@ -510,15 +521,16 @@ fn check_seams_cached(
                 .collect(),
         );
         let layer_idx = layer_fillers.len() - 1;
-        let usable: Vec<&Sheet> = ids
+        // Gap-fill sheets (cut to a fill region) have a neatline edge only where the region reaches it:
+        // their seams are measured along that stretch (`filler_edge_stretch`).
+        let usable: Vec<(&Sheet, Option<histopo_core::FillRegion>)> = ids
             .iter()
             .filter(|id| !quarantine.contains(**id))
             .filter_map(|id| plan.sheets.get(id))
-            // Gap-fill sheets (cut to a fill region) have no real neatline edge to measure.
-            .filter(|sh| load_sidecar(layout, plan, sh.scan_id).is_some_and(|c| c.fill_region.is_none()))
+            .filter_map(|sh| load_sidecar(layout, plan, sh.scan_id).map(|c| (sh, c.fill_region)))
             .collect();
-        for x in &usable {
-            for y in &usable {
+        for (x, rx) in &usable {
+            for (y, ry) in &usable {
                 if x.scan_id == y.scan_id {
                     continue;
                 }
@@ -542,8 +554,15 @@ fn check_seams_cached(
                             continue;
                         }
                     }
+                    let mut along = None;
+                    if rx.is_some() || ry.is_some() {
+                        match histopo_core::geom::filler_edge_stretch(x, y, ew, rx.as_ref(), ry.as_ref()) {
+                            Some(st) => along = Some(st),
+                            None => continue,
+                        }
+                    }
                     let expected_m = expected_seam_offset_m(&fps.get(x), &fps.get(y), ew, (xb.south + xb.north) / 2.0);
-                    jobs.push(SeamJob { layer: layer_idx, epoch: &layer.epoch, band: &layer.band, a: x, b: y, ew, expected_m });
+                    jobs.push(SeamJob { layer: layer_idx, epoch: &layer.epoch, band: &layer.band, a: x, b: y, ew, expected_m, along });
                 }
             }
         }
@@ -555,15 +574,8 @@ fn check_seams_cached(
     for (idx, j) in jobs.iter().enumerate() {
         let Some(ca) = load_sidecar(layout, plan, j.a.scan_id) else { continue };
         let Some(epsg) = j.a.catalog_datum().geographic_epsg().or_else(|| ca.file_datum.geographic_epsg()) else { continue };
-        let (ab, bb) = (j.a.bounds, j.b.bounds);
-        let pts = if j.ew {
-            let (s, n) = (ab.south.max(bb.south), ab.north.min(bb.north));
-            ([ab.east, s], [ab.east, n])
-        } else {
-            let (w, e) = (ab.west.max(bb.west), ab.east.min(bb.east));
-            ([w, ab.north], [e, ab.north])
-        };
-        by_epsg.entry(epsg).or_default().push((idx, pts.0, pts.1));
+        let pts = seam_edge_points(j.a, j.b, j.ew, j.along);
+        by_epsg.entry(epsg).or_default().push((idx, pts[0], pts[1]));
     }
     for (epsg, items) in by_epsg {
         let mut pts = Vec::with_capacity(items.len() * 2);

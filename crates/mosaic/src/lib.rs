@@ -22,7 +22,9 @@ pub mod pmtiles;
 pub mod seams;
 
 /// Bump when the build recipe changes so old COGs are rebuilt.
-pub const MOSAIC_VERSION: u32 = 13;
+/// 14: seams between a gap filler and a primary / another filler are repaired along their coincident
+/// neatline stretch (`seams::find_with_fillers`).
+pub const MOSAIC_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMosaic {
@@ -288,9 +290,11 @@ fn process_seams(
     let t0 = Instant::now();
     let dir = seam_dir(layout, epoch, band);
     let _ = std::fs::remove_dir_all(&dir);
-    // Gap-fill sheets are cut to a fill region: their alpha edge is not a neatline, so no seams.
-    let ids: Vec<u64> = sheets.iter().filter(|s| s.fill_region.is_none()).map(|s| s.scan_id).collect();
-    let located = seams::locate(gdal, meta, &ids)?;
+    // Gap-fill sheets are cut to a fill region: their alpha edge is a neatline only where the region
+    // reaches it. Seams with a filler are repaired along that stretch of a coincident neatline edge.
+    let ids: Vec<u64> = sheets.iter().map(|s| s.scan_id).collect();
+    let regions: BTreeMap<u64, &histopo_core::FillRegion> = sheets.iter().filter_map(|s| s.fill_region.as_ref().map(|r| (s.scan_id, r))).collect();
+    let located = seams::locate_with_fillers(gdal, meta, &ids, &regions)?;
     let (size, gt) = match vrt_size_and_gt(vrt) {
         Ok(parsed) => parsed,
         Err(_) => {

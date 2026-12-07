@@ -170,6 +170,12 @@ pub fn input_hash_fill(sheet: &Sheet, band: &str, cfg: &Config, shift: Option<Sh
         // (Registered GeoTIFF sheets keep their hashes.)
         base = hash_json(&(base, "geopdf", GEOPDF_VERSION, cfg.fetch.pdf_dpi, shift.is_none().then_some(distortion::DISTORTION_VERSION)));
     }
+    let map_datum = sheet.catalog_datum();
+    if map_datum != Datum::from_catalog(&sheet.datum) {
+        // A generic NAD27 label that means a regional datum (Hawaii: Old Hawaiian) changes the cutline
+        // transform. (Sheets whose label means what it says keep their hashes.)
+        base = hash_json(&(base, "map-datum", &map_datum));
+    }
     if let Some(f) = fill {
         base = hash_json(&(base, "fill", &f.rects));
     }

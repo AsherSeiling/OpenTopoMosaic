@@ -289,9 +289,12 @@ the output window shrinks to the region envelope and alpha is 0 elsewhere, with 
 the hash (primary hashes are unchanged apart from the version bump), so `--resume` re-clips when the
 region changes; the sidecar stores `ClippedSheet.fill_region`. Downstream, from the sidecar: `qa`
 skips collar / footprint-offset / valid-fraction failures (valid fraction is informational against
-the region's area; valid pixels and CRS are still required) and no seams are measured to or from
-such a sheet (`qa` seam jobs, `mosaic::process_seams`, `combine` cross seams): a region edge is not a
-neatline. The neatline-fringe scrub still runs on the (cropped) buffer; it only touches
+the region's area; valid pixels and CRS are still required). A region edge is not a neatline, so
+seams to or from such a sheet (`qa` seam jobs, `mosaic::process_seams`, `combine` cross seams) exist only along
+the stretch of a shared edge where both real neatline edges coincide (same catalog datum, equal catalog bounds) and the filler's
+region reaches the edge (`core::geom::filler_edge_stretch`, longest stretch >= `MIN_FILLER_SEAM_DEG` = 5e-4 deg;
+`seams::find_with_fillers`, `MOSAIC_VERSION` 14, `QA_VERSION` 5): the normal repair then closes the few-px gap between the two
+neatline cutlines (the primary-filler hairline). Different datums or a region boundary inside the sheet: no seam. The neatline-fringe scrub still runs on the (cropped) buffer; it only touches
 confirmed dark edge fringes and the area is hidden under primaries anyway.
 
 ## Self-georeferenced GeoPDF scans ("Unregistered"; `GEOPDF_VERSION = 1`)

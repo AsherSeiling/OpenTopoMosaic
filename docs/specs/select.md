@@ -149,6 +149,27 @@ clamped to its neatline. Lattice-won fill cells use the same representation (now
 instead of 0.0025 steps). Planning cost: one `gdaltransform` spawn per datum per plan (~0.1-0.3 s,
 a few thousand points) plus polygon differences per layer.
 
+### Block borders: fill halo and context sheets (`SELECT_VERSION = 8`)
+A block AOI (`scripts/blocks.py`; `properties.block` in its `aoi.geojson`, or an explicit
+`properties.fill_halo` in degrees) is a union of 7.5' cells cut from UNTRANSFORMED catalog bounds and inset by 0.002 deg per
+side, so the strip between two neighbouring blocks (2 x 0.002 plus a datum shift of up to ~0.003 deg; e.g. Makahalau 1956 Old
+Hawaiian vs Kukuihaele 1995 NAD83 at lat 20.0) is in NO block AOI and no block could fill it. `Aoi::fill_domain` = AOI + a
+`BLOCK_FILL_HALO_DEG` = 0.0075 halo around every axis-aligned rectangular component (free-form county outlines are not grown;
+plain AOIs have halo 0 and behave exactly as before). Sheets that only touch the halo are candidates (no lattice points, so they
+never win a lattice point and are never primary); sliver fill takes uncovered pieces inside the domain. The best-preference sheet
+of every catalog cell lying wholly outside the AOI is the neighbouring block's primary ("context"): it counts as covered and as
+solid ground for the enclosure test, is never a filler here, and a filler may underlap it by at most `CONTEXT_UNDERLAP_CELLS`
+(3 fine cells ~30 m; the neighbour block paints it, so a deeper underlap would flip editions across the block border).
+Both blocks derive the same filler for a shared strip (same preference rule), so their COGs agree there.
+Enclosure ground (all AOIs, v8) now also counts the regions of lattice gap fillers and strips already accepted by earlier
+candidates, and each tier of candidates is repeated (up to `SLIVER_TIER_PASSES` = 3) while it still accepts a strip, so a
+four-way datum corner (e.g. the 0.0028 deg notch between Makahalau, Umikoa, Kukuihaele and Honokaa) is filled by the
+preferred same-datum edition instead of a coarse fallback map, independent of candidate order.
+Also in v8: `Sheet::catalog_datum` maps the generic labels NAD / NAD27 / Unstated of a Hawaii sheet to Old Hawaiian
+(`Datum::regional_for_state`; the catalog has no real NAD27 Hawaii sheet, and NAD27 -> NAD83 has no grid in Hawaii, i.e.
+identity, which placed e.g. Waipio 1916 / Makuu 1924 about 0.003 deg = 300 m off). `clip` then re-labels the scan CRS exactly like
+the other Old Hawaiian sheets; the clip hash gets the map datum only for such re-mapped sheets.
+
 ## GeoPDF-only ("Unregistered") scans (`SELECT_VERSION = 6`)
 - `BandConfig.use_unregistered` (default `true`): sheets with `Sheet::is_geopdf()` are eligible; `false` excludes
   them (`Excluded` reason "Unregistered (GeoPDF only; use_unregistered = false)", also from the gap tiers).

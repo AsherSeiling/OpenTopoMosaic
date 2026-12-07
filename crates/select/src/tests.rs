@@ -738,3 +738,104 @@ fn unprobed_twins_fall_back_to_catalog_woodland_flag() {
     let (p, _) = build_plan_with(&cfg("partial"), &aoi(), &[a, b], &Overrides::default(), &measured).unwrap();
     assert_eq!(ids(&p, "latest", "24k"), vec![31]);
 }
+
+// ---- block borders: sliver fill across the AOI edge -------------------------------------------
+
+/// Block AOI = cell 0 inset by 0.002 deg on every side (what `scripts/blocks.py` writes).
+fn block_aoi(props: &str) -> aoi::Aoi {
+    let gj = format!(
+        r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{props},"geometry":{{"type":"MultiPolygon","coordinates":
+        [[[[-84.998,36.002],[-84.952,36.002],[-84.952,36.048],[-84.998,36.048],[-84.998,36.002]]]]}}}}]}}"#
+    );
+    aoi::from_geojson_str(&gj, "blk", "1").unwrap()
+}
+
+/// Cell 0 (the block): primary A. Cell 1 (the next block, east): best edition B sits 0.003 deg east
+/// of its bounds (datum shift), so a 0.003 deg strip (-84.95, -84.947) is in no sheet and in no block
+/// AOI (inset 0.002); an older edition C of cell 1 on the identity datum covers it.
+fn border_inputs() -> (Vec<Sheet>, TrueFootprints) {
+    let a = sheet(1, 0, Some(1995));
+    let b = sheet(2, 1, Some(1999));
+    let c = sheet(3, 1, Some(1990));
+    let fps = fps_for(&[(&b, [0.003, 0.0])]);
+    (vec![a, b, c], fps)
+}
+
+fn plan_in(aoi: &aoi::Aoi, sheets: &[Sheet], fps: &TrueFootprints) -> Plan {
+    let mut c = cfg("partial");
+    c.epochs =
+        vec![
+            serde_json::from_value(serde_json::json!({"name": "latest", "rule": "latest"}))
+                .unwrap(),
+        ];
+    build_plan_fp(&c, aoi, sheets, &Overrides::default(), &HashMap::new(), fps)
+        .unwrap()
+        .0
+}
+
+#[test]
+fn block_aoi_gets_a_fill_halo_and_plain_aoi_does_not() {
+    assert!(block_aoi(r#"{"block":"b"}"#).fill_halo > 0.0);
+    assert_eq!(block_aoi("{}").fill_halo, 0.0);
+    assert_eq!(block_aoi(r#"{"fill_halo":0.004}"#).fill_halo, 0.004);
+    let b = block_aoi(r#"{"block":"b"}"#);
+    let dom = b.fill_domain();
+    assert!(
+        dom.contains(&geo::Point::new(-84.9485, 36.025)),
+        "halo east of the AOI edge"
+    );
+    assert!(
+        !dom.contains(&geo::Point::new(-84.94, 36.025)),
+        "beyond the halo"
+    );
+    assert_eq!(block_aoi("{}").fill_domain(), block_aoi("{}").polygon);
+}
+
+#[test]
+fn datum_strip_between_two_blocks_is_filled_from_the_neighbours_other_edition() {
+    let (sheets, fps) = border_inputs();
+    // Plain AOI (no halo): the strip is outside the AOI, nothing is filled.
+    let p0 = plan_in(&block_aoi("{}"), &sheets, &fps);
+    assert_eq!(ids(&p0, "latest", "24k"), vec![1]);
+    assert!(p0.fill_regions.is_empty());
+
+    let p = plan_in(&block_aoi(r#"{"block":"b"}"#), &sheets, &fps);
+    let l = ids(&p, "latest", "24k");
+    assert_eq!(
+        l,
+        vec![3, 1],
+        "older edition C of the neighbour cell fills; B is the neighbour's own primary: {l:?}"
+    );
+    assert!(
+        !p.sheets.contains_key(&2),
+        "the neighbour's primary is never planned here"
+    );
+    let r = &p.fill_regions[&3];
+    assert!(r.contains(-84.9485, 36.025), "strip centre {r:?}");
+    assert!(
+        r.contains(-84.9499, 36.025),
+        "reaches C's own neatline, the edge shared with primary A"
+    );
+    assert!(
+        r.contains(-84.9468, 36.025),
+        "underlaps the neighbour primary B by a few cells"
+    );
+    assert!(
+        !r.contains(-84.9461, 36.025),
+        "but not deeper: the neighbour block paints its own primary (B starts at -84.947)"
+    );
+    assert!(
+        !r.contains(-84.92, 36.025) && !r.contains(-84.9485, 36.0545),
+        "thin, and only where enclosed"
+    );
+}
+
+#[test]
+fn block_halo_fill_needs_a_map_on_both_sides() {
+    // No neighbour primary on the far side of the strip: nothing encloses it.
+    let a = sheet(1, 0, Some(1995));
+    let c = sheet(3, 1, Some(1990));
+    let fps = fps_for(&[]);
+    let p = plan_in(&block_aoi(r#"{"block":"b"}"#), &[a, c], &fps);
+    assert_eq!(ids(&p, "latest", "24k"), vec![1]);
+}

@@ -48,6 +48,14 @@ impl Datum {
     /// Datums handled through a regional NADCON5 grid (everything but NAD27/NAD83/Other).
     pub const REGIONAL: [Datum; 4] = [Datum::OldHawaiian, Datum::PuertoRico, Datum::Guam1963, Datum::AmericanSamoa1962];
 
+    /// Regional datum that a generic NAD27 catalog label stands for in `state` (None elsewhere).
+    pub fn regional_for_state(state: &str) -> Option<Datum> {
+        match state.trim().to_ascii_uppercase().as_str() {
+            "HAWAII" | "HI" => Some(Datum::OldHawaiian),
+            _ => None,
+        }
+    }
+
     pub fn from_catalog(s: &str) -> Datum {
         match s.trim().to_ascii_uppercase().as_str() {
             "NAD27" | "NAD" | "UNSTATED" | "" => Datum::Nad27,
@@ -178,8 +186,17 @@ impl Sheet {
     pub fn has_variation(&self, names: &[String]) -> bool {
         self.variations.split(',').map(str::trim).any(|v| names.iter().any(|n| n.eq_ignore_ascii_case(v)))
     }
+    /// Map datum of the sheet. The generic labels ("NAD", "NAD27", "Unstated") of a Hawaii sheet
+    /// mean Old Hawaiian (every USGS Hawaii map before NAD83 sits on it; the catalog has no real
+    /// NAD27 Hawaii sheet), see `Datum::regional_for_state`. Without that, such a sheet would be
+    /// transformed NAD27 -> NAD83, which has no grid in Hawaii (identity), and land ~0.003 deg
+    /// (~300 m) off its Old Hawaiian neighbours.
     pub fn catalog_datum(&self) -> Datum {
-        Datum::from_catalog(&self.datum)
+        let d = Datum::from_catalog(&self.datum);
+        match d {
+            Datum::Nad27 => Datum::regional_for_state(&self.state).unwrap_or(d),
+            _ => d,
+        }
     }
     /// True when `geotiff_url` is a GeoPDF (`.pdf`): the catalog row has no published GeoTIFF
     /// ("Unregistered") and `catalog` substituted the GeoPDF `product_url`. `fetch` rasterises
@@ -414,6 +431,36 @@ pub fn analyze_rgba_bsq(rgba: &[u8], width: usize, height: usize, white: u8) -> 
 #[cfg(test)]
 mod datum_tests {
     use super::*;
+
+    fn sheet_in(state: &str, datum: &str) -> Sheet {
+        Sheet {
+            scan_id: 1,
+            map_name: "x".into(),
+            state: state.into(),
+            scale: 62500,
+            bounds: Bounds { west: -155.75, south: 20.0, east: -155.5, north: 20.25 },
+            date_on_map: Some(1916),
+            imprint_year: None,
+            datum: datum.into(),
+            projection: String::new(),
+            print_release: String::new(),
+            publishers: String::new(),
+            grid_size: String::new(),
+            geotiff_url: String::new(),
+            variations: String::new(),
+        }
+    }
+
+    #[test]
+    fn generic_nad27_labels_in_hawaii_mean_old_hawaiian() {
+        for label in ["NAD", "NAD27", "Unstated", ""] {
+            assert_eq!(sheet_in("Hawaii", label).catalog_datum(), Datum::OldHawaiian, "{label}");
+            assert_eq!(sheet_in("Tennessee", label).catalog_datum(), Datum::Nad27, "{label}");
+        }
+        assert_eq!(sheet_in("Hawaii", "NAD83").catalog_datum(), Datum::Nad83);
+        assert_eq!(sheet_in("Hawaii", "Old Hawaiian").catalog_datum(), Datum::OldHawaiian);
+        assert_eq!(sheet_in("Hawaii", "Regional").catalog_datum(), Datum::Other("REGIONAL".into()));
+    }
 
     #[test]
     fn catalog_and_wkt_strings_map_to_regional_datums() {

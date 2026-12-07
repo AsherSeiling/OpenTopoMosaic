@@ -18,7 +18,9 @@ use fillshape::FillShape;
 /// 3: gap-fill sheets carry a `Plan::fill_regions` entry (won lattice cells + margin).
 /// 4: lattice tests use TRUE (NAD83) footprints of each sheet's map datum; geometric sliver fill
 ///    (uncovered strips between quads of different datums) with fine-grid `Plan::fill_regions`.
-pub const SELECT_VERSION: u32 = 7;
+/// 8: sliver fill reaches across block borders (`Aoi::fill_domain` halo, neighbouring blocks' best
+///    sheets as context); a Hawaii sheet labelled NAD/NAD27/Unstated is Old Hawaiian (`catalog_datum`).
+pub const SELECT_VERSION: u32 = 8;
 
 /// Dilation of a filler's won lattice cells, in lattice steps: it underlaps the primary sheets
 /// (painted on top) so no hairline gap opens along the border.
@@ -30,6 +32,10 @@ pub const MIN_SLIVER_WIDTH_DEG: f64 = 1.5e-4;
 /// Sliver filler margin around the strip: twice its width, clamped to this range (degrees).
 pub const SLIVER_MARGIN_MIN_DEG: f64 = 1.0e-3;
 pub const SLIVER_MARGIN_MAX_DEG: f64 = 3.0e-3;
+/// Passes over one tier of sliver-fill candidates (see `fill_slivers`).
+pub const SLIVER_TIER_PASSES: usize = 3;
+/// Fine cells (~10 m) a filler may reach under a neighbouring block's primary sheet (`context`).
+pub const CONTEXT_UNDERLAP_CELLS: i64 = 3;
 /// A sliver pixel is kept only if selected primaries lie on both opposite sides within
 /// `max(SLIVER_ENCLOSE_WIDTHS x local sliver width, SLIVER_ENCLOSE_MIN_DEG)` (~600 m). Strips along the
 /// AOI's outer edge (block AOIs are built from untransformed per-datum footprints) fail this.
@@ -147,12 +153,14 @@ impl Fp {
     }
 }
 
-fn intersects_aoi(aoi: &aoi::Aoi, f: &Fp) -> bool {
+/// Whether the footprint overlaps `region` (the AOI, or its sliver-fill domain: AOI + halo).
+fn intersects_region(region: &MultiPolygon<f64>, f: &Fp) -> bool {
+    let Some(r) = mp_bbox(region) else { return false };
     let b = &f.fp.bbox;
-    if !(b.west < aoi.bbox.east && b.east > aoi.bbox.west && b.south < aoi.bbox.north && b.north > aoi.bbox.south) {
+    if !(b.west < r[2] && b.east > r[0] && b.south < r[3] && b.north > r[1]) {
         return false;
     }
-    aoi.polygon.intersection(&f.poly).unsigned_area() > MIN_INTERSECT_AREA
+    region.intersection(&f.poly).unsigned_area() > MIN_INTERSECT_AREA
 }
 
 fn lattice(aoi: &aoi::Aoi) -> Vec<(f64, f64)> {
@@ -407,6 +415,9 @@ pub fn build_plan_fp(
         None => s.has_variation(&["Woodland".to_string()]),
     };
     let pts = lattice(aoi);
+    // AOI + halo (block AOIs): sheets that only touch the halo are candidates for sliver fill, never
+    // for lattice selection (they have no lattice point).
+    let domain = aoi.fill_domain();
     let mut excluded = Vec::new();
     let mut seen = HashSet::new();
     // eligible (dated) and forceable (eligible except date)
@@ -418,7 +429,7 @@ pub fn build_plan_fp(
             continue;
         }
         let Some(band) = cfg.band_for_sheet(s.scale, &s.grid_size) else { continue };
-        if !intersects_aoi(aoi, &fps[&s.scan_id]) {
+        if !intersects_region(&domain, &fps[&s.scan_id]) {
             continue;
         }
         if overrides.is_blacklisted(s.scan_id) {
@@ -517,7 +528,7 @@ pub fn build_plan_fp(
         // `grid_sizes` (7.5x15' or "NA" 1:24k island sheets); fills points no primary sheet covers.
         // Tier "fallback": coarser `fallback_scales` sheets for points still uncovered after that.
         let usable = |s: &Sheet| -> bool {
-            intersects_aoi(aoi, &fps[&s.scan_id])
+            intersects_region(&domain, &fps[&s.scan_id])
                 && !overrides.is_blacklisted(s.scan_id)
                 && !s.has_variation(&band.exclude_variations)
                 && has_valid_url(&s.geotiff_url)
@@ -673,7 +684,25 @@ pub fn build_plan_fp(
                 v.sort_by(|a, b| rule_cmp(b, a));
                 v
             };
-            let primary_ids: HashSet<u64> = selected.iter().map(|c| c.sheet.scan_id).collect();
+            let mut primary_ids: HashSet<u64> = selected.iter().map(|c| c.sheet.scan_id).collect();
+            // Block AOIs: the best-preference sheet of every catalog cell that lies wholly OUTSIDE the
+            // AOI (a neighbouring block's primary) is painted by that neighbour. It counts as covered
+            // and as solid ground for the enclosure test, and is never a filler here.
+            let mut context: Vec<&Cand> = Vec::new();
+            if aoi.fill_halo > 0.0 {
+                let mut by_cell: BTreeMap<&str, Vec<&Cand>> = BTreeMap::new();
+                for c in &pool {
+                    by_cell.entry(c.cell.as_str()).or_default().push(c);
+                }
+                for g in by_cell.values() {
+                    if g.iter().all(|c| c.points.is_empty() && !primary_ids.contains(&c.sheet.scan_id)) {
+                        if let Some(best) = g.iter().copied().max_by(|a, b| pref(a, b)) {
+                            context.push(best);
+                        }
+                    }
+                }
+                primary_ids.extend(context.iter().map(|c| c.sheet.scan_id));
+            }
             let mut tiers: Vec<Vec<&Sheet>> = Vec::new();
             let mut pool_sorted: Vec<&Cand> = pool.iter().copied().filter(|c| !primary_ids.contains(&c.sheet.scan_id)).collect();
             pool_sorted.sort_by(|a, b| pref(b, a));
@@ -686,13 +715,17 @@ pub fn build_plan_fp(
             }
             let origin = (aoi.bbox.west, aoi.bbox.south);
             let mut covered: Vec<MultiPolygon<f64>> = selected.iter().map(|c| MultiPolygon(vec![fps[&c.sheet.scan_id].poly.clone()])).collect();
+            let mut filled_regions: Vec<MultiPolygon<f64>> = Vec::new();
             for (id, shape) in &lf.filler {
                 for r in shape.to_rects(origin) {
-                    covered.push(Rect::new((r[0], r[1]), (r[2], r[3])).to_polygon().intersection(&fps[id].poly));
+                    filled_regions.push(Rect::new((r[0], r[1]), (r[2], r[3])).to_polygon().intersection(&fps[id].poly));
                 }
             }
+            covered.extend(filled_regions.iter().cloned());
+            covered.extend(context.iter().map(|c| MultiPolygon(vec![fps[&c.sheet.scan_id].poly.clone()])));
             let primary_polys: Vec<&Polygon<f64>> = selected.iter().map(|c| &fps[&c.sheet.scan_id].poly).collect();
-            let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill_slivers(aoi, &fps, &primary_polys, covered, &tiers)));
+            let context_polys: Vec<&Polygon<f64>> = context.iter().map(|c| &fps[&c.sheet.scan_id].poly).collect();
+            let filled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill_slivers(aoi, &domain, &fps, &primary_polys, &context_polys, &filled_regions, covered, &tiers)));
             match filled {
                 Ok(f) => {
                     for (s, shape) in f.into_iter().rev() {
@@ -821,68 +854,113 @@ pub fn build_plan_fp(
 
 /// Geometric sliver fill. `covered` = true-space polygons already painted (primary footprints and
 /// gap-filler regions); `tiers` = candidate sheets per tier, each in DESCENDING preference. Every
-/// candidate in turn takes the part of its footprint inside the AOI that is still uncovered, if
+/// candidate in turn takes the part of its footprint inside `domain` (the AOI, plus the halo of a block
+/// AOI) that is still uncovered, if
 /// that part is wider than `MIN_SLIVER_WIDTH_DEG`. Returns (sheet, used area + margin) in
 /// assignment order (best preference first).
-fn fill_slivers<'a>(aoi: &aoi::Aoi, fps: &HashMap<u64, Fp>, primaries: &[&Polygon<f64>], covered: Vec<MultiPolygon<f64>>, tiers: &[Vec<&'a Sheet>]) -> Vec<(&'a Sheet, FillShape)> {
+#[allow(clippy::too_many_arguments)]
+fn fill_slivers<'a>(
+    aoi: &aoi::Aoi,
+    domain: &MultiPolygon<f64>,
+    fps: &HashMap<u64, Fp>,
+    primaries: &[&Polygon<f64>],
+    context: &[&Polygon<f64>],
+    filled_regions: &[MultiPolygon<f64>],
+    covered: Vec<MultiPolygon<f64>>,
+    tiers: &[Vec<&'a Sheet>],
+) -> Vec<(&'a Sheet, FillShape)> {
     let mut cover: Vec<([f64; 4], MultiPolygon<f64>)> = covered.into_iter().filter_map(|m| mp_bbox(&m).map(|b| (b, m))).collect();
     let origin = (aoi.bbox.west, aoi.bbox.south);
-    let aoi_bb = [aoi.bbox.west, aoi.bbox.south, aoi.bbox.east, aoi.bbox.north];
+    let aoi_bb = mp_bbox(domain).unwrap_or([aoi.bbox.west, aoi.bbox.south, aoi.bbox.east, aoi.bbox.north]);
     // Selected primary true footprints near the AOI, rasterised once for the enclosure test.
     let mut solid = FillShape::default();
     let pad = SLIVER_ENCLOSE_MIN_DEG * 4.0;
-    for p in primaries {
+    // Context sheets (a neighbouring block's primaries) are solid ground for the enclosure test, but
+    // that block paints them: a filler must not underlap them deeper than `CONTEXT_UNDERLAP_CELLS`.
+    let mut ctx_shape = FillShape::default();
+    let near = |p: &Polygon<f64>| {
         let r = p.bounding_rect().map(|r| [r.min().x, r.min().y, r.max().x, r.max().y]);
-        if r.is_some_and(|b| bb_overlap(&b, &[aoi_bb[0] - pad, aoi_bb[1] - pad, aoi_bb[2] + pad, aoi_bb[3] + pad])) {
+        r.is_some_and(|b| bb_overlap(&b, &[aoi_bb[0] - pad, aoi_bb[1] - pad, aoi_bb[2] + pad, aoi_bb[3] + pad]))
+    };
+    for p in primaries.iter().filter(|p| near(p)) {
+        solid.union(&FillShape::from_polygon(p, origin));
+    }
+    for p in context.iter().filter(|p| near(p)) {
+        let fs = FillShape::from_polygon(p, origin);
+        ctx_shape.union(&fs);
+        solid.union(&fs);
+    }
+    // Gap-filler regions painted by the lattice tiers are real map too.
+    for m in filled_regions {
+        for p in m.0.iter().filter(|p| near(p)) {
             solid.union(&FillShape::from_polygon(p, origin));
         }
     }
     let mut out: Vec<(&Sheet, FillShape)> = Vec::new();
-    let mut seen: HashSet<u64> = HashSet::new();
+    let mut done: HashSet<u64> = HashSet::new();
     for tier in tiers {
-        for &s in tier {
-            if !seen.insert(s.scan_id) {
-                continue;
-            }
-            let f = &fps[&s.scan_id];
-            let bb = [f.fp.bbox.west, f.fp.bbox.south, f.fp.bbox.east, f.fp.bbox.north];
-            if !bb_overlap(&bb, &aoi_bb) {
-                continue;
-            }
-            let mut left = MultiPolygon(vec![f.poly.clone()]);
-            for (cb, cm) in &cover {
-                if left.0.is_empty() {
-                    break;
+        // A strip accepted by one candidate can enclose another strip that an earlier (better) candidate
+        // of the same tier had to skip: repeat the tier while it still accepts something, so the result
+        // does not depend on the order within the tier.
+        for _pass in 0..SLIVER_TIER_PASSES {
+            let accepted_before = out.len();
+            for &s in tier {
+                if done.contains(&s.scan_id) {
+                    continue;
                 }
-                if bb_overlap(&bb, cb) {
-                    left = left.difference(cm);
+                let f = &fps[&s.scan_id];
+                let bb = [f.fp.bbox.west, f.fp.bbox.south, f.fp.bbox.east, f.fp.bbox.north];
+                if !bb_overlap(&bb, &aoi_bb) {
+                    continue;
                 }
-            }
-            if left.unsigned_area() < 1e-9 {
-                continue;
-            }
-            let kept: Vec<Polygon<f64>> = aoi.polygon.intersection(&left).0.into_iter().filter(|p| poly_width(p) >= MIN_SLIVER_WIDTH_DEG).collect();
-            if kept.is_empty() {
-                continue;
-            }
-            let mut shape = FillShape::default();
-            for p in &kept {
-                let margin = (2.0 * poly_width(p)).clamp(SLIVER_MARGIN_MIN_DEG, SLIVER_MARGIN_MAX_DEG);
-                let cells = (margin / fillshape::FINE_STEP_DEG).ceil() as i64;
-                let reach = ((SLIVER_ENCLOSE_WIDTHS * poly_width(p)).max(SLIVER_ENCLOSE_MIN_DEG) / fillshape::FINE_STEP_DEG).ceil() as i64;
-                let enclosed = FillShape::from_polygon(p, origin).enclosed_by(&solid, reach);
-                if !enclosed.is_empty() {
-                    shape.union(&enclosed.dilate(cells));
+                let mut left = MultiPolygon(vec![f.poly.clone()]);
+                for (cb, cm) in &cover {
+                    if left.0.is_empty() {
+                        break;
+                    }
+                    if bb_overlap(&bb, cb) {
+                        left = left.difference(cm);
+                    }
                 }
+                if left.unsigned_area() < 1e-9 {
+                    continue;
+                }
+                let kept: Vec<Polygon<f64>> = domain.intersection(&left).0.into_iter().filter(|p| poly_width(p) >= MIN_SLIVER_WIDTH_DEG).collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                let mut shape = FillShape::default();
+                let mut accepted = FillShape::default();
+                for p in &kept {
+                    let margin = (2.0 * poly_width(p)).clamp(SLIVER_MARGIN_MIN_DEG, SLIVER_MARGIN_MAX_DEG);
+                    let cells = (margin / fillshape::FINE_STEP_DEG).ceil() as i64;
+                    let reach = ((SLIVER_ENCLOSE_WIDTHS * poly_width(p)).max(SLIVER_ENCLOSE_MIN_DEG) / fillshape::FINE_STEP_DEG).ceil() as i64;
+                    let enclosed = FillShape::from_polygon(p, origin).enclosed_by(&solid, reach);
+                    if !enclosed.is_empty() {
+                        accepted.union(&enclosed);
+                        if ctx_shape.is_empty() {
+                            shape.union(&enclosed.dilate(cells));
+                        } else {
+                            shape.union(&enclosed.dilate(CONTEXT_UNDERLAP_CELLS.min(cells)));
+                            shape.union(&enclosed.dilate(cells).retain(|i, j| !ctx_shape.contains(i, j)));
+                        }
+                    }
+                }
+                if shape.is_empty() {
+                    continue;
+                }
+                // Strips already filled are real map for the enclosure test of the next candidates.
+                solid.union(&accepted);
+                let m = MultiPolygon(kept);
+                if let Some(b) = mp_bbox(&m) {
+                    cover.push((b, m));
+                }
+                done.insert(s.scan_id);
+                out.push((s, shape));
             }
-            if shape.is_empty() {
-                continue;
+            if out.len() == accepted_before {
+                break;
             }
-            let m = MultiPolygon(kept);
-            if let Some(b) = mp_bbox(&m) {
-                cover.push((b, m));
-            }
-            out.push((s, shape));
         }
     }
     out
