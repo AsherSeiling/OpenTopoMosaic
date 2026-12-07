@@ -31,6 +31,8 @@ pub fn tool_stats_delta(before: &BTreeMap<String, (u64, f64)>, after: &BTreeMap<
 }
 
 /// Grid needed for NAD27 -> NAD83 in CONUS (PROJ's preferred operation).
+/// NAD27 (-112.5, 44.2) in EPSG:3857 through the NAD27 -> NAD83 grid (a grid-less transform is ~3 m off).
+const NAD27_WEBMERC_REF: (f64, f64) = (-12523534.833, 5496430.753);
 pub const NADCON_GRID: &str = "us_noaa_nadcon5_nad27_nad83_1986_conus.tif";
 
 /// One regional datum -> NAD83 check: a reference point transformed to EPSG:4326 through the
@@ -94,7 +96,7 @@ struct PreflightCache {
     regional: Vec<Datum>,
 }
 
-const PREFLIGHT_CACHE_VERSION: u32 = 1;
+const PREFLIGHT_CACHE_VERSION: u32 = 2;
 
 impl Gdal {
     /// Pick the GDAL installation and PROJ_DATA under which NAD27->NAD83 uses the grid.
@@ -249,6 +251,11 @@ impl Gdal {
         let mut env = vec![
             ("PROJ_ONLY_BEST_DEFAULT".to_string(), "YES".to_string()),
             ("PROJ_NETWORK".to_string(), "OFF".to_string()),
+            // GDAL picks, per point, the most accurate operation whose area of use contains it.
+            // PROJ's own choice (9.9+) ranks ops by bounding-box intersection, so NAD27 -> EPSG:3857
+            // north of 40N picked the Canadian NTv2 op and failed under PROJ_ONLY_BEST_DEFAULT.
+            // `preflight` verifies a northern NAD27 -> Web Mercator point lands on the grid shift.
+            ("OGR_CT_OP_SELECTION".to_string(), "BEST_ACCURACY".to_string()),
             ("GDAL_TIFF_INTERNAL_MASK".to_string(), "YES".to_string()),
             ("GDAL_PAM_ENABLED".to_string(), "NO".to_string()),
             ("GDAL_CACHEMAX".to_string(), "512".to_string()),
@@ -344,6 +351,13 @@ impl Gdal {
         }
         if (x + 85.49998).abs() > 2e-5 || (y - 36.10006).abs() > 2e-5 {
             bail!("NAD27->NAD83 result {x},{y} differs from NADCON5 reference");
+        }
+        // NAD27 straight to Web Mercator north of 40N (Idaho), as clip / footprints / publish do it:
+        // must take the NAD27 -> NAD83 grid, not fail and not fall back to a grid-less ballpark.
+        let out = self.run_stdin("gdaltransform", &["-s_srs", "EPSG:4267", "-t_srs", "EPSG:3857", "-output_xy"], Some("-112.5 44.2\n"))?;
+        let (x, y) = parse_xy(&out).ok_or_else(|| anyhow!("NAD27->EPSG:3857 transform failed at 44.2N: {}", out.trim()))?;
+        if (x - NAD27_WEBMERC_REF.0).abs() > 0.5 || (y - NAD27_WEBMERC_REF.1).abs() > 0.5 {
+            bail!("NAD27->EPSG:3857 result {x},{y} at 44.2N differs from the grid reference {NAD27_WEBMERC_REF:?} (grid missing or ballpark transform)");
         }
         for tool in ["gdalwarp", "gdalbuildvrt", "gdal_translate", "ogr2ogr"] {
             self.run(tool, &["--version"]).with_context(|| format!("{tool} not available"))?;
