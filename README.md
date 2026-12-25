@@ -234,6 +234,8 @@ Tennessee: 32 blocks, 703 quads, 238 cross-block seams, about 12.2 GB of COGs.
 
 ## How the pipeline works, stage by stage
 
+![Flowchart of the pipeline: plan, fetch, clip, quality check, mosaic and publish, with retry loops, outputs, and the block workflow for whole states](docs/figures/pipeline_flowchart.svg)
+
 Stages communicate **only through files** in the work directory (`plan.json`, per-sheet JSON
 sidecars, `reports/*.json`). Crates never call each other, so any stage can be re-run, inspected
 or replaced on its own. The CLI pipelines **fetch and clip** (a bounded channel; at most
